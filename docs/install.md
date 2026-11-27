@@ -18,7 +18,7 @@
 | 档位 | 包 | 用途 |
 |---|---|---|
 | 默认 | `mpv-playkit-pre-<版本>-windows-x64-vsdlssg.7z`（约 338 MB） | 播放 + 四个帧生成引擎（DLSS-G / XeSS-FG / VFG / FSR-FG），大多数机器选这个 |
-| 完整 | `mpv-playkit-pre-<版本>-windows-x64-vs-aji.7z`（约 750 MB） | 默认档的全部内容 + aji（AnimeJaNai libaji）补帧/超分/时序（含 TensorRT / TensorRT-RTX 运行库与 8 个模型） |
+| 完整 | `mpv-playkit-pre-<版本>-windows-x64-vs-aji.7z`（约 510 MB） | 默认档的全部内容 + aji（AnimeJaNai libaji）补帧/超分/时序（含 TensorRT / TensorRT-RTX 运行库与 8 个模型） |
 
 **不再需要叠加补丁包**：每个归档都是完整播放器，解压出来的目录结构一致：
 
