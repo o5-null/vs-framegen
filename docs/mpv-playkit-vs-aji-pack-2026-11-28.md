@@ -93,3 +93,11 @@
 决策记录：`mpv-playkit/docs/DECISIONS.md` 新增 #42（删预设）、#43（峰值 profile）。
 
 提交：mpv-playkit `ab2626a feat(config): 删除 vsmlrt 旧预设，mpv.conf 按源 gamma 切 target-peak`。
+
+## 2026.11.28 发布（pre-2026.11.28-1062f1d）
+
+- 版本串 `2026.11.28-1062f1d`；k7sfunc 从 `40d1a115`（无 MIX_AJI.vpy）重钉到 `060962b`。
+- 产物（repos\dist）：基础包 167,801,214 B / vsdlssg 347,459,618 B / vs-aji 453,257,516 B，均已通过 `build verify --pack`。
+- sha256：`b515f321...`、`c55e87d4...`、`3ebfb8e5...`。
+- release：https://github.com/o5-null/mpv-playkit-pre/releases/tag/pre-2026.11.28-1062f1d（3x7z + 3x .sha256）。
+- mpv-playkit main 已推送到 1062f1d。
