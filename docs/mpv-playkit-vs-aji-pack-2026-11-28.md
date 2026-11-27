@@ -64,3 +64,32 @@
   `trtrtx/` 三件套齐全；后端 DLL 不能挪子目录，否则 error 126。
 - `docs/mpv-playkit-config-manifest.md` 与 2026-11-2x 的 release / benchmark 文档是历史记录，
   仍会出现 vs-mlrt，不做改写。
+
+## 后续改动（2026-11-28，用户追加）
+
+1. **删除六个 vsmlrt 旧预设**：`rife_dml`（@）、`drba_dml`（SHARP）、`rife_nv`（$）、
+   `drba_nv`（%）、`uai_dml`（^）、`uai_nv_trt`（&）从 `manifests/config.yml` 移除。
+   vs-aji 删档后它们已不被任何包启用，vpy 又依赖包内不再提供的 `vsmlrt`，留着只是死配置。
+   现存 9 个预设：`mvt_lq`、`dlssg`、`xessfg`、`vfg`、`fsr4`、`aji_rife`、`aji_upscale`、
+   `aji_tfix`、`aji_stack`。
+2. **mpv.conf 峰值 profile**：在 `portable_config/mpv.conf` 末尾新增
+   ```
+   [hdr-peak]
+   profile-cond=p["video-params/gamma"] == "pq" or p["video-params/gamma"] == "hlg"
+   profile-restore=copy
+   target-peak=1000
+
+   [sdr-peak]
+   profile-cond=p["video-params/gamma"] ~= "pq" and p["video-params/gamma"] ~= "hlg"
+   profile-restore=copy
+   target-peak=203
+   ```
+   `target-peak` 在该 mpv 构建里是合法选项（`--list-options`：10–10000，默认 auto）。
+
+验证：整份 mpv.conf 用 `.work\mpv-4d3uwzvb\mpv.exe --config-dir=portable_config --list-options`
+加载无解析错误；`config.apply` + `config.check` 对 vs-aji / vsdlssg 通过
+（vs-aji 6 个预设、vsdlssg 5 个，菜单里不再出现 DX12/RTX 六项）。
+
+决策记录：`mpv-playkit/docs/DECISIONS.md` 新增 #42（删预设）、#43（峰值 profile）。
+
+提交：mpv-playkit `ab2626a feat(config): 删除 vsmlrt 旧预设，mpv.conf 按源 gamma 切 target-peak`。
