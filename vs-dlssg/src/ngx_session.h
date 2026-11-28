@@ -14,6 +14,11 @@
 #include <memory>
 #include <string>
 
+// ABI 4 的 bridge 需要会话的 D3D12 设备/队列来做共享 fence 排序；只前向声明，
+// 免得这个头把 d3d12.h 带进 vfg/fsr4 的编译单元。
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+
 namespace vdlssg {
 
 // The session interface lives in fg_types.h; re-export it so this header stays the one place an
@@ -32,7 +37,10 @@ class NgxSession {
   // Refcounted singleton. The first caller initialises the device and the NGX feature; later
   // callers with a different geometry are rejected (one feature per process).
   static NgxSession* acquire(const Config& config, std::string& error);
-  static void release(NgxSession* session);
+  // keep=true（默认）沿用"滤镜重建时复用会话"的旧行为（VS 插件路径）；
+  // 原生桥 close 时必须传 false：滤镜生命周期结束就意味着进程里不再有使用者，
+  // 此时宿主的 D3D11 设备随即销毁，proxy 的后端线程会在进程退出时访问已释放的共享资源而崩。
+  static void release(NgxSession* session, bool keep = true);
 
   // Interpolates between prev and cur. pairIndex is the index of prev in source frames: pairs
   // normally arrive in order, and the class then reuses the colour texture left by the previous
@@ -74,6 +82,18 @@ class NgxSession {
 
   // A fresh identifier for one filter instance's frame stream.
   uint64_t newStream();
+
+  // ABI 4：bridge 要在自己的输入拷贝之前 queue->Wait(滤镜的 ID3D11Fence)，需要会话的
+  // D3D12 设备与命令队列；两者都只在会话存活期间返回。
+  ID3D12Device* device() const;
+  ID3D12CommandQueue* queue() const;
+
+  // seek/flush：丢掉配对历史（lastPairIndex/pairSeeded/lastPairValid/seededPairIndex），
+  // 下一次 evaluate 会重新播种。不清 NGX 上下文，也不改推理逻辑。
+  void resetHistory();
+
+  // 宿主销毁共享纹理之前，释放在 Gpu 里从这些句柄打开的 D3D12 资源（仅缓存，不影响推理状态）。
+  void releaseSharedResources();
 
   uint32_t width() const;
   uint32_t height() const;

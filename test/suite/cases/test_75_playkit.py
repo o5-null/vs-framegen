@@ -44,7 +44,7 @@ def _run(case, env, clip: str, *, frames: int = 2, name: str = "playkit",
          env_extra: dict[str, str] | None = None):
     exe, bridge = env
     r = case.run(name)
-    merged = {"PLAYKIT_DSTSTAT": "1"}
+    merged = {"PLAYKIT_DSTSTAT": "1", "PLAYKIT_DEBUG": "0x4"}
     merged.update(env_extra or {})
     cap = display.capture_display(
         exe,

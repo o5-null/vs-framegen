@@ -82,6 +82,7 @@ def capture_display(
     extra: list[str] | None = None,
     config: bool = False,
     start: float | None = None,
+    seeks: list[float] | None = None,
     timeout: float = 180.0,
     step_timeout: float = 20.0,
     env: dict[str, str] | None = None,
@@ -166,6 +167,20 @@ def capture_display(
     try:
         with ipclib.MpvIpc.connect(name, timeout=step_timeout, alive=lambda: proc.poll() is None) as conn:
             _wait_loaded(conn, step_timeout)
+            # 可选：在逐帧截屏之前先做若干次精确 seek，每次跟两帧，
+            # 让滤镜走完「新流 → pair=0 → 提交」的路径（N5/N12 取证用）。
+            # 必须等上一次 seek 真正落位再发下一次：hr-seek 期间 demuxer 会把
+            # 目标之前的帧全都喂进滤镜，连着发多条 seek 会被合并成一次。
+            for target in seeks or []:
+                # 先确保暂停：mpv 完成 seek 的 restart 后会恢复播放，
+                # 播放中发 frame-step 是空操作，可能一帧都不产生。
+                conn.command("set_property", "pause", True, timeout=step_timeout)
+                conn.command("seek", target, "absolute+exact", timeout=step_timeout)
+                _wait_seek_done(conn, target, step_timeout)
+                conn.command("set_property", "pause", True, timeout=step_timeout)
+                for _ in range(2):
+                    conn.command("frame-step", timeout=step_timeout)
+                    conn.command("set_property", "pause", True, timeout=step_timeout)
             for idx in range(frames):
                 conn.command("frame-step", timeout=step_timeout)
                 target = f"shots/{idx + 1:08d}.png"
@@ -246,6 +261,24 @@ def _wait_loaded(conn, timeout: float) -> None:
         width = _safe_prop(conn, "video-params/w")
         if isinstance(width, int) and width > 0:
             return
+        time.sleep(0.02)
+
+
+def _wait_seek_done(conn, target: float, timeout: float) -> None:
+    """等一次精确 seek 真正落位。
+
+    ``seek`` 命令只是**入队**：mpv 之后才 hr-seek 到目标位置，期间 demuxer
+    会把目标之前的帧逐帧喂进滤镜（日志里能看到一串 pair）。如果这时再发下
+    一次 seek，两次会合并，N5/N12 想要的「每次 seek 一个新流」就不成立。
+    判据：``seeking`` 为假且 ``time-pos`` 已经落在目标附近。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pos = _safe_prop(conn, "time-pos")
+        seeking = _safe_prop(conn, "seeking")
+        if isinstance(pos, (int, float)) and not seeking:
+            if abs(float(pos) - target) <= 0.08:
+                return
         time.sleep(0.02)
 
 

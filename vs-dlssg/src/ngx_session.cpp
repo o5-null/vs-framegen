@@ -1699,15 +1699,14 @@ NgxSession* NgxSession::acquire(const Config& config, std::string& error) {
   return g_session;
 }
 
-void NgxSession::release(NgxSession* session) {
+void NgxSession::release(NgxSession* session, bool keep) {
   if (!session) return;
   std::lock_guard<std::mutex> guard(g_lock);
   if (session != g_session) return;
   if (--g_refCount > 0) return;
-  // Kept for the next filter instead of destroyed: the plugin module stays loaded (it pins itself in
-  // VapourSynthPluginInit2) and mpv re-creates the filter on every seek, so the engine start this
-  // session paid for is reused by a frame-back-step instead of being thrown away.
-  if (!fg::keepSessionAcrossFilters()) {
+  // 原生桥传 keep=false：close 之后滤镜不会再要会话，宿主 D3D11 设备也马上要销毁，
+  // 这时保留 D3D12 设备会让 proxy 在退出阶段碰到失效的共享资源（sm86_backend 崩溃）。
+  if (!keep || !fg::keepSessionAcrossFilters()) {
     g_session = nullptr;
     delete session;
   }
@@ -1716,6 +1715,28 @@ void NgxSession::release(NgxSession* session) {
 uint64_t NgxSession::newStream() {
   std::lock_guard<std::mutex> guard(g_lock);
   return ++impl_->nextStreamId;
+}
+
+ID3D12Device* NgxSession::device() const {
+  return impl_->gpu ? impl_->gpu->device() : nullptr;
+}
+
+ID3D12CommandQueue* NgxSession::queue() const {
+  return impl_->gpu ? impl_->gpu->queue() : nullptr;
+}
+
+void NgxSession::resetHistory() {
+  std::lock_guard<std::mutex> guard(g_lock);
+  Impl& s = *impl_;
+  s.lastPairIndex = -1;
+  s.lastPairValid = false;
+  s.seededPairIndex = -1;
+  s.pairSeeded = false;
+}
+
+void NgxSession::releaseSharedResources() {
+  std::lock_guard<std::mutex> guard(g_lock);
+  if (impl_->gpu) impl_->gpu->dropSharedResources();
 }
 
 bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const PlaneView* prevMv,
@@ -2074,6 +2095,13 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   result.wallMs = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - wallStart)
                       .count();
+  // GPU 侧耗时（毫秒），来自每帧 evaluate pass 的 D3D12 timestamp query，不是 CPU 侧估算：
+  //   evaluateMs = 所有 evaluate pass 里 NGX 推理本身的 GPU 时间之和（mark(1) → mark(2)）；
+  //   gpuMs      = 同一批 pass 的整段 GPU 时间之和（mark(0) → mark(3)，含颜色转换、
+  //                推理和写回共享纹理），因此 gpuMs >= evaluateMs。
+  // 只统计 evaluate pass，reset / 输入转换 pass 不计；除以 outCount 即单帧值。
+  result.evaluateMs = gpuEvalMs;
+  result.gpuMs = gpuTotalMs;
   return true;
 }
 

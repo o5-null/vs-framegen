@@ -46,6 +46,67 @@ _CS_RE = re.compile(r"playkit: colorspace cs1 in=0x([0-9a-fA-F]+) out=0x([0-9a-f
 _COLOURS_RE = re.compile(
     r"playkit: bridge colours matrix=(\d+) full=(\d) \(sys=(\d+) levels=(\d+)\)"
 )
+#: ABI 4：每对结果行带流号与 fence 计数（PLAYKIT_DEBUG=0x2 或 trace 级别）
+_PAIR_RE = re.compile(
+    r"playkit: pair (\d+) result ok frames=(\d+) cut=(\d+) out=(\d+) "
+    r"wall=([0-9.]+) gpu=([0-9.]+) eval=([0-9.]+) stream=(\d+) fence=(\d+)"
+)
+#: 新流首对标记：seek / reset 之后出现，pair 必须从 0 起
+_NEWSTREAM_RE = re.compile(
+    r"playkit: pair=(\d+) stream=(\d+) fence=(\d+) slot=(\d+)"
+)
+#: PLAYKIT_DEBUG=0x10 的纹理哈希：in[0]/in[1]/src[k]/out[k]
+_HASH_RE = re.compile(r"playkit: hash (in|src|out)\[(\d+)\] = ([0-9a-f]{16})")
+
+
+@dataclass
+class PairResult:
+    """``playkit: pair N result ok ... stream=.. fence=..`` 一行。"""
+
+    pair: int
+    frames: int
+    cut: bool
+    out: int
+    wall: float
+    gpu: float
+    evaluate: float
+    stream: int
+    fence: int
+
+
+def pairs(text: str) -> list[PairResult]:
+    out: list[PairResult] = []
+    for m in _PAIR_RE.finditer(text):
+        out.append(
+            PairResult(
+                pair=int(m.group(1)),
+                frames=int(m.group(2)),
+                cut=bool(int(m.group(3))),
+                out=int(m.group(4)),
+                wall=float(m.group(5)),
+                gpu=float(m.group(6)),
+                evaluate=float(m.group(7)),
+                stream=int(m.group(8)),
+                fence=int(m.group(9)),
+            )
+        )
+    return out
+
+
+def new_streams(text: str) -> list[tuple[int, int, int, int]]:
+    """所有 ``pair=N stream=.. fence=.. slot=..`` 新流标记。"""
+    return [
+        (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        for m in _NEWSTREAM_RE.finditer(text)
+    ]
+
+
+def hashes(text: str) -> dict[str, list[tuple[int, str]]]:
+    """按类别收集哈希序列：``in`` / ``src`` / ``out`` → [(index, hex)]。"""
+    out: dict[str, list[tuple[int, str]]] = {"in": [], "src": [], "out": []}
+    for m in _HASH_RE.finditer(text):
+        out[m.group(1)].append((int(m.group(2)), m.group(3)))
+    return out
 
 
 @dataclass
@@ -109,7 +170,10 @@ def bridge_dir(mpv_exe: Path | None = None) -> Path | None:
     exe = mpv_exe or paths.dev_mpv()
     cand: list[Path] = []
     if exe is not None:
+        # ABI 4 的隔离副本把 vs-plugins\ 放在 mpv.exe 同级目录下；
+        # 打包 stage 也常是这种布局。先看 exe 旁边，再看它的 vs-plugins\。
         cand.append(Path(exe).parent)
+        cand.append(Path(exe).parent / "vs-plugins")
     stage = paths.playkit_stage()
     if stage is not None:
         cand.append(stage / "vs-plugins")
@@ -134,7 +198,9 @@ def vf_chain(mpv_exe: Path, bridge: Path, *, multi: int = 2) -> str:
         proxy = (rel / "dlss45").as_posix()
     except ValueError:
         dll, proxy = "vdlssg.dll", "dlss45"
-    return f"playkit:multi={multi}:log=no:dll={dll}:proxy_dir={proxy}"
+    # ABI 4 滤镜只认 multi/dll/proxy_dir/pipe，日志级别由 PLAYKIT_DEBUG 环境变量控制；
+    # 旧版滤镜的 log= 参数在 ABI 4 上会导致 vf 解析失败直接退出，不能再传。
+    return f"playkit:multi={multi}:dll={dll}:proxy_dir={proxy}"
 
 
 def parse_log(text: str) -> PlaykitLog:

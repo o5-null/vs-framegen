@@ -214,6 +214,10 @@ class Gpu {
   void recordLumaDiff();
   bool readCut(double& mean, std::string& error);
   bool sharedTexturesEnabled() const { return shareInPso_ != nullptr; }
+  // 释放所有从宿主 D3D11 共享句柄打开的 D3D12 资源（输入/输出缓存与包装纹理）。
+  // 宿主销毁 D3D11 设备后再让这些引用存活，proxy 后端在卸载时会访问已释放的共享资源而崩溃，
+  // 所以滤镜销毁桥时必须先调用这里，而不是等驱动回收。
+  void dropSharedResources();
 
   void setProfiling(bool on) { profiling_ = on; }
   const GpuTimings& timings() const { return timings_; }

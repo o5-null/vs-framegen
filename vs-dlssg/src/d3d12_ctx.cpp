@@ -1415,6 +1415,29 @@ bool Gpu::readCut(double& mean, std::string& error) {
   return true;
 }
 
+void Gpu::dropSharedResources() {
+  // 先等在飞 pass 落地，避免在命令列表仍引用这些资源时释放它们。
+  if (fence_ && queue_) {
+    const uint64_t value = ++fenceValue_;
+    if (SUCCEEDED(queue_->Signal(fence_.Get(), value)) && fenceEvent_) {
+      WaitForSingleObject(fenceEvent_, 5000);
+    }
+  }
+  shareInputCache_.clear();
+  shareOutputCache_.clear();
+  shareIn_[0].Reset();
+  shareIn_[1].Reset();
+  shareOut_.Reset();
+  outLocal_.Reset();
+  yuvOutY_.Reset();
+  yuvOutUV_.Reset();
+  diffTex_.Reset();
+  diffReadback_.Reset();
+  shareInState_[0] = D3D12_RESOURCE_STATE_COMMON;
+  shareInState_[1] = D3D12_RESOURCE_STATE_COMMON;
+  shareOutState_ = D3D12_RESOURCE_STATE_COMMON;
+}
+
 void Gpu::recordYuv420Convert() {
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(yuv_.Get(), yuvState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
