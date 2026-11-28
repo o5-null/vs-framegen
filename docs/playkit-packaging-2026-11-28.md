@@ -38,16 +38,22 @@
    没给时默认 `vdlssg.dll`，顺序为 **cwd → exe 目录 → `exe\vs-plugins` 子树**
    （有界递归，深度 ≤ 3）。
 2. **proxy 目录**：`proxy_dir=` 给了就按给的解析；没给时顺序为
-   **DLL 所在目录 → 其下的 `dlss45` → `exe\vs-plugins\dl45` →
-   `exe\vs-plugins` 子树里含 `version.dll` + `dlssg_sm86\runtime` 的目录**。
+   **DLL 所在目录 → `<dll_dir>\dlss45` → `exe\vs-plugins` 子树里含
+   `version.dll` + `dlssg_sm86\runtime` 的目录**。
+   `<dll_dir>\dlss45` 排在子树扫描之前；`vs-plugins\dlss45` 相对 exe 深度 2，
+   在 ≤3 的递归上限内，所以引擎在 `vs-plugins\vdlssg.dll` 时单靠这条就能命中 proxy。
 
-命中后日志打来源标记，形如
+命中后日志打两行来源标记（info 级，半角冒号，路径与括号之间一个空格）：
 
 ```
-playkit: dll <完整路径> (vs-plugins)
+playkit: dll <完整路径> (option|cwd|exe|vs-plugins)
+playkit: proxy <完整路径> (option|dll-dir|dlss45|vs-plugins)
 ```
 
-冒烟用这条标记证明"走的是查找"而不是"cwd 里碰巧有一份"——这是新增的反假通过手段。
+括号里是命中方式：`option` 表示显式 `dll=`/`proxy_dir=`；`cwd`/`exe` 是旧的相对回退；
+`vs-plugins` 表示子树查找；proxy 的 `dll-dir` 是 DLL 同目录、`dlss45` 是
+`<dll_dir>\dlss45`（候选里排在子树扫描之前）。冒烟用这两行证明"走的是查找"而不是
+"cwd 里碰巧有一份"——这是新增的反假通过手段。
 
 引擎侧约束不变（`vs-dlssg/src/ngx_session.cpp`）：proxy 目录必须有 `version.dll`
 （`:99-107`，缺失即 `proxy version.dll not found in the plugin directory` 硬失败），
@@ -117,7 +123,14 @@ exit 仍是 0——这正是新查找要补的缺口（proxy 目录要多探一�
 2. 日志含 `playkit: bridge ABI 4`
 3. `playkit: frames out source=… generated=N total=…` 且 `N > 0`
 4. 无 `cannot load …vdlssg.dll`、无 `bridge unavailable`
-5. 裸跑用例额外要求来源标记 `playkit: dll <路径> (vs-plugins)`
+5. 两行来源标记都存在，且来源符合用例：
+   - 裸跑：`dll` 标记括号内必须是 `vs-plugins`（防止 cwd 里有一份就假通过），
+     proxy 标记括号内是 `dlss45` 或 `vs-plugins`；
+   - 显式：两行都必须标 `option`（证明显式路径优先、没有悄悄回退）。
+
+反面案例（写进说明，解释为什么第 3 条不能省）：只给 `dll=vs-plugins/vdlssg.dll`
+而不给 `proxy_dir=` 时，proxy 目录落到 `vs-plugins\`（那里没有 `version.dll`），
+旧实现 **exit 0 但 `generated=0`**，帧率照旧。只看退出码会把这种失败当成功。
 
 跑法：
 
@@ -142,9 +155,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File work\smoke_pack.ps1  # 两�
 待新 `mpv.exe`（含 `vdlssg` 子树查找与来源标记）同步进 stage 后跑最终四条：
 
 1. 包根裸跑 `mpv.com --no-config --vf=playkit --frames=10` → `bridge ABI 4`、
-   `generated>0`、来源标记 `(vs-plugins)`、exit 0；
+   `generated>0`、`dll … (vs-plugins)`、`proxy … (dlss45|vs-plugins)`、exit 0；
 2. 从其它目录用绝对路径调 `mpv.com` 裸跑 → 同上（证明不依赖 cwd）；
-3. 显式 `dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45` → 同上（不回退）；
+3. 显式 `dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45` → 同上，但两行来源标记
+   都应是 `(option)`（不回退）；
 4. `work\mpvdev` stage 裸跑 → 同上。
 
 ## 坑
