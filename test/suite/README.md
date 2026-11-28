@@ -17,6 +17,7 @@ pytest 套件：把仓库里散落的一次性脚本收拾成**可重复、可�
 | 吞吐 | 60 帧 identity 链的 fps 与落盘帧数 | `test_60_throughput.py` |
 | 引擎 | vdlssg FrameGen 2×：帧数/帧率翻倍、`_Duration`、经 mpv 链路 | `test_70_vdlssg.py` |
 | k7sfunc | `k7f` 导入/预设、`SCDetect2` 切镜属性、阈值校验、mpv 链路 | `test_80_k7.py` |
+| 打包回归 | 按 `manifests/config.yml` 的启用清单，逐个 stage 起 mpv 跑每条 VS 预设与原生滤镜 | `test_85_playkit_pack.py` |
 
 ## 跑法
 
