@@ -201,3 +201,13 @@ E:\...\stage\mpv.exe --no-terminal --vo=gpu-next --gpu-context=d3d11 --ao=null -
   --vf=playkit:multi=2:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45 `
   --frames=40 --log-file=<log> <1080p 以上的视频>
 ```
+
+## 追加：包根也要有引擎（2026-11-28）
+
+菜单生成的命令一直带 `dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45`，这条路
+（含从别的工作目录启动时的 exe 目录回退）不受影响。新增的是**裸跑**：
+`--vf=playkit` 不给路径时默认找 `vdlssg.dll`，proxy 取 DLL 所在目录，因此打包产物现在
+在包根镜像了一份 `vdlssg.dll` + `version.dll` + `dlssg_sm86.ini` + `dlssg2f.exe` +
+`dlssg_sm86\`（与 `vs-plugins\` 那份并存，约多 45.8 MB）。布局、查找顺序、smoke 断言与
+残留坑（缺 proxy 会卡帧、盘符进不了 vf 子选项、`mpv-playkit/build` 发布链尚未同步）
+见 `docs/playkit-packaging-2026-11-28.md`。
