@@ -122,6 +122,44 @@ in=0x0  out=0xb :: y=115.09 ( 1..230) cb=115.37 cr=115.02   ❌ YCbCr full 2020
 时，记一条 `warnings.warn` 并继续校验产物（不再判失败）。这是第三方缺陷，插件侧没有
 可靠修法；试过跳过 `NVSDK_NGX_D3D12_Shutdown1`，反而更糟（3/6 崩溃），已回退。
 
+## 追加（2026-11-28）：生成帧的 Levels/Colormatrix/Primaries/Transfer 显示为 auto
+
+用户报告：源帧 OSD 显示 `nv12 / limited / bt.709 / bt.709 / bt.1886`，切到生成帧时
+四项全变成 `auto`，画面随之闪一下。
+
+代码层面本来就已经透传：`vf_playkit.c` 的 `pk_reap_slots()` 里
+
+```c
+img->params = s->cur->params;   // 生成帧沿用源帧的色彩参数
+```
+
+注释说明了原因：hw frame pool 的帧带的是容器里没写过的色彩元数据，VO 每帧比较
+`params`、一变就重建渲染通道（每帧多花约 10ms），因此生成帧必须继承源帧参数。
+这条赋值最早出现在 `mpv-src` 的 `468088e`；更早的构建（例如打包基线 `3876abf`）
+硬件路径只有 `mp_image_from_av_frame(av)`，**没有**任何 `img->params = ...`——
+`dst->params = src->params; mp_image_params_guess_csp(&dst->params);` 只存在于软件
+输出格式转换那条路径。于是硬件生成帧的 repr 完全取自 HW 池的 `av_frame`，容器里
+没有 color tag 时就是 `PL_COLOR_SYSTEM_UNKNOWN`，OSD 上表现为全 auto。
+
+实测（1920x816 8bit BT.709 30fps `work/clips/sdr709_816p.mp4`，`multi=3`）：
+`work/mpvdev`（含 `468088e`）与 `mpv-playkit/dist/stage` 里的
+`pre-2026.11.20-ba0d6ab`/`pre-2026.11.25-993e00d`/`pre-2026.11.25-feea4b8`/
+`pre-2026.11.28-1062f1d` 四个 `-vsdlssg` stage，6 帧参数全部
+`d3d11 / bt.709 / bt.709 / bt.1886 / limited`，没有一帧 auto；截图 `deltas`
+交替变化也确认生成帧真的被插进去了。打包 stage 的 `mpv` 是
+`v0.42.0-dev-g3876abfc7-dirty`（built on Nov 23 2026），`-dirty` 说明打包机对该
+文件额外打了补丁，所以它虽然基线早于 `468088e` 却仍然正确。
+
+因此用户那台机器的 `mpv.exe` 比这些构建都旧（或缺这条补丁）。确认方式：
+
+```
+mpv --version        # 看提交号；或 OSD 顶部的 build 行
+```
+
+回归测试：`test/suite/cases/test_75_playkit.py::test_generated_frames_keep_the_source_colour_params`
+——抓 4 张截图，要求每帧的 `video-params/{colormatrix,primaries,gamma,colorlevels}`
+完全相同且不含 `auto`（源帧与生成帧交替，任何一帧退化成 auto 都会失败）。
+
 ## 改动文件
 
 - `mpv-src/video/filter/vf_playkit.c`（两段式 Blt、色彩空间选择、`yuv_out` 直拷、

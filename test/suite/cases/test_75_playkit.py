@@ -39,7 +39,8 @@ def env():
     return exe, bridge
 
 
-def _run(case, env, clip: str, *, frames: int = 2, name: str = "playkit"):
+def _run(case, env, clip: str, *, frames: int = 2, name: str = "playkit",
+         probe: list[str] | None = None):
     exe, bridge = env
     r = case.run(name)
     cap = display.capture_display(
@@ -50,6 +51,7 @@ def _run(case, env, clip: str, *, frames: int = 2, name: str = "playkit"):
         pre=[playkit.vf_chain(exe, bridge)],
         extra=["--hwdec=d3d11va", "--gpu-context=d3d11"],
         env={"PLAYKIT_DSTSTAT": "1"},
+        probe=probe,
         log_level="all=info,playkit=trace,vf=trace",
         timeout=120,
     )
@@ -140,6 +142,36 @@ def test_generated_frames_keep_neutral_chroma_hdr(case, env):
         assert abs(c.cb - 128) <= 2 and abs(c.cr - 128) <= 2, (
             f"生成帧色度偏移 cb={c.cb:.2f} cr={c.cr:.2f}（中性灰应≈128）"
         )
+
+
+#: 生成帧必须继承的源帧色彩属性（mpv 的 OSD "Video:" 页读的就是这几项）
+COLOUR_PARAMS = [
+    "video-params/colormatrix",
+    "video-params/primaries",
+    "video-params/gamma",
+    "video-params/colorlevels",
+]
+
+
+def test_generated_frames_keep_the_source_colour_params(case, env):
+    """源帧与生成帧向 VO 报告的色彩属性必须逐帧一致，不能是 auto。
+
+    生成帧来自 hw frame pool，若没有把源帧的 params 覆盖上去，mpv 只会看到
+    容器里没设置的元数据（全部 auto）。后果不只是 OSD 显示难看：VO 每帧比较
+    params，源帧/生成帧交替变化时会重建渲染通道，既慢又可能选错矩阵。
+    """
+    clip = case.base / "bt2020_params.mp4"
+    made = playkit.make_clip(clip, hdr=False)
+    assert made.ok, made.tail()
+
+    cap, _ = _run(case, env, str(clip), frames=4, name="params", probe=COLOUR_PARAMS)
+    snaps = cap.extra.get("props") or []
+    assert len(snaps) == 4, snaps
+
+    ref = snaps[0]
+    assert "auto" not in str(ref), f"源帧自己的标签就不全：{ref}"
+    for idx, snap in enumerate(snaps):
+        assert snap == ref, f"第 {idx + 1} 帧色彩属性与源帧不一致：{snap} != {ref}"
 
 
 def test_generated_frames_do_not_flicker_on_display(case, env):
