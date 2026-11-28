@@ -15,6 +15,7 @@ import json
 import pytest
 
 from lib import paths
+from lib import vpy as vpylib
 
 pytestmark = pytest.mark.vs
 
@@ -41,13 +42,14 @@ def _prelude(*, need: bool = True) -> str:
 
 
 def test_k7_imports(case):
-    """k7sfunc 可导入，导出面齐全（PLAYKIT 入口 + SCDetect2）。"""
+    """k7sfunc 可导入，导出面齐全（PLAYKIT 入口 + SCDetect2 + DEDUP）。"""
     body = _prelude() + """
 open("k7.json", "w", encoding="utf-8").write(json.dumps({
     "version": k7f.__version__,
     "presets": list(k7f.PLAYKIT_PRESETS),
     "playkit_run": callable(getattr(k7f, "PLAYKIT_RUN", None)),
     "scdetect2": callable(getattr(k7f, "SCDetect2", None)),
+    "dedup": callable(getattr(k7f, "DEDUP", None)),
 }, ensure_ascii=False))
 """ + STATIC_CLIP + "clip.set_output()"
 
@@ -58,7 +60,7 @@ open("k7.json", "w", encoding="utf-8").write(json.dumps({
 
     info = json.loads((r.dir / "k7.json").read_text(encoding="utf-8"))
     assert info["version"].startswith("1.9"), info
-    assert info["playkit_run"] and info["scdetect2"], info
+    assert info["playkit_run"] and info["scdetect2"] and info["dedup"], info
     assert len(info["presets"]) >= 5, info
 
 
@@ -168,3 +170,87 @@ def test_scdetect_survives_mpv_bridge(case):
     assert m.saved_frames(), "mpv 没落盘任何帧"
     assert not m.fatal(), m.fatal()
     assert "Filter error" not in m.log
+
+
+#: 一拍二（A A B B ...）加一段三连重复：8 帧 → 4 帧
+ON_TWOS_CLIP = """
+parts = [
+    core.std.BlankClip(width=64, height=48, format=vs.GRAY8, length=1,
+                       fpsnum=24, fpsden=1, color=v)
+    for v in (10, 10, 60, 60, 120, 120, 120, 180)
+]
+clip = core.std.Splice(parts)
+"""
+
+
+def test_dedup_drops_keyframe_repeats(case):
+    """一拍二源删掉重复帧：帧数减半，留下来的画面按顺序对应每张原画。"""
+    body = _prelude() + ON_TWOS_CLIP + """
+clip = k7f.DEDUP(clip)
+clip.set_output()
+"""
+    r = case.run("dedup")
+    r.vpy(body, props=True)
+    run = r.vspipe(end=3)
+    assert run.ok, run.tail()
+
+    # 8 帧 → 4 帧（10,60,120,180），帧率 24 × 4/8 = 12，总时长仍 8/24 s
+    probe = vpylib.run_vspipe(case.vspipe_exe, r.dir / "script.vpy", cwd=r.dir, info=True)
+    info = vpylib.parse_info(probe.out + probe.err)
+    assert info.get("Frames") == 4, info
+    assert info.get("fps_num") == 12 and info.get("fps_den") == 1, info
+
+    rows = {int(p["frame"]): p for p in r.props()}
+    assert rows[0]["_DurationNum"] == 1 and rows[0]["_DurationDen"] == 12, rows[0]
+
+
+def test_dedup_vfr_keeps_source_fps(case):
+    """mode=2：帧率不动，用逐帧 `_Duration` 表达每张原画的真实长度。"""
+    body = _prelude() + ON_TWOS_CLIP + """
+clip = k7f.DEDUP(clip, mode=2)
+clip.set_output()
+"""
+    r = case.run("dedup-vfr")
+    r.vpy(body, props=True)
+    run = r.vspipe(end=3)
+    assert run.ok, run.tail()
+
+    rows = {int(p["frame"]): p for p in r.props()}
+    assert rows[0]["_DurationNum"] == 2 and rows[0]["_DurationDen"] == 24, rows[0]
+    # 120 那一段连了三帧，时长是三倍
+    assert rows[2]["_DurationNum"] == 3 and rows[2]["_DurationDen"] == 24, rows[2]
+    assert rows[3]["_DurationNum"] == 1 and rows[3]["_DurationDen"] == 24, rows[3]
+
+
+def test_dedup_keeps_scene_cut(case):
+    """上游标了 `_SceneChangeNext` 的边界即使画面相同也不算重复。"""
+    body = _prelude() + """
+a = core.std.BlankClip(width=64, height=48, format=vs.GRAY8, length=3,
+                       fpsnum=24, fpsden=1, color=100)
+a = core.std.SetFrameProp(a, prop="_SceneChangeNext", intval=1)
+b = core.std.BlankClip(width=64, height=48, format=vs.GRAY8, length=3,
+                       fpsnum=24, fpsden=1, color=100)
+clip = k7f.DEDUP(core.std.Splice([a, b]))
+clip.set_output()
+"""
+    r = case.run("dedup-cut")
+    r.vpy(body)
+    run = r.vspipe(info=True)
+    assert run.ok, run.tail()
+    info = vpylib.parse_info(run.out + run.err)
+    assert info.get("Frames") == 4, info
+
+
+def test_dedup_rejects_streaming_input(case):
+    """长度未知（mpv 桥的 INT_MAX/16 哨兵）时直接报错，不静默产出错位时间轴。"""
+    body = _prelude() + """
+clip = core.std.BlankClip(width=64, height=48, format=vs.GRAY8,
+                          length=2000000, fpsnum=24, fpsden=1, color=126)
+clip = k7f.DEDUP(clip)
+clip.set_output()
+"""
+    r = case.run("dedup-stream")
+    r.vpy(body)
+    run = r.vspipe()
+    assert not run.ok
+    assert "vf=vapoursynth" in (run.out + run.err + r.vs_log())
