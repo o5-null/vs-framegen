@@ -54,7 +54,12 @@ def _check_or_skip(run, info: bool = False, tolerate_exit_crash: bool = False):
         return vpy.parse_info(text) if info else text
     if any(m.lower() in text.lower() for m in SKIP_MARKERS):
         pytest.skip(f"NGX/引擎不可用，跳过：{run.tail(6)}")
-    if tolerate_exit_crash and _FG_OUTPUT.search(run.err) and not _FG_ERROR.search(run.err):
+    # 插件打给 stderr 的 Warning（例如未接 _SceneChange* 属性时回退内置检测）
+    # 不是失败信号，判错前先剔掉，否则崩溃容错永远走不到。
+    err = "\n".join(
+        ln for ln in run.err.splitlines() if not ln.lstrip().lower().startswith("warning")
+    )
+    if tolerate_exit_crash and _FG_OUTPUT.search(run.err) and not _FG_ERROR.search(err):
         warnings.warn(f"vspipe 已输出帧，随后在 DLSS-G 后端 sm86_backend.dll 收尾时崩溃"
                       f"（rc={run.rc}，第三方缺陷，不是插件错误）", stacklevel=2)
         return vpy.parse_info(text) if info else text

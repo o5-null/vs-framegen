@@ -27,6 +27,9 @@ struct Bridge {
   int bits = 10;
   int matrix = 1;
   bool full_range = false;
+  // Set by the last process call: the pair spanned a scene cut and must not be interpolated.
+  int last_cut = 0;
+  double last_cut_diff = 0.0;
 };
 
 void set_error(char* out, size_t cap, const std::string& msg) {
@@ -73,9 +76,8 @@ struct VdlssgBridgeStats {
 // fill an NV12/P010 texture itself; older bridges only write RGBA8, so the
 // filter has to fall back to the D3D11 video processor instead of handing
 // them a plane-typed texture (which removes the D3D12 device).
-#define VDLSSG_BRIDGE_ABI 2
-
-__declspec(dllexport) int vdlssg_bridge_abi(void) { return VDLSSG_BRIDGE_ABI; }
+// ABI 3 adds vdlssg_bridge_scene_cut() and the shared-output convert probes.
+#define VDLSSG_BRIDGE_ABI 3
 
 __declspec(dllexport) void* vdlssg_bridge_create(
     uint32_t luid_low, int32_t luid_high, uint32_t width, uint32_t height, int bits, int matrix,
@@ -152,6 +154,8 @@ __declspec(dllexport) int vdlssg_bridge_process(void* handle, void* prev, void* 
     set_error(error, error_cap, err);
     return 2;
   }
+  bridge->last_cut = result.sceneCut ? 1 : 0;
+  bridge->last_cut_diff = result.cutDiff;
   if (stats) {
     stats->wall_ms = result.wallMs;
     stats->evaluate_ms = result.evaluateMs;
@@ -159,6 +163,23 @@ __declspec(dllexport) int vdlssg_bridge_process(void* handle, void* prev, void* 
     stats->suppressed = result.suppressed ? 1 : 0;
   }
   return 0;
+}
+
+// ABI 3: the filter asks after each process call whether the pair spanned a scene cut and skips
+// the generated frames for it. Older filters ignore the export and keep the blended frames.
+#define VDLSSG_BRIDGE_ABI 3
+
+__declspec(dllexport) int vdlssg_bridge_abi(void) { return VDLSSG_BRIDGE_ABI; }
+
+// 1 when the last pair looked like a shot change; 0 otherwise (also 0 for a null handle).
+__declspec(dllexport) int vdlssg_bridge_scene_cut(void* handle, double* diff) {
+  if (!handle) {
+    if (diff) *diff = 0.0;
+    return 0;
+  }
+  auto* bridge = static_cast<Bridge*>(handle);
+  if (diff) *diff = bridge->last_cut_diff;
+  return bridge->last_cut;
 }
 
 __declspec(dllexport) void vdlssg_bridge_destroy(void* handle) {

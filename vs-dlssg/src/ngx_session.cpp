@@ -1597,6 +1597,7 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   eval.pOutputDisableInterpolation = gpu->disableTexture();
 
   params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
+  const uint32_t fid = frameId - 1;
   const auto tEval = std::chrono::steady_clock::now();
   const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSSG(gpu->list(), feature, params, &eval, &opt);
   const auto tEvalEnd = std::chrono::steady_clock::now();
@@ -1609,6 +1610,8 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
     }
   }
   gpu->recordDisableReadback();
+  static const bool hashOut = std::getenv("VDLSSG_HASH_OUT") != nullptr;
+  if (hashOut) gpu->recordOutputProbe();
   const auto tSync = std::chrono::steady_clock::now();
   const auto msBetween = [](std::chrono::steady_clock::time_point a,
                             std::chrono::steady_clock::time_point b) {
@@ -1618,6 +1621,25 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   passEvalMs = msBetween(tEval, tEvalEnd);
   passPostMs = msBetween(tEvalEnd, tSync);
   if (!gpu->endAndWait(error)) return false;
+  if (hashOut) {
+    std::string hashErr;
+    if (const uint8_t* hp = gpu->mapReadback(hashErr)) {
+      uint64_t hh = 1469598103934665603ull;
+      const size_t pitch = gpu->colorRowPitch();
+      const size_t rowBytes = size_t(width) * 8;
+      for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* row = hp + size_t(y) * pitch;
+        for (size_t x = 0; x < rowBytes && x < pitch; ++x) {
+          hh ^= row[x];
+          hh *= 1099511628211ull;
+        }
+      }
+      gpu->unmapReadback();
+      std::fprintf(stderr, "[vdlssg] out hash fid=%u mf=%u/%u reset=%d h=%016llx\n", fid,
+                   static_cast<unsigned>(mfIndex), static_cast<unsigned>(mfCount), reset ? 1 : 0,
+                   static_cast<unsigned long long>(hh));
+    }
+  }
   passSyncMs = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - tSync)
                    .count();
@@ -1910,7 +1932,10 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
     error = "vdlssg: shared texture arguments are invalid";
     return false;
   }
-  if (multiFrameCount < 2) multiFrameCount = 2;
+  // One intermediate frame is a legal request: multiFrameCount = 1 puts index 1 at the midpoint.
+  // Clamping it up to 2 silently asked for the third-point instead, and the runtime then never
+  // completes the pair (its output stayed at the first frame for the rest of the stream).
+  if (multiFrameCount < 1) multiFrameCount = 1;
   if (multiFrameCount > s.multiFrameCountMax) {
     error = "vdlssg: multiFrameCount " + std::to_string(multiFrameCount) +
             " exceeds DLSSG.MultiFrameCountMax " + std::to_string(s.multiFrameCountMax);
@@ -1992,6 +2017,14 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   s.gpu->recordConvertInput(1);
   if (!s.gpu->endAndWait(error)) return false;
   convCurMs = sinceMs(tConvCur);
+  // Both inputs are on the GPU now: measure how far apart they are. A cut pair must not be
+  // interpolated, or every generated frame blends two different shots.
+  double cutMean = 0.0;
+  if (s.gpu->begin(error)) {
+    s.gpu->recordLumaDiff();
+    if (!s.gpu->endAndWait(error)) return false;
+    if (!s.gpu->readCut(cutMean, error)) cutMean = 0.0;
+  }
   const auto tEval = clockNow();
   for (uint32_t i = 0; i < outCount; ++i) {
     if (!s.gpu->openSharedOutput(outs[i], error)) return false;
@@ -2001,6 +2034,11 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
     if (!s.runPass(false, !skipConvert, false, useMotion, multiFrameCount, i + 1, nullptr,
                    error, !skipConvert)) {
       return false;
+    }
+    if (std::getenv("VDLSSG_HASH_OUT")) {
+      const bool sup = s.gpu->readDisable(error);
+      std::fprintf(stderr, "[vdlssg] disable pair=%lld idx=%u sup=%d\n",
+                   static_cast<long long>(pairIndex), i + 1, sup ? 1 : 0);
     }
     recMs += s.passRecMs;
     waitMs += s.passSyncMs;
@@ -2022,6 +2060,17 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   s.seededPairIndex = pairIndex;
   s.pairSeeded = true;
   result = GenerateResult{};
+  static const double cutThreshold = [] {
+    if (const char* env = std::getenv("VDLSSG_CUT")) return std::atof(env);
+    return 0.10;  // mean |delta luma| over 0..1; a shot change is far above motion
+  }();
+  result.cutDiff = cutMean;
+  result.sceneCut = cutMean > cutThreshold;
+  if (std::getenv("VDLSSG_HASH_OUT")) {
+    std::fprintf(stderr, "[vdlssg] cut pair=%lld diff=%.4f thr=%.3f cut=%d\n",
+                 static_cast<long long>(pairIndex), cutMean, cutThreshold,
+                 result.sceneCut ? 1 : 0);
+  }
   result.wallMs = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - wallStart)
                       .count();

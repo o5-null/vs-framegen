@@ -178,6 +178,9 @@ class Gpu {
 
   const uint8_t* mapReadback(std::string& error);
   void unmapReadback();
+  // Diagnostic: copy the runtime's colour output into the readback buffer so the host can hash it
+  // and tell "the runtime returns the same frame" apart from "our conversion loses it".
+  void recordOutputProbe();
 
   // Fused RGBA16F -> planar 4:2:0 readback. The runtime's colour texture is 16.6 MB at 1080p, and
   // copying all of it over PCIe costs ~2.5 ms per generated frame; this compute pass writes packed
@@ -206,6 +209,10 @@ class Gpu {
   void recordConvertOutput();
   // P010/NV12 luma -> R8_UNORM for NVOF. dst is left in COMMON, which is what NVOF expects.
   void recordLuma(int slot, ID3D12Resource* dst);
+  // Mean |luma difference| between the two shared inputs, reduced into a 16x16 tile texture.
+  // Must be recorded before the passes and read with readCut() after endAndWait().
+  void recordLumaDiff();
+  bool readCut(double& mean, std::string& error);
   bool sharedTexturesEnabled() const { return shareInPso_ != nullptr; }
 
   void setProfiling(bool on) { profiling_ = on; }
@@ -280,6 +287,11 @@ class Gpu {
   D3D12_RESOURCE_STATES yuvOutUVState_ = D3D12_RESOURCE_STATE_COMMON;
   bool shareOutIsYuv_ = false;
   int shareBits_ = 0;
+  // 切镜检测：把两帧输入的亮度差按 16x16 块归约，主机侧取均值。跨镜头的一对会明显高于阈值，
+  // 此时调用方跳过该对的生成帧（否则会插出两张不同镜头混合的画面）。
+  ComPtr<ID3D12PipelineState> shareCutPso_;
+  ComPtr<ID3D12Resource> diffTex_, diffReadback_;
+  D3D12_RESOURCE_STATES diffState_ = D3D12_RESOURCE_STATE_COMMON;
   struct ShareParams {
     uint32_t width, height, chromaWidth, chromaHeight;
     float lumaOffset, lumaScale, chromaOffset, chromaScale;

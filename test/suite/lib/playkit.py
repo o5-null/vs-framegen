@@ -189,3 +189,70 @@ def make_clip(dest: Path, *, hdr: bool, width: int = 320, height: int = 240,
     ]
     dest.parent.mkdir(parents=True, exist_ok=True)
     return run(argv, cwd=dest.parent, timeout=120, monitor=False)
+
+
+def _encode_sdr(argv: list, dest: Path) -> Result:
+    """统一的 SDR 编码尾巴（8bit，BT.709 limited），给造片助手复用。"""
+    argv += [
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "6",
+        "-pix_fmt", "yuv420p", str(dest),
+    ]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return run(argv, cwd=dest.parent, timeout=120, monitor=False)
+
+
+def make_fade_clip(dest: Path, *, width: int = 320, height: int = 240,
+                   frames: int = 48) -> Result:
+    """整帧随时间单调变亮的片子（亮度只改均值，不改构图）。
+
+    用来抓「生成帧内容不随时间前进」：只要后面几对的生成帧还停在第一对的
+    亮度上，均值序列就纹丝不动。
+    """
+    exe = paths.ffmpeg()
+    if exe is None:
+        raise AssertionError("找不到 ffmpeg（装到 PATH 或设 VFI_FFMPEG）")
+
+    seconds = max(1.0, frames / 24.0)
+    body = (
+        f"geq=lum='16+200*N/{max(1, frames - 1)}':cb=128:cr=128,"
+        "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:"
+        "colorspace=bt709:range=limited"
+    )
+    argv = [
+        exe, "-hide_banner", "-y",
+        "-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r=24:d={seconds:g}",
+        "-vf", body,
+    ]
+    return _encode_sdr(argv, dest)
+
+
+def make_cut_clip(dest: Path, *, width: int = 320, height: int = 240,
+                  frames: int = 8, dark: int = 40, bright: int = 200) -> Result:
+    """硬切片子：``frames`` 帧暗场 → 同样多的亮场，切点在中间那一对之间。
+
+    切镜处若还插生成帧，两张片子会被混成中间亮度——肉眼就是「切镜后画面
+    先糊一下」；数值上表现为 dst 亮度出现既不属于暗场也不属于亮场的值。
+    """
+    exe = paths.ffmpeg()
+    if exe is None:
+        raise AssertionError("找不到 ffmpeg（装到 PATH 或设 VFI_FFMPEG）")
+
+    seconds = max(2.0 / 24.0, frames / 24.0)
+
+    graph = (
+        f"color=c=black:s={width}x{height}:r=24:d={seconds:g},"
+        f"geq=lum={dark}:cb=128:cr=128,format=yuv420p,"
+        "setparams=color_primaries=bt709:color_trc=bt709:"
+        "colorspace=bt709:range=limited[d];"
+        f"color=c=black:s={width}x{height}:r=24:d={seconds:g},"
+        f"geq=lum={bright}:cb=128:cr=128,format=yuv420p,"
+        "setparams=color_primaries=bt709:color_trc=bt709:"
+        "colorspace=bt709:range=limited[b];"
+        "[d][b]concat=n=2:v=1:a=0[out]"
+    )
+    argv = [
+        exe, "-hide_banner", "-y", "-f", "lavfi",
+        "-i", f"color=c=black:s={width}x{height}:r=24:d={seconds:g}",
+        "-filter_complex", graph, "-map", "[out]",
+    ]
+    return _encode_sdr(argv, dest)

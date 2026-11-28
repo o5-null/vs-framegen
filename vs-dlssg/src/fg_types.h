@@ -97,6 +97,10 @@ struct PlaneSink {
 
 struct GenerateResult {
   bool suppressed = false;  // runtime asked us to keep the real frame
+  // The two inputs differ so much that interpolating between them would blend two shots. The
+  // caller should show the real frames and drop the generated ones for this pair.
+  bool sceneCut = false;
+  double cutDiff = 0.0;  // mean |delta luma| (0..1) that produced sceneCut
   double evaluateMs = 0.0;  // GPU time spent on this frame
   // Host-side split, so a slow frame can be attributed without a profiler. uploadMs covers the
   // colour/motion upload buffers, readbackMs the map + half/YUV conversion + plane writes, and

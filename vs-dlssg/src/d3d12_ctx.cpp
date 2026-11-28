@@ -282,6 +282,38 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+// Scene-cut probe: average |luma delta| over a 16x16 grid of tiles. Each thread owns one tile and
+// walks it with a stride of two, so 640x360 costs a few thousand samples per pair.
+const char* kCutDiffShader = R"(
+cbuffer Params : register(b0) {
+  uint W, H, CW, CH;
+  float4 pad0;
+  float4 pad1;
+};
+
+Texture2D<float> A : register(t0);
+Texture2D<float> B : register(t1);
+RWTexture2D<float> Out : register(u0);
+
+[numthreads(4, 4, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= 16 || id.y >= 16) return;
+  const uint tw = max(1u, (W + 15u) / 16u);
+  const uint th = max(1u, (H + 15u) / 16u);
+  const uint x0 = id.x * tw;
+  const uint y0 = id.y * th;
+  float sum = 0.0;
+  uint n = 0;
+  for (uint y = y0; y < min(y0 + th, H); y += 2) {
+    for (uint x = x0; x < min(x0 + tw, W); x += 2) {
+      sum += abs(A.Load(int3(x, y, 0)) - B.Load(int3(x, y, 0)));
+      ++n;
+    }
+  }
+  Out[id.xy] = n ? sum / float(n) : 0.0;
+}
+)";
+
 D3D12_HEAP_PROPERTIES heapProps(D3D12_HEAP_TYPE type) {
   D3D12_HEAP_PROPERTIES p{};
   p.Type = type;
@@ -840,6 +872,7 @@ bool Gpu::enableSharedTextures(const fg::ColorFormat& format, std::string& error
   if (!makePso(kYuvToRgbShader, "kYuvToRgbShader", shareInPso_, shareRoot_.Get())) return false;
   if (!makePso(kRgbToSharedShader, "kRgbToSharedShader", shareOutPso_, shareRoot_.Get())) return false;
   if (!makePso(kLumaShader, "kLumaShader", shareLumaPso_, shareRoot_.Get())) return false;
+  if (!makePso(kCutDiffShader, "kCutDiffShader", shareCutPso_, shareRoot_.Get())) return false;
   if (!makePso(kRgbToYuv420Shader, "kRgbToYuv420Shader", shareOutYuvPso_, shareYuvRoot_.Get()))
     return false;
 
@@ -850,6 +883,42 @@ bool Gpu::enableSharedTextures(const fg::ColorFormat& format, std::string& error
   r = device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&shareHeap_));
   if (FAILED(r)) {
     error = hr("CreateDescriptorHeap (shared)", r);
+    return false;
+  }
+
+  // 16x16 tile grid for the scene-cut probe; 256 floats is a single mapped read per pair.
+  D3D12_RESOURCE_DESC dd{};
+  dd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  dd.Width = 16;
+  dd.Height = 16;
+  dd.DepthOrArraySize = 1;
+  dd.MipLevels = 1;
+  dd.Format = DXGI_FORMAT_R32_FLOAT;
+  dd.SampleDesc.Count = 1;
+  dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  D3D12_HEAP_PROPERTIES dp = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+  r = device_->CreateCommittedResource(&dp, D3D12_HEAP_FLAG_NONE, &dd,
+                                       D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                       IID_PPV_ARGS(&diffTex_));
+  if (FAILED(r)) {
+    error = hr("CreateCommittedResource (diff texture)", r);
+    return false;
+  }
+  D3D12_RESOURCE_DESC rb{};
+  rb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rb.Width = 16 * 256;
+  rb.Height = 1;
+  rb.DepthOrArraySize = 1;
+  rb.MipLevels = 1;
+  rb.Format = DXGI_FORMAT_UNKNOWN;
+  rb.SampleDesc.Count = 1;
+  rb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  D3D12_HEAP_PROPERTIES rp = heapProps(D3D12_HEAP_TYPE_READBACK);
+  r = device_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &rb,
+                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                       IID_PPV_ARGS(&diffReadback_));
+  if (FAILED(r)) {
+    error = hr("CreateCommittedResource (diff readback)", r);
     return false;
   }
   return true;
@@ -1264,6 +1333,88 @@ void Gpu::recordLuma(int slot, ID3D12Resource* dst) {
   transition(shareIn_[slot].Get(), shareInState_[slot], D3D12_RESOURCE_STATE_COMMON);
 }
 
+void Gpu::recordLumaDiff() {
+  if (!shareCutPso_ || !shareIn_[0] || !shareIn_[1] || !diffTex_ || !diffReadback_) return;
+  transition(shareIn_[0].Get(), shareInState_[0],
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(shareIn_[1].Get(), shareInState_[1],
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(diffTex_.Get(), diffState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+  ID3D12DescriptorHeap* heaps[] = {shareHeap_.Get()};
+  list_->SetDescriptorHeaps(1, heaps);
+  list_->SetComputeRootSignature(shareRoot_.Get());
+  list_->SetPipelineState(shareCutPso_.Get());
+
+  const UINT inc =
+      device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_CPU_DESCRIPTOR_HANDLE h = shareHeap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+  sd.Format = shareBits_ == 8 ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM;
+  sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.Texture2D.MipLevels = 1;
+  sd.Texture2D.PlaneSlice = 0;
+  device_->CreateShaderResourceView(shareIn_[0].Get(), &sd, h);
+  h.ptr += inc;
+  device_->CreateShaderResourceView(shareIn_[1].Get(), &sd, h);
+  h.ptr += inc;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+  ud.Format = DXGI_FORMAT_R32_FLOAT;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device_->CreateUnorderedAccessView(diffTex_.Get(), nullptr, &ud, h);
+
+  D3D12_GPU_DESCRIPTOR_HANDLE g = shareHeap_->GetGPUDescriptorHandleForHeapStart();
+  list_->SetComputeRootDescriptorTable(0, g);
+  g.ptr += 2 * inc;
+  list_->SetComputeRootDescriptorTable(1, g);
+  list_->SetComputeRoot32BitConstants(2, 12, &shareParams_, 0);
+  list_->Dispatch(4, 4, 1);
+
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  barrier.UAV.pResource = diffTex_.Get();
+  list_->ResourceBarrier(1, &barrier);
+  transition(diffTex_.Get(), diffState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = diffReadback_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+  dst.PlacedFootprint.Footprint.Width = 16;
+  dst.PlacedFootprint.Footprint.Height = 16;
+  dst.PlacedFootprint.Footprint.Depth = 1;
+  dst.PlacedFootprint.Footprint.RowPitch = 256;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = diffTex_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+  transition(shareIn_[0].Get(), shareInState_[0], D3D12_RESOURCE_STATE_COMMON);
+  transition(shareIn_[1].Get(), shareInState_[1], D3D12_RESOURCE_STATE_COMMON);
+}
+
+bool Gpu::readCut(double& mean, std::string& error) {
+  mean = 0.0;
+  if (!diffReadback_) return false;
+  const D3D12_RANGE range{0, 16 * 256};
+  void* p = nullptr;
+  const HRESULT r = diffReadback_->Map(0, &range, &p);
+  if (FAILED(r)) {
+    error = hr("Map (diff readback)", r);
+    return false;
+  }
+  const float* row = static_cast<const float*>(p);
+  double sum = 0.0;
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 16; ++x) sum += row[size_t(y) * 64 + size_t(x)];
+  }
+  diffReadback_->Unmap(0, nullptr);
+  mean = sum / 256.0;
+  return true;
+}
+
 void Gpu::recordYuv420Convert() {
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(yuv_.Get(), yuvState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1452,6 +1603,21 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
 }
 
 void Gpu::recordEvaluated() { mark(2); }
+
+void Gpu::recordOutputProbe() {
+  if (!readback_ || !output_) return;
+  transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = readback_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint = colorFootprint_;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = output_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
 
 void Gpu::recordPostEvaluate() {
   if (yuvPso_) {

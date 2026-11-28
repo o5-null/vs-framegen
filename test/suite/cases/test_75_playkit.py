@@ -40,17 +40,20 @@ def env():
 
 
 def _run(case, env, clip: str, *, frames: int = 2, name: str = "playkit",
-         probe: list[str] | None = None):
+         probe: list[str] | None = None, multi: int = 2,
+         env_extra: dict[str, str] | None = None):
     exe, bridge = env
     r = case.run(name)
+    merged = {"PLAYKIT_DSTSTAT": "1"}
+    merged.update(env_extra or {})
     cap = display.capture_display(
         exe,
         clip,
         cwd=r.dir,
         frames=frames,
-        pre=[playkit.vf_chain(exe, bridge)],
+        pre=[playkit.vf_chain(exe, bridge, multi=multi)],
         extra=["--hwdec=d3d11va", "--gpu-context=d3d11"],
-        env={"PLAYKIT_DSTSTAT": "1"},
+        env=merged,
         probe=probe,
         log_level="all=info,playkit=trace,vf=trace",
         timeout=120,
@@ -190,3 +193,43 @@ def test_generated_frames_do_not_flicker_on_display(case, env):
     deltas = metrics.deltas(metrics.rgb(data))
     worst = float(deltas.max())
     assert worst < 0.004, f"补帧后帧间差过大（闪）：{deltas}"
+
+
+def test_multi_2_generated_frames_follow_the_source(case, env):
+    """multi=2：每一对都要产出"中点"帧，亮度必须跟着源片一起变。
+
+    实测缺陷：引擎把 ``multiFrameCount`` 从 1 抬到 2，运行时以为还会再来一张
+    第三点帧，于是永远不提交这一对；整段视频的生成帧都停在第一对上，表现为
+    「原生帧卡住 / 切镜后顺序乱了」。
+    """
+    clip = case.base / "bt709_fade.mp4"
+    made = playkit.make_fade_clip(clip)
+    assert made.ok, made.tail()
+
+    cap, report = _run(case, env, str(clip), frames=6, name="multi2", multi=2)
+    ys = [s.y for s in report.dst]
+    assert len(ys) >= 2, f"生成的帧太少，没法判断是否前进：{ys}\n{cap.log[-2000:]}"
+    span = max(ys) - min(ys)
+    assert span > 2.0, f"multi=2 的生成帧没有跟着源片前进（亮度全在 {ys}）"
+
+
+def test_scene_cut_drops_the_generated_frames(case, env):
+    """切镜那一对不能插帧，否则两张片子被混成中间亮度。
+
+    素材是「8 帧暗场 + 8 帧亮场」的硬切。生成帧若跨镜混合，dst 亮度会出现
+    既不属于暗场也不属于亮场的值；正确的行为是切点直接跳到亮场。
+    """
+    clip = case.base / "bt709_cut.mp4"
+    made = playkit.make_cut_clip(clip, frames=3, dark=40, bright=200)
+    assert made.ok, made.tail()
+
+    cap, report = _run(case, env, str(clip), frames=30, name="cut", multi=6)
+    ys = [s.y for s in report.dst]
+    assert len(ys) >= 6, f"生成的帧太少，没法判断切镜处理：{ys}\n{cap.log[-2000:]}"
+
+    dark = [y for y in ys if y < 80]
+    bright = [y for y in ys if y > 150]
+    between = [y for y in ys if 80 <= y <= 150]
+    assert dark, f"暗场没有生成帧，统计不全：{ys}"
+    assert bright, f"亮场没有生成帧，统计不全：{ys}"
+    assert not between, f"切镜处仍有跨镜混合帧：{between}（完整序列 {ys}）"
