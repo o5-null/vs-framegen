@@ -69,6 +69,14 @@ struct VdlssgBridgeStats {
   int suppressed;
 };
 
+// Bump when the shape of the shared output changes.  ABI 2 lets the bridge
+// fill an NV12/P010 texture itself; older bridges only write RGBA8, so the
+// filter has to fall back to the D3D11 video processor instead of handing
+// them a plane-typed texture (which removes the D3D12 device).
+#define VDLSSG_BRIDGE_ABI 2
+
+__declspec(dllexport) int vdlssg_bridge_abi(void) { return VDLSSG_BRIDGE_ABI; }
+
 __declspec(dllexport) void* vdlssg_bridge_create(
     uint32_t luid_low, int32_t luid_high, uint32_t width, uint32_t height, int bits, int matrix,
     int full_range, const wchar_t* proxy_dir, char* error, size_t error_cap) {
