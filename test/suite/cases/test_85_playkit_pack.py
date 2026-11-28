@@ -114,6 +114,22 @@ def _check_vs(name: str, m) -> None:
     got = len(m.frame_files())
     assert got, f"{name} 没有输出帧\n\n{m.log[-1500:]}"
 
+    # k7f_vpypar 面板脚本会在 vf 观察器里按状态重建链；重建错了一次就会把
+    # vapoursynth 整条删掉（只剩 format），此时没有 error、照样有输出帧——
+    # 用户看到的就是"补帧不生效但日志没报错"。所以再看一眼链的最后形态。
+    # 预设多由 --vf 直接上链，面板若中途重建会留下一条运行时 "property: vf="；
+    # 两者都看，取最后一条 vf 形态（没有任何运行时设置就以命令行那条为准）。
+    sets = [ln for ln in m.log_lines if "property: vf=" in ln]
+    last = sets[-1] if sets else next(
+        (ln for ln in m.log_lines if "Command line options:" in ln), ""
+    )
+    assert last, f"{name} 日志里没有 vf 记录\n\n{m.log[-1500:]}"
+    assert "vapoursynth" in last, (
+        f"{name} 的滤镜链在运行中被清空了（最后一条 vf 没有 vapoursynth）：\n  "
+        + last
+        + f"\n\n{m.log[-1500:]}"
+    )
+
 
 def test_every_vs_preset_runs(case, manifest):
     """每个档位启用了几条 VS 预设，就起几次 mpv，逐条检查是否真的初始化。"""
