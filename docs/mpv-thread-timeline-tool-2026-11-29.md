@@ -185,7 +185,7 @@ lanczos 这种每帧工作量，`threads=4` 已经能拿到 0.53/0.83 ≈ 64% �
 | 时基 | `QueryPerformanceCounter` / `QueryPerformanceFrequency`。与 Python 的 `time.perf_counter_ns()` 是同一条时钟，只差常数偏移（`_clock_offset_ns()` 取 7 次采样中位数） |
 | 行格式 | JSONL。`{"t":<QPC>,"tid":...,"cat":"vfg","name":"generate","d":<QPC 差>,"args":{...}}`，首行 meta `{"ph":"M","qpc_freq":...,"pid":...}` |
 | 收端 | `CreateNamedPipeW` + 阻塞 `ConnectNamedPipe`；一段连接断开后回到等待，下一次播放还能接上 |
-| 发送失败 | 关句柄、置 `INVALID_HANDLE_VALUE`，之后全部丢弃，不重连 |
+| 发送失败 | 关句柄、置 `INVALID_HANDLE_VALUE`，之后丢弃本段并每 250 ms 限速重连（最初只重试 20×10 ms 就永久放弃，导致对已运行进程收不到） |
 
 `t` 和 `d` **都是 QPC 周期数，不是纳秒**（读端除以 `qpc_freq` 换算）。这一点最初搞错过，
 自测里 5 条 3 ms 的事件全被读成 0.03 ms —— `_tracetest.py` 就是为守住这个换算写的。
@@ -234,6 +234,52 @@ scene     229 次  中位  2.18 ms  p90  2.86 ms  合计 0.48 s  线程 24
 - **GUI 里打点行一度完全不出现**：最初是 `TracePipe` 在 `SamplerThread.run()` 里才建（太晚），
   提到 `MainWindow._ensure_tracer()` 后仍不通；真正的原因还是插件的 200 ms 单次重试。改成
   限速重连后立刻好了。
+
+## 判定的瞬时事件：切镜与去重
+
+`pair`/`scene`/`generate` 是"一段时间"，而插件里有两类**一次性判定**，占不满一格采样：
+
+| 名字 | 位置 | args |
+|---|---|---|
+| `cut` | `frame_gen.cpp` 的 `if (sceneCut)` 分支，在 `copyFrameWithProps` 之前 | `n` `src` `slot` `by`（`ext`/`builtin`）`hog` `next` `prev` |
+| `dup` | `if (duplicate)` 分支，同样在拷贝之前 | `n` `src` `slot` `by`（`all`/`threshold`）`block_max` `all` |
+
+两者都用 `vtrace::instant()` 发送（**没有 `d` 字段**）。这带来三个连锁改动：
+
+1. `vgtrace.summary()` 给每条事件加 `"instant": d is None`，泳道级 `instant` 用
+   `all(e["instant"] for e in ...)` 汇总 —— 注意不能用 `e["dur_ns"]`，out 里键名是 `dur_ms`。
+2. `render.py` / `timeline.js` 把 instant 行从泳道区挪到曲线下方的**标记带**（16 px 高，
+   `cut` 珊瑚色 `#f48771`、`dup` 米黄 `#d7ba7d`，竖线用 `Math.round(x)+0.5` 保证 1 px 不发虚）。
+   悬停标记给判定依据：`cut` 显示 hog 距离与内外检测器来源，`dup` 显示 `block_max` 与是否"全部视为重复"。
+3. `report()` 对 instant 行改印「（瞬时，画成标记带）」，不再印中位/合计（它们恒为 0）。
+
+去重很常见（本片源 8 s 里 7 次），切镜则稀疏（同一段 7～19 次）。`--vf=vapoursynth=...:user-data=duplicate=1`
+能把阈值设成"全算重复"，专门用来验证 `dup` 打点：实测 104 条，`block_max` 恒为 0。
+
+## 时间轴的两种进度模式
+
+工具栏「进度」下拉，机制不同：
+
+| 模式 | 数据来源 | 行为 |
+|---|---|---|
+| 跟随最新（Chrome 式） | 无 | 视窗贴在最新采样点往右滚，播放/暂停都照常刷新 |
+| 跟随 mpv 播放位置 | mpv JSON IPC 的 `time-pos` | 视窗跟着画面走，暂停即停 |
+| 手动 | —— | 拖动/滚轮后自动进入 |
+
+`mpvipc.py` 是一个最小 IPC 客户端：`observe_property` 订阅 `time-pos`/`pause`/`speed`/`duration`/`path`
+（id 1–5），每条通知记下 `since = perf_counter()`。`timeline.js` 把它换成录像时间的公式是
+
+```
+wall = since_perf - t_start_ns          # 事件时间戳就是 perf_counter_ns 域
+mediaToWall(pos) = 该 pos 附近两个锚点之间线性插值（越界用 a.wall + (pos-a.pos)*1000/speed）
+```
+
+锚点在每次 `setMedia()` 时压入（`[{pos, wall, speed}]`，最多 240 条），所以 seek 之后重新打锚点即可
+继续跟随，不需要重启采样。
+
+**踩坑**：`DEFAULT_PIPE` 一度也叫 `mpv-threadwatch`，和打点管道重名，mpv 报
+`[ipc] Couldn't create first pipe instance: 0x800700e7`（名字被占用），IPC 完全不通。现在 IPC 用
+`mpv-threadwatch-ipc`，两个管道分开。
 
 ## Windows 等待原因的局限
 

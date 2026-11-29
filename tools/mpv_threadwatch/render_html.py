@@ -62,13 +62,15 @@ PAGE = """<!DOCTYPE html>
     <span><i class="sw" style="background:#242424;border:1px solid #444"></i>Waiting(阻塞)</span>
     <span><i class="sw" style="background:#3a2f18;border:1px solid #5a4a1e"></i>Gone(已退出)</span>
     <span><i class="sw" style="background:#4ec9b0"></i>并行度</span>
+    <span><i class="sw" style="background:#f48771"></i>cut 切镜</span>
+    <span><i class="sw" style="background:#d7ba7d"></i>dup 去重</span>
   </span>
 </header>
 <div id="wrap">
   <canvas id="cv"></canvas>
   <div id="tip"></div>
 </div>
-<div id="hint">滚轮缩放时间轴 · 拖动平移 · 双击跟随最新 · 悬停看该刻详情</div>
+<div id="hint">滚轮缩放时间轴 · 拖动平移 · 双击跟随最新 · 悬停看该刻详情（切镜/去重标记在泳道上方的标记带里）</div>
 <table id="tbl"></table>
 <script>
 __TIMELINE_JS__
@@ -112,14 +114,18 @@ def slim(summary, min_share=0.002):
         } for l in lanes],
     }
     tr = summary.get("trace") or {}
-    rows = sorted((tr.get("lanes") or []), key=lambda g: (g["cat"], g["name"]))
+    rows = sorted((tr.get("lanes") or []),
+                  key=lambda g: (g["name"] != "cut", g["name"] != "dup", g["cat"], g["name"]))
     out["trace"] = [{
         "name": g["name"],
         "cat": g["cat"],
         "count": g["count"],
         "median_ms": round(g["median_ms"], 3),
-        "events": [[round(e["t_ms"], 3), round(max(e["dur_ms"], 0.0), 3)]
-                   for e in g["events"]],
+        "instant": bool(g.get("instant")),
+        "events": ([[round(e["t_ms"], 3), 0.0, e.get("args") or {}] for e in g["events"]]
+                   if g.get("instant")
+                   else [[round(e["t_ms"], 3), round(max(e["dur_ms"], 0.0), 3)]
+                         for e in g["events"]]),
     } for g in rows] if rows else []
     return out
 

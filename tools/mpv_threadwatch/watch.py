@@ -80,7 +80,7 @@ def main():
     args = ap.parse_args()
 
     child = None
-    # 打点管道要先建好，插件才有地方连（它只重试约 200 ms）
+    # 打点管道要先建好，插件才有地方连（否则它要惰性重试一会儿才接上）
     tracer = None
     if not args.no_trace:
         from vgtrace import TracePipe
@@ -106,6 +106,9 @@ def main():
                 raise SystemExit("mpv 在预热期间退出")
             time.sleep(0.2)
 
+    # 预热期间插件可能已经在发事件（尤其是盯着已在跑的 mpv），采样起点必须重新对齐
+    if tracer is not None:
+        tracer.clear()
     s = Sampler(pid, args.interval, args.state_period).prepare()
     print(f"pid={pid}  TSC={s.ticks_per_ns:.4f} ticks/ns  "
           f"线程数={len(s.tracks)}  状态周期={s.state_period_ms:.0f} ms")

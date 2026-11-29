@@ -122,6 +122,15 @@ class TracePipe:
 
     # ---- 收 ----
 
+    def clear(self):
+        """丢掉已收的事件（换一次采样时用，避免上次运行/上一个进程的数据混进来）。
+
+        连接数与 pid 都不清：它们是这个监听器的事实，不是事件数据。
+        """
+        with self._lock:
+            self.events.clear()
+            self.bad_lines = 0
+
     def _serve(self):
         while not self._stop.is_set():
             h = k32.CreateNamedPipeW(self.pipe_name, PIPE_ACCESS_INBOUND,
@@ -212,9 +221,18 @@ class TracePipe:
         out = []
         for e in evs:
             d = e.get("dur_ns")
+            t_ms = (e["t_ns"] - epoch_ns) / 1e6
+            dur_ms = (d / 1e6) if d is not None else 0.0
+            # 起播那一两帧可能在采样开始前就已经跑起来了（尤其 --warmup 之后第一次
+            # getFrame 卡了好几秒），整段落在窗口之前就直接丢掉，免得横轴被它拉歪。
+            # 给 50 ms 容差，跨在起点上的事件照留。
+            if t_ms + dur_ms < -50.0:
+                continue
             out.append({
-                "t_ms": (e["t_ns"] - epoch_ns) / 1e6,
-                "dur_ms": (d / 1e6) if d is not None else 0.0,
+                "t_ms": t_ms,
+                "dur_ms": dur_ms,
+                # 没有 d 字段 = 瞬时点（cut/dup 这种一次性判定）
+                "instant": d is None,
                 "name": e["name"],
                 "cat": e["cat"],
                 "tid": e["tid"],
@@ -237,6 +255,8 @@ class TracePipe:
                 "count": len(evs2),
                 "median_ms": med,
                 "total_ms": sum(durs),
+                # 全是瞬时点（没有 d 字段）→ 前端画成标记带里的竖线，不占一行泳道
+                "instant": all(e["instant"] for e in evs2),
                 "tids": sorted({e["tid"] for e in evs2 if e["tid"] is not None}),
                 "events": evs2,
             })
@@ -259,6 +279,10 @@ def report(summary):
     lines = [f"打点：{len(summary['events'])} 条，来自 pid {summary['pid']}，"
              f"管线 {summary['connections']} 段连接"]
     for l in summary["lanes"]:
+        if l.get("instant"):
+            # 瞬时判定没有时长，中位/合计没有意义
+            lines.append(f"  {l['name']:<10}{l['count']:5d} 次   （瞬时，画成标记带）")
+            continue
         lines.append(f"  {l['name']:<10}{l['count']:5d} 次"
                      f"  中位 {l['median_ms']:7.2f} ms"
                      f"  合计 {l['total_ms'] / 1000:7.2f} s"

@@ -45,30 +45,44 @@ def _trace_rows(summary, min_count=1):
     """插件推来的打点，按事件名分组；返回画图需要的行。"""
     tr = summary.get("trace") or {}
     rows = [g for g in (tr.get("lanes") or []) if g["count"] >= min_count]
-    rows.sort(key=lambda g: (g["cat"], g["name"]))
+    # 瞬时判定（cut/dup）排最前，跟交互界面里的顺序一致
+    rows.sort(key=lambda g: (g["name"] not in ("cut", "dup"), g["cat"], g["name"]))
     return rows
+
+
+# 事件颜色：区间事件统一青色，切镜/去重各自给一个醒目色
+TRACE_COLS = {"cut": "#f48771", "dup": "#d7ba7d"}
 
 
 def _draw_trace(ax, rows, label_x, span_s, y_start):
     """打点区画在线程泳道下方（y_start 起往下），每行一个事件名。
 
-    行的横条就是事件时长；瞬时事件（没有时长）给一个按总跨度折算的窄条，
-    否则零宽度的矩形什么也看不见。
+    区间事件画横条；瞬时事件（没有时长）画竖线——它是一次判定，不是一段时间。
     """
     row_h, gap = 0.58, 0.16
     y = y_start + 0.1
     for g in rows:
         y0 = y
         evs = g["events"]
+        instant = bool(g.get("instant"))
+        col = TRACE_COLS.get(g["name"], ACCENT)
         lefts = np.array([e["t_ms"] / 1000.0 for e in evs])
-        durs = np.array([max(e["dur_ms"], 0.0) / 1000.0 for e in evs])
-        floor = max(span_s * 0.0008, 1e-5)
-        durs = np.maximum(durs, floor)
-        ax.broken_barh(list(zip(lefts, durs)), (y0, row_h), facecolors=ACCENT,
-                       alpha=0.55, linewidth=0, zorder=3)
-        ax.text(label_x, y0 + row_h / 2,
-                f"{g['name']}   {g['count']} 次   中位 {g['median_ms']:.2f} ms",
-                color=ACCENT, fontsize=8, ha="right", va="center", clip_on=False)
+        if instant:
+            # 竖线：从行底穿到行顶，宽度按总跨度折算，否则看起来是空的
+            w = max(span_s * 0.0006, 1e-5)
+            ax.broken_barh(list(zip(lefts - w / 2, np.full(len(lefts), w))),
+                           (y0 + 0.06, row_h - 0.12), facecolors=col,
+                           alpha=0.9, linewidth=0, zorder=4)
+            note = f"{g['name']}   {g['count']} 次"
+        else:
+            durs = np.array([max(e["dur_ms"], 0.0) / 1000.0 for e in evs])
+            floor = max(span_s * 0.0008, 1e-5)
+            durs = np.maximum(durs, floor)
+            ax.broken_barh(list(zip(lefts, durs)), (y0, row_h), facecolors=col,
+                           alpha=0.55, linewidth=0, zorder=3)
+            note = f"{g['name']}   {g['count']} 次   中位 {g['median_ms']:.2f} ms"
+        ax.text(label_x, y0 + row_h / 2, note,
+                color=col, fontsize=8, ha="right", va="center", clip_on=False)
         y = y0 + row_h + gap
     return y - y_start
 

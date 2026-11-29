@@ -45,16 +45,18 @@ class SamplerThread(QThread):
     meta = Signal(object)      # {pid, ticks_per_ns, interval_ms}
     tick = Signal(object)      # {dt:[...], cores, samples, lanes:[...]}
     traceRows = Signal(object)  # [{name,cat,count,median_ms,events:[[t,dur]]}]
+    mediaState = Signal(object)  # {pos, speed, pause, wall}，wall 是换算到采样横轴的 ms
     failed = Signal(str)
 
     def __init__(self, pid, interval_ms=10.0, use_trace=True, max_lanes=28,
-                 tracer=None, parent=None):
+                 tracer=None, media=None, parent=None):
         super().__init__(parent)
         self.pid = int(pid)
         self.interval_ms = float(interval_ms)
         self.use_trace = use_trace and tracer is not None
         self.max_lanes = int(max_lanes)
         self.tracer = tracer          # 外部先建好（必须早于插件 init）
+        self.media = media            # mpvipc.MpvIpc，可为 None（不看播放位置）
         self._run = True
         self.sampler = None
 
@@ -73,6 +75,7 @@ class SamplerThread(QThread):
             })
             sent = 0
             last_trace = 0.0
+            last_media = 0.0
             while self._run:
                 t0 = time.perf_counter()
                 s.step()
@@ -83,6 +86,9 @@ class SamplerThread(QThread):
                 if tracer is not None and t0 - last_trace > 0.2:
                     last_trace = t0
                     self.traceRows.emit(self._trace(tracer, s.t_start_ns))
+                if self.media is not None and t0 - last_media > 0.1:
+                    last_media = t0
+                    self._emit_media(s)
                 spend = time.perf_counter() - t0
                 nap = self.interval_ms / 1000.0 - spend
                 if nap > 0:
@@ -149,16 +155,42 @@ class SamplerThread(QThread):
             "dropped": dropped,
         }
 
+    def _emit_media(self, s):
+        """把 mpv 的播放位置换算到采样横轴上，前端才能定位。
+
+        mpvipc 每收到一次 time-pos 就记下当时 perf_counter 的读数；这里把它减去
+        采样起点，就是这条位置在时间线上的横坐标。seek 会让位置跳，所以每次都
+        带一个新的锚点过去，前端按锚点分段插值。
+        """
+        try:
+            snap = self.media.snapshot()
+        except Exception:                        # noqa: BLE001
+            return
+        if snap.get("pos") is None:
+            return
+        since = snap.get("since")
+        wall_ms = ((since * 1e9 - s.t_start_ns) / 1e6) if since else None
+        self.mediaState.emit({
+            "pos": snap["pos"],
+            "pause": bool(snap.get("pause")),
+            "speed": snap.get("speed") or 1.0,
+            "wall": wall_ms,
+        })
+
     @staticmethod
     def _trace(tracer, epoch_ns):
         tr = tracer.summary(epoch_ns=epoch_ns)
-        rows = sorted((tr.get("lanes") or []), key=lambda g: (g["cat"], g["name"]))
+        rows = sorted((tr.get("lanes") or []),
+                      key=lambda g: (g["name"] != "cut", g["name"] != "dup", g["cat"], g["name"]))
         return [{
             "name": g["name"],
             "cat": g["cat"],
             "count": g["count"],
             "median_ms": round(g["median_ms"], 3),
-            "events": [[round(e["t_ms"], 2), round(max(e["dur_ms"], 0.0), 3)]
+            "instant": bool(g.get("instant")),
+            # cut/dup 这类瞬时事件把 args 带上，悬停和表里才能看到是哪一帧、凭什么判的
+            "events": [[round(e["t_ms"], 2), 0.0, e.get("args") or {}] if g.get("instant")
+                       else [round(e["t_ms"], 2), round(max(e["dur_ms"], 0.0), 3)]
                        for e in g["events"]],
         } for g in rows]
 
@@ -176,6 +208,7 @@ class MainWindow(QMainWindow):
         self.pending_js = []
         self.page_ready = False
         self.tracer = None          # 命名管道服务端，整个窗口生命周期内只建一次
+        self.media = None           # mpvipc 客户端（可选，看播放位置时才建）
 
         self.view = QWebEngineView(self)
         self.view.loadFinished.connect(self._on_load)
@@ -234,11 +267,14 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.spin_span)
 
         tb.addSeparator()
-        self.act_follow = QAction("跟随最新", self)
-        self.act_follow.setCheckable(True)
-        self.act_follow.setChecked(True)
-        self.act_follow.toggled.connect(lambda on: self._js(f"Timeline.setFollow({str(on).lower()})"))
-        tb.addAction(self.act_follow)
+        tb.addWidget(QLabel(" 进度 "))
+        self.combo_prog = QComboBox(self)
+        # 两种进度：live 像 Chrome 录制面板一直往右滚；playback 跟着 mpv 的时间走
+        self.combo_prog.addItem("跟随最新（Chrome 式）", "live")
+        self.combo_prog.addItem("跟随 mpv 播放位置", "playback")
+        self.combo_prog.addItem("手动", "off")
+        self.combo_prog.currentIndexChanged.connect(self._on_progress)
+        tb.addWidget(self.combo_prog)
 
         tb.addSeparator()
         act_png = QAction("导出 PNG…", self)
@@ -328,6 +364,48 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"打点管道启动失败：{e}")
         return self.tracer
 
+    # ---- 播放进度 ----
+
+    def _progress(self):
+        """当前进度模式（'live' / 'playback' / 'off'）。"""
+        d = self.combo_prog.currentData()
+        return d or "live"
+
+    def _on_progress(self, _i):
+        mode = self._progress()
+        if mode == "playback":
+            self._ensure_media()
+        self._js(f"Timeline.setProgress({json.dumps(mode)})")
+        if mode == "live":
+            self.statusBar().showMessage("跟随最新：视窗贴在最新数据上")
+            return
+        if mode == "off":
+            self.statusBar().showMessage("手动：拖动/滚轮定位，双击回到跟随最新")
+            return
+        # playback：把缺 IPC 的原因说清楚
+        snap = self.media.snapshot() if self.media is not None else {}
+        if not snap.get("connected"):
+            try:
+                import mpvipc
+                hint = mpvipc.pipe_path(mpvipc.DEFAULT_PIPE)
+            except Exception:                    # noqa: BLE001
+                hint = r"\\.\pipe\mpv-threadwatch-ipc"
+            self.statusBar().showMessage(
+                f"要跟播放位置，需要 mpv 带 --input-ipc-server={hint} 启动")
+        else:
+            self.statusBar().showMessage("进度跟随 mpv 播放位置")
+
+    def _ensure_media(self):
+        """按需起 mpv 的 IPC 客户端；连不上只是没有进度，不影响采样。"""
+        if self.media is None:
+            try:
+                import mpvipc
+                self.media = mpvipc.attach()
+            except Exception as e:               # noqa: BLE001
+                self.statusBar().showMessage(f"播放进度不可用：{e}")
+                self.media = None
+        return self.media
+
     def start_sampling(self):
         pid = self._current_pid()
         if pid is None:
@@ -340,14 +418,19 @@ class MainWindow(QMainWindow):
             self.stop_sampling()
         self.trace_cache = []
         tracer = self._ensure_tracer()
+        media = self._ensure_media()
+        # 清掉上一次采样（或上一次播放）留下的事件，否则时间轴起点对不上
+        if tracer is not None:
+            tracer.clear()
         self._js("Timeline.live({pid:%d})" % pid)
-        self._js(f"Timeline.setFollow({str(self.act_follow.isChecked()).lower()})")
         self._js(f"Timeline.setSpan({self.spin_span.value() * 1000})")
+        self._js(f"Timeline.setProgress({json.dumps(self._progress())})")
         self.thread = SamplerThread(pid, self.spin_itv.value(), use_trace=True,
-                                    tracer=tracer, parent=self)
+                                    tracer=tracer, media=media, parent=self)
         self.thread.meta.connect(self._on_meta)
         self.thread.tick.connect(self._on_tick)
         self.thread.traceRows.connect(self._on_trace)
+        self.thread.mediaState.connect(self._on_media)
         self.thread.failed.connect(self._on_failed)
         self.thread.start()
         self.btn_start.setEnabled(False)
@@ -373,13 +456,24 @@ class MainWindow(QMainWindow):
         import shlex
         argv = shlex.split(cmd, posix=False)
         argv = [a.strip('"') for a in argv]
-        # 管道必须先于子进程：插件 init 时只重试约 200 ms 就连不上了
+        # 跟随播放位置需要 mpv 的 JSON IPC；没写就补上，否则这个模式用不了
+        try:
+            import mpvipc
+            pipe = mpvipc.DEFAULT_PIPE
+        except Exception:                        # noqa: BLE001
+            pipe = None
+        if pipe and not any(a.startswith("--input-ipc-server") for a in argv):
+            argv.append(f"--input-ipc-server=\\\\.\\pipe\\{pipe}")
+        # 管道先于子进程建好：插件虽然会每 250 ms 惰性重连，但先建好仍最稳
         self._ensure_tracer()
         try:
             self.child = subprocess.Popen(argv)
         except OSError as e:
             QMessageBox.critical(self, "启动失败", str(e))
             return
+        # 客户端可以立刻连：连不上会自己退避重试，mpv 起来后自然接上
+        if self._progress() == "playback":
+            self._ensure_media()
         QTimer.singleShot(600, lambda: self._select_pid(self.child.pid))
         QTimer.singleShot(700, self.start_sampling)
         self.statusBar().showMessage(f"已启动 pid {self.child.pid}")
@@ -387,7 +481,7 @@ class MainWindow(QMainWindow):
     def _on_meta(self, m):
         self._js(f"Timeline.live({{pid:{m['pid']},interval_ms:{m['interval_ms']}}});"
                  f"Timeline.setSpan({self.spin_span.value() * 1000});"
-                 f"Timeline.setFollow({str(self.act_follow.isChecked()).lower()})")
+                 f"Timeline.setProgress({json.dumps(self._progress())})")
         if self.trace_cache:
             self._js("Timeline.setTrace(%s)" % json.dumps(self.trace_cache,
                                                           ensure_ascii=False))
@@ -403,6 +497,10 @@ class MainWindow(QMainWindow):
     def _on_trace(self, rows):
         self.trace_cache = rows
         self._js("Timeline.setTrace(%s)" % json.dumps(rows, ensure_ascii=False,
+                                                      separators=(",", ":")))
+
+    def _on_media(self, m):
+        self._js("Timeline.setMedia(%s)" % json.dumps(m, ensure_ascii=False,
                                                       separators=(",", ":")))
 
     def _on_failed(self, msg):
@@ -458,6 +556,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self.stop_sampling()
+        if self.media is not None:
+            try:
+                self.media.stop()
+            except Exception:                    # noqa: BLE001
+                pass
         if self.child is not None and self.child.poll() is None:
             try:
                 self.child.terminate()

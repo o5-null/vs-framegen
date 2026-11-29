@@ -40,11 +40,25 @@ Qt 外壳（工具栏 / 进程下拉 / 启动并采样 / 导出）套一个 `QWe
 - 导出 PNG（截窗口）、HTML（内嵌当前数据，可离线打开）、JSON
 - 进程下拉按线程数排序，或直接在命令行框里写 `mpv.exe "x.mkv" ...` 由它拉起
 
+**时间进度两种模式**（工具栏「进度」下拉）：
+
+| 模式 | 行为 | 适合 |
+|---|---|---|
+| 跟随最新（Chrome 式） | 视窗一直贴在最新数据上往右滚，播放/暂停都照常刷 | 看"现在"在干什么、抓卡顿 |
+| 跟随 mpv 播放位置 | 视窗跟着 mpv 的 `time-pos` 走，暂停时停住；只在这段视频有对应采样时才动 | 看某一秒画面当时发生了什么 |
+| 手动 | 拖动/滚轮后自动进入，视窗不再动 | 回头细看某一段 |
+
+"跟随 mpv 播放位置"需要 mpv 开启 JSON IPC：命令行里没写 `--input-ipc-server` 时
+GUI 会自动追加 `--input-ipc-server=\\.\pipe\mpv-threadwatch-ipc`；盯一个**已经跑起来**的 mpv
+则要它启动时带上这一项（注意它和打点管道 `\\.\pipe\mpv_threadwatch` 是两个不同的管道）。两种时间轴通过插件打点的锚点对齐，seek 会重新打锚点后继续跟随。
+
 ![桌面界面实拍](samples/gui_live.png)
 
-上面这张是真实采集：1080p HEVC 硬解 + VFG 2x 补帧，8 s 窗宽。顶部三行是插件打点
-（`generate` 每次补帧的生成耗时、`pair` 一次 getFrame 调用、`scene` 场景检测），
-下面依次是合并后的未命名线程、vo、lua/osc 和 16 个 HEVC 切片线程。
+上面这张是真实采集：1080p HEVC 硬解 + VFG 2x 补帧，8 s 窗宽、453 格 × 10 ms。顶部是总并行度
+曲线（峰值 2.25 核、均值 1.00 核），下面是切镜/去重标记带（这一段的 6 次 `cut` 画成珊瑚色竖线，
+本段没有出现 `dup`），再往下三行插件打点（`generate` 每次补帧 214 次中位 22.5 ms、`pair` 440 次
+1.3 ms、`scene` 220 次 3.7 ms），然后是合并后的未命名线程（×6，5.63 s，峰值 2.93 核）、`vo`
+（0.57 s，ctx 3454）和 VS 的 worker 线程。
 
 ## 参数
 
@@ -64,6 +78,14 @@ Qt 外壳（工具栏 / 进程下拉 / 启动并采样 / 导出）套一个 `QWe
 线程图只知道"某个无名线程吃了 CPU"，不知道它在跑哪一步。`vs-dlssg/src/vtrace.h` 让插件把
 每个阶段（pair / scene / generate）的起止时间写进命名管道，watch.py 接到后画在线程泳道下方，
 于是"这段时间这条线程在干什么"就对上了。
+
+打点分两类：
+
+- **区间**：`pair`（一次内部帧请求全程）、`scene`（场景/重复检测）、`generate`（推理+上传+回读）
+  —— 画成泳道里的横条，带各自的耗时。
+- **瞬时**：`cut`（切镜回退）、`dup`（去重回退）—— 是一次判定而不是一段时间，画在泳道上方
+  单独的标记带里（竖线）。悬停能看到判定依据：`cut` 给 hog 距离与内外检测器来源，`dup` 给
+  `block_max` 与是否"全部视为重复"。
 
 ```powershell
 $env:VDLSSG_TRACE="1"      # 空或 0 = 完全空操作；也可以给管道名或完整 \\.\pipe\xxx
@@ -94,7 +116,9 @@ $env:VDLSSG_TRACE="1"      # 空或 0 = 完全空操作；也可以给管道名�
 | `app/main.py` | 桌面界面：Qt 外壳 + QWebEngineView + 采样线程 |
 | `app/procs.py` | 进程枚举（psutil），按线程数排序 |
 | `vgtrace.py` | 命名管道服务端：收插件 JSONL、按 QPC 换算成绝对时间、分组汇总 |
+| `mpvipc.py` | mpv JSON IPC 客户端：`observe_property` 读 time-pos/pause/speed，供"跟随播放位置"用 |
 | `_tracetest.py` | 自测：直接连自己的管道发样本，校验间隔/时长换算 |
+| `_livetest.py` | 联调：起管道 + 拉起 mpv（带 VFG 插件与 IPC）+ 采一段，看 cut/dup 是否到齐 |
 | `watch.py` | CLI |
 | `whois.py` | 排查用：按 CPU 排序列出线程与其所属模块（入口地址 → 模块+偏移） |
 | `verify.py` | 校验：各线程 CPU 之和 vs `GetProcessTimes` 进程 CPU |
