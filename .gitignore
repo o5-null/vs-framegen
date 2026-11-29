@@ -84,3 +84,7 @@ __pycache__/
 
 # 测试套件产物（保留目录，忽略每次运行的结果）
 /test/artifacts/
+
+# 线程采样器产物（HTML/JSON 每个 0.5 MB，样例已放 tools/mpv_threadwatch/samples）
+/tools/mpv_threadwatch/out*/
+/tools/mpv_threadwatch/__pycache__/
