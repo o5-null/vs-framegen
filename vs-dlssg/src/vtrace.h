@@ -15,8 +15,11 @@
 //   {"ph":"M","qpc_freq":<频率>,"pid":<pid>}
 // 第一行是 meta，读端拿 qpc_freq 把 ticks 换成 ns，并把自己的时钟与之对齐。
 //
-// 写失败（读端退出）就彻底关闭，不会反复重连；读端卡住时 WriteFile 会阻塞调用线程，
-// 这是刻意的取舍——调试期间读端就是 watch.py，它不会卡住。
+// 连接是惰性的、可重试的：读端（watch.py / GUI）可能比插件晚起来，也可能中途重启，
+// 所以没连上时按 250 ms 限速重试，连上后一旦写失败就退回"未连接"继续按该节奏重试，
+// 这样对已经在跑的进程开始采样也能收到打点。只有 VDLSSG_TRACE 未设置时才是永久空操作。
+//
+// 读端卡住时 WriteFile 会阻塞调用线程，这是刻意的取舍——调试期间读端就是本工具，它不会卡住。
 
 #ifndef VTRACE_H
 #define VTRACE_H
@@ -36,10 +39,31 @@ inline std::mutex& lock() {
   return m;
 }
 
-// INVALID_HANDLE_VALUE 表示"没在跟踪"，NULL 表示"还没试过"
+// INVALID_HANDLE_VALUE 表示"当前没连上"（可能是还没试、也可能断了），NULL 不再使用
 inline HANDLE& handle() {
-  static HANDLE h = nullptr;
+  static HANDLE h = INVALID_HANDLE_VALUE;
   return h;
+}
+
+// VDLSSG_TRACE 明确表示"不要跟踪"时置真，此后彻底空操作
+inline bool& disabled() {
+  static bool d = false;
+  return d;
+}
+
+inline unsigned long long& nextTry() {
+  static unsigned long long v = 0;
+  return v;
+}
+
+inline int& tries() {
+  static int v = 0;
+  return v;
+}
+
+inline std::string& pipeName() {
+  static std::string s;
+  return s;
 }
 
 inline bool& resolved() {
@@ -67,47 +91,49 @@ inline bool enabled() {
     resolved() = true;
     const char* env = std::getenv("VDLSSG_TRACE");
     if (!env || !*env || env[0] == '0') {
+      disabled() = true;
       handle() = INVALID_HANDLE_VALUE;
       return false;
     }
-    std::string name;
     if (std::strcmp(env, "1") == 0)
-      name = "\\\\.\\pipe\\mpv_threadwatch";
+      pipeName() = "\\\\.\\pipe\\mpv_threadwatch";
     else if (env[0] == '\\')
-      name = env;  // 已经是完整路径
+      pipeName() = env;  // 已经是完整路径
     else
-      name = std::string("\\\\.\\pipe\\") + env;
-
-    // 读端可能比本 DLL 晚几毫秒起来，重试一小会儿
-    for (int i = 0; i < 20; ++i) {
-      HANDLE h = CreateFileA(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-      if (h != INVALID_HANDLE_VALUE) {
-        handle() = h;
-        char meta[160];
-        const int n = std::snprintf(meta, sizeof(meta),
-                                    "{\"ph\":\"M\",\"qpc_freq\":%llu,\"pid\":%lu}\n", qpcFreq(),
-                                    static_cast<unsigned long>(GetCurrentProcessId()));
-        DWORD wrote = 0;
-        WriteFile(h, meta, static_cast<DWORD>(n), &wrote, nullptr);
-        return true;
-      }
-      Sleep(10);
-    }
-    handle() = INVALID_HANDLE_VALUE;
-    return false;
+      pipeName() = std::string("\\\\.\\pipe\\") + env;
   }
-  return handle() != INVALID_HANDLE_VALUE;
+  if (disabled()) return false;
+  if (handle() != INVALID_HANDLE_VALUE) return true;
+
+  // 限速重试：读端可能还没起来，或中途重启过
+  const unsigned long long now = nowQpc();
+  if (now < nextTry()) return false;
+  nextTry() = now + qpcFreq() * 250 / 1000;  // 250 ms
+  ++tries();
+
+  HANDLE h = CreateFileA(pipeName().c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+
+  handle() = h;
+  char meta[160];
+  const int n = std::snprintf(meta, sizeof(meta),
+                              "{\"ph\":\"M\",\"qpc_freq\":%llu,\"pid\":%lu}\n", qpcFreq(),
+                              static_cast<unsigned long>(GetCurrentProcessId()));
+  DWORD wrote = 0;
+  WriteFile(h, meta, static_cast<DWORD>(n), &wrote, nullptr);
+  return true;
 }
 
 // 整行写出，避免多线程的字节交错
 inline void writeLine(const std::string& line) {
   std::lock_guard<std::mutex> guard(lock());
-  if (handle() == nullptr || handle() == INVALID_HANDLE_VALUE) return;
+  if (handle() == INVALID_HANDLE_VALUE) return;
   DWORD wrote = 0;
   const DWORD len = static_cast<DWORD>(line.size());
   if (!WriteFile(handle(), line.data(), len, &wrote, nullptr) || wrote != len) {
     CloseHandle(handle());
-    handle() = INVALID_HANDLE_VALUE;  // 读端没了：这一帧之后的 event 全部丢弃
+    handle() = INVALID_HANDLE_VALUE;  // 读端没了：退回未连接，之后按 250 ms 节奏重连
+    nextTry() = nowQpc() + qpcFreq() * 250 / 1000;
   }
 }
 

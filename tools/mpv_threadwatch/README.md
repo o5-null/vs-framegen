@@ -22,6 +22,24 @@ $py = "C:\software\Python312\python.exe"
 
 产物：`out/a.png`（静态）、`out/a.html`（可缩放平移、悬停读数）、`a.json`、`a.csv`。
 
+## 桌面界面
+
+```powershell
+& $py app/main.py                 # 打开窗口后在下拉框里选进程
+& $py app/main.py --pid 12345     # 直接盯某个 pid
+```
+
+Qt 外壳（工具栏 / 进程下拉 / 启动并采样 / 导出）套一个 `QWebEngineView`，里面跑的
+就是 `timeline.js` —— 和导出的静态 HTML 是**同一份渲染代码**，不会漂移。采样在
+`QThread` 里跑、每 3 格推一次增量给页面（`runJavaScript`，不用 QWebChannel）。
+
+界面上能做的事：
+
+- 实时跟随最新（F5 开始 / Shift+F5 停止，窗宽 1–120 s，滚轮缩放、拖动平移、双击回跟随）
+- 悬停任意一格：总体并行度、该线程 CPU% / 状态 / 等待原因 / 切换次数；打点行给本格命中的事件
+- 导出 PNG（截窗口）、HTML（内嵌当前数据，可离线打开）、JSON
+- 进程下拉按线程数排序，或直接在命令行框里写 `mpv.exe "x.mkv" ...` 由它拉起
+
 ## 参数
 
 | 参数 | 说明 |
@@ -49,12 +67,14 @@ $env:VDLSSG_TRACE="1"      # 空或 0 = 完全空操作；也可以给管道名�
 
 要点：
 
-- 管道必须在 mpv 启动**之前**建好，watch.py 已经这么做；插件只重试约 200 ms。
+- 管道必须在 mpv 启动**之前**建好；GUI 在窗口构造时就 `TracePipe().start()`，
+  `watch.py` 在 `Popen` 之前建。
+- 插件侧连接是惰性、可重试的（每 250 ms 试一次），所以对**已经在运行**的 mpv 开始采样也能接上；
+  写失败会退回未连接继续重试，中途重启读端不用重开播放。
 - 时间戳是 `QueryPerformanceCounter`，与 `time.perf_counter_ns()` 是同一条时钟，只差一个
   常数偏移（watch.py 启动时实测中位数）。
 - `--no-config` 会让 `~~` 失效（变成相对当前目录的路径），此时要么把 `--vf` 写成相对
   `portable_config` 的 `vs/xxx.vpy` 并从该目录启动，要么别加 `--no-config`。
-- 读端退出后插件不再重连，重启播放即可。
 
 ## 文件
 
@@ -62,8 +82,11 @@ $env:VDLSSG_TRACE="1"      # 空或 0 = 完全空操作；也可以给管道名�
 |---|---|
 | `sampler.py` | 采样核心：CPU 时间 + 状态快照 + 泳道推导 + 无名线程合并 |
 | `ntquery.py` | `NtQuerySystemInformation(SystemProcessInformation)` 封装，一次拿全系统线程状态 |
+| `timeline.js` | 时间线渲染器（canvas）：静态 HTML 与桌面 GUI 共用同一份 |
 | `render.py` | matplotlib 静态泳道图 |
-| `render_html.py` | 单文件交互 HTML |
+| `render_html.py` | 单文件交互 HTML（内联 `timeline.js`） |
+| `app/main.py` | 桌面界面：Qt 外壳 + QWebEngineView + 采样线程 |
+| `app/procs.py` | 进程枚举（psutil），按线程数排序 |
 | `vgtrace.py` | 命名管道服务端：收插件 JSONL、按 QPC 换算成绝对时间、分组汇总 |
 | `_tracetest.py` | 自测：直接连自己的管道发样本，校验间隔/时长换算 |
 | `watch.py` | CLI |

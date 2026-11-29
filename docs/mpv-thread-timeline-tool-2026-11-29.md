@@ -63,6 +63,27 @@ cd tools\mpv_threadwatch
 - 产物：matplotlib 静态 PNG、单文件交互 HTML（滚轮缩放 / 拖动平移 / 双击复位 / 悬停看该格）、
   JSON、CSV。
 
+## 桌面界面
+
+```powershell
+cd tools\mpv_threadwatch
+& $py app\main.py                  # 打开窗口，在底部下拉框里选进程
+& $py app\main.py --pid 12345      # 直接盯某个 pid
+```
+
+外壳是 PySide6（工具栏 / 进程下拉 / 启动并采样 / 导出），中间嵌一个 `QWebEngineView`
+跑 `timeline.js` —— **和导出的静态 HTML 是同一份渲染代码**，所以界面与导出不会漂移。
+
+- 数据通路：采样跑在 `QThread`（`SamplerThread`），每攒 3 格推一次增量；投递用
+  `runJavaScript` 而不是 `QWebChannel`（后者每格一次往返，太重）。
+- 增量只传**这一段**新增的 `dt` 和每线程 `u/s/w/c`，前端按绝对下标写入，随长度补 0；
+  这样中途才出现的线程不会把已有泳道挤歪。
+- 界面里还做了两件 CLI 没有的事：`_payload()` 先 `merge_anonymous()` 合并无名线程，
+  再按"本段占用 ≥ 0.5%"过滤、最多保留 28 条，`meta` 行注明"另有 N 条线程占比过低未画"；
+  泳道排序每 50 格才重排一次，避免实时刷新时泳道乱跳。
+- 打点行画在**最上面**（实时调试时插件阶段比次要线程更值得看），CLI 的静态图里打点行在下面。
+- 导出：PNG 是截窗口，HTML/JSON 从页面里 `JSON.stringify(Timeline.data())` 取回来再落盘。
+
 ## 可信度
 
 - `verify.py` 用 `GetProcessTimes` 的进程 CPU 时间对照各线程之和：**4.772 s vs 4.766 s，比值
@@ -208,7 +229,11 @@ scene     229 次  中位  2.18 ms  p90  2.86 ms  合计 0.48 s  线程 24
   `The buffered-frames option must be an integer: /code/...`。`E\:/...` 转义在 vf 里也不认。
 - **PowerShell 内联中文路径必炸**（"表达式或语句中包含意外的标记"），一律用 Python
   `subprocess.run(cmd_list)` 起进程。
-- 管道必须在 mpv 启动前建好：`TracePipe.start()` 要放在 `Popen` 之前，插件只重试 20×10 ms。
+- 管道必须在 mpv 启动前建好：`TracePipe.start()` 要放在 `Popen` 之前。插件侧改为惰性、
+  每 250 ms 限速重连后，对已在运行的 mpv 开始采样也能接上，但启动前建好仍然最稳。
+- **GUI 里打点行一度完全不出现**：最初是 `TracePipe` 在 `SamplerThread.run()` 里才建（太晚），
+  提到 `MainWindow._ensure_tracer()` 后仍不通；真正的原因还是插件的 200 ms 单次重试。改成
+  限速重连后立刻好了。
 
 ## Windows 等待原因的局限
 
