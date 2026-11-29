@@ -55,6 +55,19 @@
 // The SmoothMyVideo FSR bridge, AMD's FSR runtime, and the patched vkd3d-proton it runs on.
 #define FG_PROXY_DIR L"fsr4"
 
+#elif defined(FG_PLUGIN_VANR)
+
+#define FG_NS "vanr"
+#define FG_DESC "Apex Neural Rendering frame interpolation"
+#define FG_ENGINE fg::Engine::Anr
+#define FG_SESSION_HEADER "anr_session.h"
+#define FG_SESSION_NS anr
+#define FG_SESSION_CLASS AnrSession
+// The Apex Neural Rendering FG package: dlssg\ (nvngx_dlssg.dll, nr_fg.ini, kernels, programs,
+// path_table.json, size_table.json). The provider resolves everything relative to itself, so the
+// whole "Apex Neural Rendering FG" folder lives under this directory.
+#define FG_PROXY_DIR L"anr"
+
 #else
-#error "select a plugin profile: FG_PLUGIN_VDLSSG, FG_PLUGIN_VXESSFG, FG_PLUGIN_VVFG or FG_PLUGIN_VFSR4"
+#error "select a plugin profile: FG_PLUGIN_VDLSSG, FG_PLUGIN_VXESSFG, FG_PLUGIN_VVFG, FG_PLUGIN_VFSR4 or FG_PLUGIN_VANR"
 #endif

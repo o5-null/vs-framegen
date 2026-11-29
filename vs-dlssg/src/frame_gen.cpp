@@ -22,6 +22,7 @@
 // their sm_86 acceptance from the dlssg_for_sm86 proxy that their package carries.
 
 #include "profiles.h"
+#include "vtrace.h"
 #include "yuv.h"
 
 #include FG_SESSION_HEADER
@@ -61,6 +62,17 @@ using fg::yuvReadSample;
 // The one backend this DLL was built with; same four calls whichever engine it is.
 using Session = FG_SESSION_NS::FG_SESSION_CLASS;
 
+// ANR's provider answers with the interpolation of the pair its history already held when the
+// evaluate arrived, so every output frame would show the previous pair. Feeding the engine one
+// pair further along cancels that exactly: output frame n sits between srcA and srcA+1, and the
+// engine is handed srcA+1 and srcA+2. Measured with a binary step clip (5 frames, one 0->1 edge):
+// without this the mid slot of pair (3,4) came back as 0.0 instead of 0.5.
+#ifdef FG_PLUGIN_VANR
+constexpr bool kFeedAhead = true;
+#else
+constexpr bool kFeedAhead = false;
+#endif
+
 struct FilterData {
   const VSAPI* vsapi = nullptr;
   VSNode* node = nullptr;
@@ -77,8 +89,9 @@ struct FilterData {
   uint64_t streamId = 0;
   // Gradient-orientation distance above which a pair is a cut; 0 disables the built-in detector.
   double sceneThreshold = 0.12;
-  // Block-max luma difference below which a pair is a duplicate and the source frame is copied;
-  // 0 disables the test.
+  // Block-max luma difference below which a pair is a duplicate and the source frame is copied.
+  // The scale is [0,1] luma units, so 1.0 is the top of the range and means "every pair is a
+  // duplicate": the test is then answered without measuring anything. 0 disables the test.
   double duplicateThreshold = 0.005;
   bool log = false;
   int numFrames = 0;
@@ -347,15 +360,30 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     if (slot != 0 && srcA + 1 < data->numFrames) {
       vsapi->requestFrameFilter(srcA + 1, data->node, frameCtx);
     }
-    // The motion clip matches the source frame for frame: pass 1 needs the field of srcA, pass 2
-    // the field of srcA+1 (the runtime's mvec_curr2prev).
+    // ANR hands the engine one pair further along than the pair this output frame sits in, because
+    // the provider answers with the interpolation of whatever pair its history already held. That
+    // needs one more source frame past the pair.
+    if (kFeedAhead && slot != 0 && srcA + 2 < data->numFrames) {
+      vsapi->requestFrameFilter(srcA + 2, data->node, frameCtx);
+    }
+    // The motion clip matches the source frame for frame: pass 1 needs the field of the previous
+    // frame handed to the engine, pass 2 the field of the current one (mvec_curr2prev).
     if (data->mvNode && slot != 0) {
-      vsapi->requestFrameFilter(srcA, data->mvNode, frameCtx);
-      if (srcA + 1 < data->numFrames) vsapi->requestFrameFilter(srcA + 1, data->mvNode, frameCtx);
+      const int mvOff = kFeedAhead ? 1 : 0;
+      vsapi->requestFrameFilter(srcA + mvOff, data->mvNode, frameCtx);
+      if (srcA + 1 + mvOff < data->numFrames) {
+        vsapi->requestFrameFilter(srcA + 1 + mvOff, data->mvNode, frameCtx);
+      }
     }
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
+
+  // One span for the whole pair: it is the box the scene/generate spans sit inside, and on the
+  // reader's timeline it is the width of the work this call did, however it exits.
+  char pairArgs[96];
+  std::snprintf(pairArgs, sizeof(pairArgs), "{\"n\":%d,\"slot\":%d,\"mult\":%d}", n, slot, mult);
+  const vtrace::Span pairSpan("vfg", "pair", pairArgs);
 
   const auto tFetch0 = std::chrono::steady_clock::now();
   const VSFrame* a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
@@ -391,8 +419,10 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return out;
   }
 
-  // Last pair has no right frame: hold the last real frame instead of inventing one.
-  if (srcA + 1 >= data->numFrames) {
+  // The tail check happens before the engine pair is fetched, so a clip's last pair holds. ANR
+  // needs two frames of runway past the pair it interpolates, so its last *feedable* pair ends one
+  // frame earlier.
+  if (srcA + 1 >= data->numFrames || (kFeedAhead && srcA + 2 >= data->numFrames)) {
     VSFrame* held = copyFrameWithProps(vsapi, a, a, core);
     if (held) applyTimelineProps(vsapi, held, a, slot, mult, data->outFpsNum, data->outFpsDen);
     vsapi->freeFrame(a);
@@ -428,11 +458,20 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const bool external = data->sceneMode.load() == 1;
   const bool runBuiltin = !external && data->sceneThreshold > 0.0;
   const bool checkDuplicate = data->duplicateThreshold > 0.0;
+  // 1.0 is the top of the block-max scale, so it asks for "every pair is a duplicate". Answering
+  // that without measuring keeps the promise even where blockMax itself can exceed 1.0 (superwhite
+  // codes in limited range scale past the nominal top), which a strict `<` would not catch.
+  const bool duplicateAll = checkDuplicate && data->duplicateThreshold >= 1.0;
+  const bool measure = runBuiltin || (checkDuplicate && !duplicateAll);
   // One measurement serves both questions: the orientation distance for a cut, the block-max
   // difference for a duplicate pair.
-  const SceneMeasure measure =
-      (runBuiltin || checkDuplicate) ? measureScene(vsapi, a, b, width, height, data->format)
-                                     : SceneMeasure{};
+  const SceneMeasure measureResult = [&] {
+    if (!measure) return SceneMeasure{};
+    // The built-in detector is the one host-side cost that runs on every visible pair, so it gets
+    // its own span: a cut decision that costs 2 ms is worth seeing next to the engine's own time.
+    const vtrace::Span span("vfg", "scene");
+    return measureScene(vsapi, a, b, width, height, data->format);
+  }();
   bool sceneCut = false;
   if (external) {
     sceneCut = (haveCutNext && cutNext != 0) || (haveCutPrev && cutPrev != 0);
@@ -445,13 +484,24 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                                "falling back to the built-in scene detector (scene_threshold)",
                         core);
     }
-    sceneCut = measure.hog >= data->sceneThreshold;
+    sceneCut = measureResult.hog >= data->sceneThreshold;
   }
-  const bool duplicate = checkDuplicate && measure.blockMax < data->duplicateThreshold;
+  const bool duplicate =
+      duplicateAll || (checkDuplicate && measureResult.blockMax < data->duplicateThreshold);
 
   if (sceneCut) {
     // Between two unrelated shots the honest answer is the frame before the cut. Check this
     // before allocating an output frame so a cut costs no extra allocation.
+    // Marker for the timeline: a cut is a one-shot decision, not a duration, and it is worth
+    // seeing on its own axis rather than inferred from a hold's fallback code.
+    if (vtrace::enabled()) {
+      char cutArgs[160];
+      std::snprintf(cutArgs, sizeof(cutArgs),
+                    "{\"n\":%d,\"src\":%d,\"slot\":%d,\"by\":\"%s\",\"hog\":%.4f,\"next\":%d,\"prev\":%d}",
+                    n, srcA, slot, external ? "ext" : "builtin", measureResult.hog,
+                    haveCutNext ? int(cutNext) : -1, haveCutPrev ? int(cutPrev) : -1);
+      vtrace::instant("vfg", "cut", cutArgs);
+    }
     VSFrame* held = copyFrameWithProps(vsapi, a, a, core);
     if (held) applyTimelineProps(vsapi, held, a, slot, mult, data->outFpsNum, data->outFpsDen);
     vsapi->freeFrame(a);
@@ -467,6 +517,16 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (duplicate) {
     // Two frames a code value or two apart everywhere: an interpolated frame would be the same
     // picture, so skip the runtime and copy. Cheap way to serve 24fps holds in 60/120fps output.
+    // Marker for the timeline: an instant on its own axis, so the view can tell a held duplicate
+    // from a generated frame without decoding the fallback code.
+    if (vtrace::enabled()) {
+      char dupArgs[176];
+      std::snprintf(dupArgs, sizeof(dupArgs),
+                    "{\"n\":%d,\"src\":%d,\"slot\":%d,\"by\":\"%s\",\"block_max\":%.5f,\"all\":%d}",
+                    n, srcA, slot, duplicateAll ? "all" : "threshold",
+                    measureResult.blockMax, duplicateAll ? 1 : 0);
+      vtrace::instant("vfg", "dup", dupArgs);
+    }
     VSFrame* held = copyFrameWithProps(vsapi, a, a, core);
     if (held) applyTimelineProps(vsapi, held, a, slot, mult, data->outFpsNum, data->outFpsDen);
     vsapi->freeFrame(a);
@@ -479,18 +539,39 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return held;
   }
 
+  // ANR is handed the pair one step further along than the pair this output frame sits in (see
+  // kFeedAhead): a and b above decided the picture and stay the base for frame properties and for
+  // every hold, while feedA/feedB are the two frames the engine actually interpolates between.
+  const VSFrame* feedA = a;
+  const VSFrame* feedB = b;
+  const VSFrame* c = nullptr;
+  if (kFeedAhead) {
+    c = vsapi->getFrameFilter(srcA + 2, data->node, frameCtx);
+    if (!c) {
+      vsapi->freeFrame(a);
+      vsapi->freeFrame(b);
+      vsapi->setFilterError(FG_NS ": failed to get the second next source frame", frameCtx);
+      return nullptr;
+    }
+    feedA = b;
+    feedB = c;
+  }
+
   // One place to drop the input references: every exit path below has to do it, and the motion
   // frames only exist when a motion clip was given.
   const VSFrame* mvA = nullptr;
   const VSFrame* mvB = nullptr;
   if (data->mvNode) {
-    mvA = vsapi->getFrameFilter(srcA, data->mvNode, frameCtx);
-    mvB = vsapi->getFrameFilter(srcA + 1, data->mvNode, frameCtx);
+    // The motion field belongs to the frame it describes, so it follows the fed pair, not a/b.
+    const int mvOff = kFeedAhead ? 1 : 0;
+    mvA = vsapi->getFrameFilter(srcA + mvOff, data->mvNode, frameCtx);
+    mvB = vsapi->getFrameFilter(srcA + 1 + mvOff, data->mvNode, frameCtx);
     if (!mvA || !mvB) {
       if (mvA) vsapi->freeFrame(mvA);
       if (mvB) vsapi->freeFrame(mvB);
       vsapi->freeFrame(a);
       vsapi->freeFrame(b);
+      if (c) vsapi->freeFrame(c);
       vsapi->setFilterError(FG_NS ": failed to get the motion frame", frameCtx);
       return nullptr;
     }
@@ -498,6 +579,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const auto releaseInputs = [&]() {
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
+    if (c) vsapi->freeFrame(c);
     if (mvA) vsapi->freeFrame(mvA);
     if (mvB) vsapi->freeFrame(mvB);
   };
@@ -514,10 +596,10 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   PlaneView cur{};
   PlaneSink sink{};
   for (int plane = 0; plane < 3; ++plane) {
-    prev.data[plane] = vsapi->getReadPtr(a, plane);
-    prev.stride[plane] = vsapi->getStride(a, plane);
-    cur.data[plane] = vsapi->getReadPtr(b, plane);
-    cur.stride[plane] = vsapi->getStride(b, plane);
+    prev.data[plane] = vsapi->getReadPtr(feedA, plane);
+    prev.stride[plane] = vsapi->getStride(feedA, plane);
+    cur.data[plane] = vsapi->getReadPtr(feedB, plane);
+    cur.stride[plane] = vsapi->getStride(feedB, plane);
     sink.data[plane] = vsapi->getWritePtr(out, plane);
     sink.stride[plane] = vsapi->getStride(out, plane);
   }
@@ -559,6 +641,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   GenerateResult result{};
   std::string error;
   const auto tGen0 = std::chrono::steady_clock::now();
+  // The trace span covers generate() alone; the split inside it comes from GenerateResult below,
+  // which the engine fills from its own probes.
+  const unsigned long long qpGen0 = vtrace::enabled() ? vtrace::nowQpc() : 0;
   if (!data->session->generate(prev, cur, mvA ? &prevMv : nullptr, mvA ? &curMv : nullptr,
                                data->streamId, srcA, uint32_t(mult - 1), uint32_t(slot), format,
                                sink, result, error)) {
@@ -568,6 +653,18 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
   const auto tGen1 = std::chrono::steady_clock::now();
+  if (qpGen0) {
+    // One instant carrying the host/GPU split: the span above says when, these say where.
+    char args[320];
+    std::snprintf(args, sizeof(args),
+                  "{\"slot\":%d,\"src\":%d,\"eval_ms\":%.3f,\"upload_ms\":%.3f,"
+                  "\"readback_ms\":%.3f,\"gpu_ms\":%.3f,\"copy_ms\":%.3f,\"wall_ms\":%.3f,"
+                  "\"suppressed\":%d,\"scene_cut\":%d}",
+                  slot, srcA, result.evaluateMs, result.uploadMs, result.readbackMs, result.gpuMs,
+                  result.copyMs, result.wallMs, result.suppressed ? 1 : 0,
+                  result.sceneCut ? 1 : 0);
+    vtrace::emit("vfg", "generate", qpGen0, vtrace::nowQpc(), args);
+  }
 
   if (result.suppressed) {
     // The runtime decided interpolation would look worse here; keep the previous frame.
@@ -631,11 +728,12 @@ std::wstring moduleDirectory() {
 
 bool isProxyDir(const std::wstring& dir) {
   // One runtime file stands for each package: version.dll for dlss45/xessfg (the sm_86 proxy),
-  // nvVFXVideoFrameGeneration.dll for vfg, the bridge for fsr4.
+  // nvVFXVideoFrameGeneration.dll for vfg, the bridge for fsr4, nr_fg.ini for the ANR pack.
   return GetFileAttributesW((dir + L"\\version.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
          GetFileAttributesW((dir + L"\\nvVFXVideoFrameGeneration.dll").c_str()) !=
              INVALID_FILE_ATTRIBUTES ||
-         GetFileAttributesW((dir + L"\\smv_fsrfg_bridge.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+         GetFileAttributesW((dir + L"\\smv_fsrfg_bridge.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\nr_fg.ini").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 
@@ -668,10 +766,9 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   const int64_t multi = vsapi->mapGetInt(in, "multi", 0, &err);
   const bool multiGiven = err == 0;
   if (multiGiven && (multi < 2 || multi > maxMulti)) {
-    // Upper bound is the engine's MaxGeneratedFrames + 1: DLSS-G reaches 6 with
-    // MaxGeneratedFrames=5, XeSS-FG stops at 3 (four output frames per pair). The video frame
-    // generation model only fills the middle of a pair and passes any repeat of it through, so it
-    // stays at 2x.
+    // Upper bound comes from the engine. DLSS-G reaches 6 with MaxGeneratedFrames=5, XeSS-FG stops
+    // at 3 (four output frames per pair). The video frame generation model only fills the middle of
+    // a pair and passes any repeat of it through, so it stays at 2x, and so does ANR (fg_types.h).
     const std::string range = maxMulti == 2
                                   ? std::string("the ") + engineName(engine) + " engine interpolates one frame per pair, so multi must be 2"
                                   : "multi must be between 2 and " + std::to_string(maxMulti) + " for the " +
@@ -781,8 +878,12 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   err = 0;
   data->duplicateThreshold = vsapi->mapGetFloat(in, "duplicate_threshold", 0, &err);
   // Block-max luma difference in [0,1] luma units: two 10-bit code values. Real pairs bottom out
-  // around 0.027, near-duplicates are 0.001.
+  // around 0.027, near-duplicates are 0.001. Clamped so that 1.0 keeps its meaning as "all
+  // duplicate": an unclamped value above 1.0 would read like a stronger request while the
+  // comparison could still let a pair through when blockMax itself exceeds 1.0 (superwhite).
   if (err) data->duplicateThreshold = 0.005;
+  if (data->duplicateThreshold < 0.0) data->duplicateThreshold = 0.0;
+  if (data->duplicateThreshold > 1.0) data->duplicateThreshold = 1.0;
   data->log = vsapi->mapGetInt(in, "log", 0, &err) != 0 && err == 0;
 
   Config config;
@@ -822,8 +923,8 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     const char letter = presetText.size() == 1 ? presetText[0] : '\0';
     std::string presetError;
     if (engine != Engine::Dlss) {
-      presetError = "preset only applies to vdlssg (DLSS-G): it is a key in that engine pack's "
-                    "dlssg_sm86.ini";
+      presetError = std::string("preset only applies to vdlssg (DLSS-G): it is a key in that engine "
+                                "pack's dlssg_sm86.ini; this plugin is ") + engineName(engine);
     } else if (letter == 'a') {
       config.preset = 1;
     } else if (letter == 'c') {

@@ -484,6 +484,12 @@ bool Gpu::createResources(std::string& error) {
     error = hr("CreateCommittedResource (output)", r);
     return false;
   }
+  r = device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &tex, D3D12_RESOURCE_STATE_COMMON,
+                                       nullptr, IID_PPV_ARGS(&real_));
+  if (FAILED(r)) {
+    error = hr("CreateCommittedResource (real)", r);
+    return false;
+  }
   if (!createUpload(tex, colorUpload_, colorFootprint_, colorUploadBytes_, "colour", error)) return false;
 
   D3D12_RESOURCE_DESC inputDesc = tex;
@@ -1622,6 +1628,8 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
   }
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  // The real-frame target is written by the same evaluate, so it needs the same UAV state.
+  transition(real_.Get(), realState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   mark(1);
 }
 

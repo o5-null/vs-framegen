@@ -140,6 +140,10 @@ class Gpu {
 
   ID3D12Resource* colorTexture() const { return color_.Get(); }
   ID3D12Resource* outputTexture() const { return output_.Get(); }
+  // A second colour-sized UAV target. DLSS-G wants pOutputRealFrame every evaluation: the runtime
+  // writes the real frame it just took in there, and the ANR pack uses that slot to advance its real
+  // frame queue. Leaving it null made the pack return the previous pair's interpolation.
+  ID3D12Resource* realTexture() const { return real_.Get(); }
   ID3D12Resource* depthTexture() const { return depth_.Get(); }
   ID3D12Resource* motionTexture() const { return motion_.Get(); }
 
@@ -249,7 +253,7 @@ class Gpu {
   ComPtr<ID3D12Resource> queryReadback_;
   uint64_t timestampFrequency_ = 0;
 
-  ComPtr<ID3D12Resource> color_, output_, depth_, motion_;
+  ComPtr<ID3D12Resource> color_, output_, real_, depth_, motion_;
   ComPtr<ID3D12Resource> colorUpload_, depthUpload_, motionUpload_, readback_;
   ComPtr<ID3D12Resource> disable_, disableUpload_, disableReadback_;
   // Fused YUV readback path (see enableYuv420).
@@ -309,6 +313,7 @@ class Gpu {
 
   D3D12_RESOURCE_STATES colorState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES outputState_ = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES realState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES depthState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES motionState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES disableState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;

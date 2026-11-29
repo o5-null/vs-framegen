@@ -1,9 +1,9 @@
 // Types shared by the per-engine plugins and their sessions: the engine identity, the plugin's
 // configuration, and the plane views the filter hands in and out.
 //
-// A session (NgxSession for DLSS-G / XeSS-FG, VfgSession for NVIDIA VFG, FsrSession for AMD FSR)
-// implements the same four calls (acquire, release, newStream, generate), so the filter code in
-// frame_gen.cpp does not know which backend it drives.
+// A session (NgxSession for DLSS-G / XeSS-FG, VfgSession for NVIDIA VFG, FsrSession for AMD FSR,
+// AnrSession for Apex Neural Rendering) implements the same four calls (acquire, release,
+// newStream, generate), so the filter code in frame_gen.cpp does not know which backend it drives.
 
 #pragma once
 
@@ -19,6 +19,7 @@ enum class Engine {
   Xess,   // Intel XeSS-FG (model 15), R10G10B10A2, 2x..4x
   Vfg,    // NVIDIA Video Frame Generation (nvVFX), RGBA8, any t
   Fsr4,   // AMD FidelityFX FSR frame generation (ML, FSR SDK 2.x), RGBA16F
+  Anr,    // Apex Neural Rendering frame generation, RGBA16F, 2x..6x
 };
 
 inline const char* engineName(Engine engine) {
@@ -31,6 +32,8 @@ inline const char* engineName(Engine engine) {
       return "vfg";
     case Engine::Fsr4:
       return "fsr4";
+    case Engine::Anr:
+      return "anr";
   }
   return "unknown";
 }
@@ -46,6 +49,12 @@ inline int engineMaxMulti(Engine engine) {
       return 6;  // one lane (CUDA context) per in-between, each context keeps its own model history
     case Engine::Fsr4:
       return 2;  // the bridge generates one midpoint per frame pair (numGeneratedFrames is 1)
+    case Engine::Anr:
+      // Only the 2x slot is time-accurate. The pack's own t table for index/count is offset by about
+      // half a pair (measured on a bar moving 8 px per frame: 2x lands at t 0.49 as it should, but
+      // counts 2/3/5 give t 0.69/1.22, 0.77/1.14/1.43 and 0.83/1.07/1.22/1.43/1.63 against evenly
+      // spaced slots), so 3x and above would keep real frames and generated ones out of order.
+      return 2;
   }
   return 2;
 }
