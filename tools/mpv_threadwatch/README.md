@@ -32,7 +32,29 @@ $py = "C:\software\Python312\python.exe"
 | `--warmup N` | 先等 N 秒再采样。**看播放负载必须加**，mpv 启动期有一次约 2.6 s 的固定开销 |
 | `--state-period` | 状态/切换数快照周期 ms（默认 max(50, 5×间隔)） |
 | `--merge-anon` / `--no-merge-anon` | 无名线程是否合并成一条泳道（默认合并） |
+| `--trace-pipe NAME` / `--no-trace` | 接收插件打点的命名管道（默认 `mpv_threadwatch`；`--no-trace` 关闭） |
 | `-o` `--json` `--csv` `--html` `--title` `--no-png` | 输出 |
+
+## 插件打点（vs-dlssg 侧）
+
+线程图只知道"某个无名线程吃了 CPU"，不知道它在跑哪一步。`vs-dlssg/src/vtrace.h` 让插件把
+每个阶段（pair / scene / generate）的起止时间写进命名管道，watch.py 接到后画在线程泳道下方，
+于是"这段时间这条线程在干什么"就对上了。
+
+```powershell
+$env:VDLSSG_TRACE="1"      # 空或 0 = 完全空操作；也可以给管道名或完整 \\.\pipe\xxx
+& $py watch.py -t 5 --warmup 3 -o out/a.png --html out/a.html `
+    -- ..\mpv.exe video.mkv --vf=vapoursynth=~~/vs/MEMC_VFG_NV.vpy
+```
+
+要点：
+
+- 管道必须在 mpv 启动**之前**建好，watch.py 已经这么做；插件只重试约 200 ms。
+- 时间戳是 `QueryPerformanceCounter`，与 `time.perf_counter_ns()` 是同一条时钟，只差一个
+  常数偏移（watch.py 启动时实测中位数）。
+- `--no-config` 会让 `~~` 失效（变成相对当前目录的路径），此时要么把 `--vf` 写成相对
+  `portable_config` 的 `vs/xxx.vpy` 并从该目录启动，要么别加 `--no-config`。
+- 读端退出后插件不再重连，重启播放即可。
 
 ## 文件
 
@@ -42,6 +64,8 @@ $py = "C:\software\Python312\python.exe"
 | `ntquery.py` | `NtQuerySystemInformation(SystemProcessInformation)` 封装，一次拿全系统线程状态 |
 | `render.py` | matplotlib 静态泳道图 |
 | `render_html.py` | 单文件交互 HTML |
+| `vgtrace.py` | 命名管道服务端：收插件 JSONL、按 QPC 换算成绝对时间、分组汇总 |
+| `_tracetest.py` | 自测：直接连自己的管道发样本，校验间隔/时长换算 |
 | `watch.py` | CLI |
 | `whois.py` | 排查用：按 CPU 排序列出线程与其所属模块（入口地址 → 模块+偏移） |
 | `verify.py` | 校验：各线程 CPU 之和 vs `GetProcessTimes` 进程 CPU |

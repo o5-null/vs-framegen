@@ -125,6 +125,7 @@ class Sampler:
         self.samples = 0
         self.dt_ms = []          # 每格的实际间隔，画图的时间轴用它
         self._prev_t = None
+        self.t_start_ns = None   # 采样区间的起点（perf_counter_ns），打点按它对齐
         # 后台快照线程共享的状态
         self._snap = None          # 最新的 {tid: {...}}
         self._snap_seq = 0
@@ -138,6 +139,10 @@ class Sampler:
         self.ticks_per_ns = calibrate_tsc()
         if self.ticks_per_ns <= 0:
             raise RuntimeError("TSC 校准失败")
+        # 采样窗口的起点（perf_counter_ns，即 QPC）。插件打点按这个零点换算横坐标。
+        self.t_start_ns = _now_ns()
+        # 第一格从窗口起点算起，否则 pre-prepare 到第一格之间的时间就不在图上了
+        self._prev_t = self.t_start_ns
         self._take_snapshot()
         self._thr = threading.Thread(target=self._state_loop, daemon=True)
         self._thr.start()

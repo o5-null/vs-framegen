@@ -60,6 +60,10 @@ def main():
                     help="先等 N 秒再开始采样，避开进程启动期的一次性开销")
     ap.add_argument("--state-period", type=float, default=None,
                     help="状态/切换数快照周期 ms（默认 max(50, 5×间隔)）")
+    ap.add_argument("--trace-pipe", default=None,
+                    help="监听插件打点的命名管道名（默认 mpv_threadwatch）；"
+                         "插件需设 VDLSSG_TRACE=1 或同名值")
+    ap.add_argument("--no-trace", action="store_true", help="不监听插件打点")
     ap.add_argument("-o", "--out", default=os.path.join(OUT_DIR, "threads.png"))
     ap.add_argument("--json", dest="json_out",
                     default=os.path.join(OUT_DIR, "threads.json"))
@@ -76,6 +80,12 @@ def main():
     args = ap.parse_args()
 
     child = None
+    # 打点管道要先建好，插件才有地方连（它只重试约 200 ms）
+    tracer = None
+    if not args.no_trace:
+        from vgtrace import TracePipe
+        tracer = TracePipe(args.trace_pipe or "mpv_threadwatch").start()
+
     if args.cmd:
         cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
         print(f"启动：{' '.join(cmd)}")
@@ -112,6 +122,13 @@ def main():
     summary = s.summary()
     summary["wall_seconds_observed"] = wall
     summary["started_at"] = start_wall
+    if tracer is not None:
+        tr = tracer.summary(epoch_ns=s.t_start_ns)
+        summary["trace"] = tr
+        tracer.close()
+        print()
+        from vgtrace import report
+        print(report(tr))
     if args.merge_anon:
         summary["lanes"] = merge_anonymous(summary["lanes"], summary["wall_ms"])
     tot = sum(l["total_busy_ms"] for l in summary["lanes"]) or 1

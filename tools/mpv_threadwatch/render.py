@@ -6,6 +6,7 @@
   - 主体柱子：该刻 CPU 占用率（0..100%）
 泳道左侧标线程名、累计 CPU 时间、上下文切换次数。
 顶部叠一条总并行度曲线（等效核数），右轴读数。
+下方：插件推来的打点（vtrace 事件），每行一个事件名，横条就是它的时长。
 下图：每线程累计 CPU 时间条形图，右侧标注主要等待原因。
 """
 
@@ -40,6 +41,38 @@ def _pad(v, n, fill):
     return (list(v) + [fill] * (n - len(v)))[:n]
 
 
+def _trace_rows(summary, min_count=1):
+    """插件推来的打点，按事件名分组；返回画图需要的行。"""
+    tr = summary.get("trace") or {}
+    rows = [g for g in (tr.get("lanes") or []) if g["count"] >= min_count]
+    rows.sort(key=lambda g: (g["cat"], g["name"]))
+    return rows
+
+
+def _draw_trace(ax, rows, label_x, span_s, y_start):
+    """打点区画在线程泳道下方（y_start 起往下），每行一个事件名。
+
+    行的横条就是事件时长；瞬时事件（没有时长）给一个按总跨度折算的窄条，
+    否则零宽度的矩形什么也看不见。
+    """
+    row_h, gap = 0.58, 0.16
+    y = y_start + 0.1
+    for g in rows:
+        y0 = y
+        evs = g["events"]
+        lefts = np.array([e["t_ms"] / 1000.0 for e in evs])
+        durs = np.array([max(e["dur_ms"], 0.0) / 1000.0 for e in evs])
+        floor = max(span_s * 0.0008, 1e-5)
+        durs = np.maximum(durs, floor)
+        ax.broken_barh(list(zip(lefts, durs)), (y0, row_h), facecolors=ACCENT,
+                       alpha=0.55, linewidth=0, zorder=3)
+        ax.text(label_x, y0 + row_h / 2,
+                f"{g['name']}   {g['count']} 次   中位 {g['median_ms']:.2f} ms",
+                color=ACCENT, fontsize=8, ha="right", va="center", clip_on=False)
+        y = y0 + row_h + gap
+    return y - y_start
+
+
 def plot(summary, out_png, title="mpv threads", min_share=0.004, max_bottom=10):
     lanes = summary["lanes"]
     if not lanes:
@@ -56,12 +89,15 @@ def plot(summary, out_png, title="mpv threads", min_share=0.004, max_bottom=10):
     if not lanes:
         lanes = summary["lanes"][:1]
     k = len(lanes)
-    fig_h = max(4.6, 0.80 * k + 3.4)
+    trace_rows = _trace_rows(summary)
+    trace_h = (len(trace_rows) * 0.74) if trace_rows else 0.0
+    row_h = 0.46 if k + len(trace_rows) > 14 else 0.80
+    fig_h = max(4.6, row_h * (k + len(trace_rows)) + 3.4)
     fig, (ax, ax2) = plt.subplots(
         2, 1, figsize=(14, fig_h),
         gridspec_kw={"height_ratios": [max(k, 1) * 1.0,
-                                       max(1.4, 0.34 * min(k, max_bottom))],
-                     "hspace": 0.30},
+                                       max(2.2, 0.5 * min(k, max_bottom))],
+                     "hspace": 0.08},
     )
     fig.patch.set_facecolor(BG)
     for a in (ax, ax2):
@@ -111,7 +147,12 @@ def plot(summary, out_png, title="mpv threads", min_share=0.004, max_bottom=10):
         ax.text(-0.008 * edges[-1], y0 + 0.52, ax_name,
                 color=FG, fontsize=8, ha="right", va="center", clip_on=False)
 
-    ax.set_ylim(k + HEAD + 0.05, -0.05)
+    # 打点区：线程泳道下方，每行一个事件名（cat 空格 name）
+    if trace_rows:
+        _draw_trace(ax, trace_rows, -0.008 * edges[-1], edges[-1], k + HEAD + 0.1)
+        ax.axhline(k + HEAD + 0.02, color=GRID, linewidth=0.6, zorder=3)
+
+    ax.set_ylim(k + HEAD + trace_h + 0.18, -0.05)
     ax.set_xlim(0, edges[-1])
     ax.set_yticks([])
     ax.set_title("")
@@ -129,9 +170,10 @@ def plot(summary, out_png, title="mpv threads", min_share=0.004, max_bottom=10):
                     color=ACCENT, alpha=0.18, linewidth=0, zorder=4)
     ax.plot(x0 + widths / 2, ycurve, color=ACCENT, linewidth=1.1, zorder=5)
     ax.axhline(HEAD, color=GRID, linewidth=0.6, zorder=3)
-    ax.text(edges[-1] * 0.006, HEAD * 0.90,
+    ax.text(0.004, 1.005,
             f"总并行度   峰值 {total.max() / 100.0:.2f} 核 · 均值 {summary['cores']:.2f} 核",
-            color=ACCENT, fontsize=8, va="bottom", zorder=6)
+            color=ACCENT, fontsize=8, va="bottom", ha="left",
+            transform=ax.transAxes, zorder=6)
     # 标题 / 图例放到图外顶部，避免和并行度曲线、类名挤在一起
     fig.suptitle(
         f"{title} — 并行度均值 {summary['cores']:.2f} 核 | "

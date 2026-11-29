@@ -91,7 +91,10 @@ const laneOf = t => {           // t(ms) -> 格号
   return Math.min(n - 1, lo);
 };
 const lanes = DATA.lanes;
-const H = PAD_T + lanes.length * (LANE_H + LANE_GAP) + PAD_B;
+// 插件推来的打点：每行一个事件名，落在所有线程泳道下方，共用同一条时间轴
+const traceRows = DATA.trace || [];
+const H = PAD_T + (lanes.length + traceRows.length) * (LANE_H + LANE_GAP) + PAD_B;
+const TRACE_Y0 = () => PAD_T + lanes.length * (LANE_H + LANE_GAP);
 
 let view = {t0: 0, t1: totalMs};   // 可见时间窗（ms）
 
@@ -185,6 +188,30 @@ function draw(){
     ctx.strokeStyle = '#333'; ctx.strokeRect(PAD_L+.5, y0+.5, plotW()-1, LANE_H-1);
   });
 
+  // 打点行：横条就是事件时长，零时长的给 1px 宽，否则看不见
+  const floorMs = Math.max(totalMs * 0.0008, 0.01);
+  traceRows.forEach((g, gi) => {
+    const y0 = TRACE_Y0() + gi * (LANE_H + LANE_GAP);
+    ctx.fillStyle = '#242424';
+    ctx.fillRect(PAD_L, y0, plotW(), LANE_H);
+    ctx.fillStyle = '#4ec9b0'; ctx.textAlign='right'; ctx.font='12px system-ui';
+    ctx.fillText(g.name, PAD_L-10, y0+LANE_H/2-4);
+    ctx.fillStyle = '#7f7f7f'; ctx.font='11px system-ui';
+    ctx.fillText(g.count+' 次  中位 '+g.median_ms.toFixed(2)+' ms', PAD_L-10, y0+LANE_H/2+11);
+    // 时长按行高归一化：这一行里最长的事件占满，便于看相对长短
+    let dmax = 0;
+    for (const e of g.events) dmax = Math.max(dmax, e[1]);
+    const hScale = dmax > 0 ? (LANE_H-8)/dmax : 0;
+    ctx.fillStyle = 'rgba(78,201,176,.62)';
+    for (const [t, d] of g.events){
+      const x = xOf(t);
+      const w0 = Math.max(1, xOf(t+Math.max(d, 0)) - x);
+      const h0 = d > 0 ? Math.max(2, d*hScale) : 3;
+      ctx.fillRect(x, y0+LANE_H-h0-4, d > 0 ? Math.max(w0,1) : Math.max(1,floorMs/totalMs*plotW()), h0);
+    }
+    ctx.strokeStyle = '#333'; ctx.strokeRect(PAD_L+.5, y0+.5, plotW()-1, LANE_H-1);
+  });
+
   document.getElementById('meta').textContent =
     `${DATA.samples} 格 × ${DATA.interval_ms.toFixed(0)} ms = ${(totalMs/1000).toFixed(2)}s · `
     + `并行度均值 ${DATA.cores.toFixed(2)} 核 · pid ${DATA.pid} · TSC ${DATA.ticks_per_ns.toFixed(2)} ticks/ns`;
@@ -227,6 +254,15 @@ cv.addEventListener('mousemove', e => {
   const l = lanes[li];
   if (l) txt += `\\n\\n${l.name}\\n  CPU ${((l.util[i]??-1)*100).toFixed(0)}%  `
     + `状态 ${l.state[i]}  等待 ${l.wait[i]||'-'}\\n  切换 ${l.ctx[i]} 次`;
+  const g = traceRows[li - lanes.length];
+  if (g){
+    // 该时间窗内的打点事件：报条数、中位、以及最接近光标的那一条
+    const lo = EDGES[i], hi = EDGES[i+1];
+    const hit = g.events.filter(e => e[0] >= lo && e[0] < hi);
+    txt += `\\n\\n${g.name}（本格 ${hit.length} 条）`;
+    for (const e of hit.slice(0, 4))
+      txt += `\\n  +${e[0].toFixed(1)} ms  ${e[1].toFixed(2)} ms`;
+  }
   tip.textContent = txt;
 });
 cv.addEventListener('wheel', e => {
@@ -268,6 +304,19 @@ function clampView(){
        + `<td class="num">${l.total_ctx}</td><td>${wp}</td></tr>`;
   }
   t.innerHTML = h;
+  if (traceRows.length){
+    let h2 = '<tr><th>打点事件</th><th>次数</th><th>中位</th><th></th>'
+           + '<th colspan="2">合计</th></tr>';
+    const dmax = Math.max(...traceRows.map(g=>g.median_ms), 0.001);
+    for (const g of traceRows){
+      h2 += `<tr><td>${g.cat} / ${g.name}</td>`
+          + `<td class="num">${g.count}</td>`
+          + `<td class="num">${g.median_ms.toFixed(2)} ms</td>`
+          + `<td><span class="bar" style="width:${(g.median_ms/dmax*160).toFixed(0)}px"></span></td>`
+          + `<td colspan="2">${(g.events.reduce((a,e)=>a+e[1],0)/1000).toFixed(3)}s</td></tr>`;
+    }
+    t.insertAdjacentHTML('afterend', '<table>'+h2+'</table>');
+  }
 })();
 
 window.addEventListener('resize', resize);
@@ -307,6 +356,17 @@ def render(summary, out_html, title="mpv threads", min_share=0.002):
                              (l.get("wait_profile") or {}).items()},
         } for l in lanes],
     }
+    # 插件打点：只带画图需要的字段
+    tr = summary.get("trace") or {}
+    rows = sorted((tr.get("lanes") or []), key=lambda g: (g["cat"], g["name"]))
+    slim["trace"] = [{
+        "name": g["name"],
+        "cat": g["cat"],
+        "count": g["count"],
+        "median_ms": round(g["median_ms"], 3),
+        "events": [[round(e["t_ms"], 3), round(max(e["dur_ms"], 0.0), 3)]
+                   for e in g["events"]],
+    } for g in rows] if rows else []
     data = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
     out = (TEMPLATE
            .replace("__TITLE__", htmllib.escape(title))

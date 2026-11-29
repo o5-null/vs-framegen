@@ -150,6 +150,66 @@ avcodec-63 / avformat-63 / avfilter-12 / libplacebo-387 / libass-9 都没有。G
 lanczos 这种每帧工作量，`threads=4` 已经能拿到 0.53/0.83 ≈ 64% 的并行收益，线程数却是 1/4。
 机器上同时有别的活时，`--vf=scale=...:threads=4` 或更少更划算。
 
+## 插件打点：把引擎内部阶段叠加到时间线
+
+线程图能告诉你"某个无名线程吃了 2.65 s CPU"，但说不出它在跑哪一步。`vs-dlssg/src/vtrace.h`
+提供了一条实时通道：插件把每个阶段的起止时刻写进命名管道 `\\.\pipe\mpv_threadwatch`，
+`vgtrace.py` 收下来画在线程泳道下方。
+
+### 通道设计
+
+| 项 | 取值 |
+|---|---|
+| 开关 | 环境变量 `VDLSSG_TRACE`：空/`0` = 完全空操作（连 `QueryPerformanceCounter` 都不调）；`1` = 默认管道；含 `\` = 完整路径；其它 = `\\.\pipe\<名字>` |
+| 时基 | `QueryPerformanceCounter` / `QueryPerformanceFrequency`。与 Python 的 `time.perf_counter_ns()` 是同一条时钟，只差常数偏移（`_clock_offset_ns()` 取 7 次采样中位数） |
+| 行格式 | JSONL。`{"t":<QPC>,"tid":...,"cat":"vfg","name":"generate","d":<QPC 差>,"args":{...}}`，首行 meta `{"ph":"M","qpc_freq":...,"pid":...}` |
+| 收端 | `CreateNamedPipeW` + 阻塞 `ConnectNamedPipe`；一段连接断开后回到等待，下一次播放还能接上 |
+| 发送失败 | 关句柄、置 `INVALID_HANDLE_VALUE`，之后全部丢弃，不重连 |
+
+`t` 和 `d` **都是 QPC 周期数，不是纳秒**（读端除以 `qpc_freq` 换算）。这一点最初搞错过，
+自测里 5 条 3 ms 的事件全被读成 0.03 ms —— `_tracetest.py` 就是为守住这个换算写的。
+
+### 埋的点
+
+| 名字 | 位置 | 含义 |
+|---|---|---|
+| `pair` (RAII `Span`) | `frame_gen.cpp` 的 `getFrame()`，`arAllFramesReady` 之后到函数返回 | 一次 VS 请求的总时长，任何退出路径都会 emit |
+| `scene` (`Span`) | `measureScene` 外面 | 切镜检测耗时，`Scene=0` 时不出现 |
+| `generate` (`emit`) | `session->generate()` 前后 | 补帧引擎调用，args 里带 `eval_ms` / `upload_ms` / `readback_ms` / `gpu_ms` / `copy_ms` / `wall_ms` / `suppressed` / `scene_cut` |
+
+注意 VFG 引擎只填 `eval_ms`，其余字段是 0（那是 NGX 路径才填的）。
+
+### 实测（阿哈PV 1080p，VFG 2×，`--warmup 3`，5 s）
+
+```
+generate  212 次  中位 14.47 ms  p90 17.92 ms  合计 5.18 s  线程 24
+pair      459 次  中位  0.14 ms  p90 18.92 ms  合计 5.68 s  线程 24
+scene     229 次  中位  2.18 ms  p90  2.86 ms  合计 0.48 s  线程 24
+并行度均值 1.02 核；未命名线程 ×72 占 51.9%（2.65 s）
+```
+
+三点结论：
+
+1. **generate 是主要成本**，中位 14.5 ms，与 `MEMC_VFG_NV.vpy` 注释里"medium 档每张内插约
+   3 ms"不符 —— 那是纯引擎时间，这里多出的是每条 CUDA lane 的同步与拷贝。
+2. **pair 的中位只有 0.14 ms 而 p90 是 18.9 ms**：slot 0（源帧直通）几乎瞬时返回，slot 1 才是
+   真正的补帧请求。图上 `pair` 那条泳道因此呈"一密一疏"的交替，不是采样抖动。
+3. 24 条并发请求（`vapoursynth` 打出的 `using 24 concurrent requests`）把工作摊在 24 个 VS
+   worker 线程上，这些线程全无名，所以线程图里是合并泳道；打点让它们各自的工作量第一次可见。
+   第一个 generate 有 2023 ms 的离群值（发生在 warmup 期，`t` 为负），是引擎/CUDA lane 的
+   首次初始化，与 pool-0 那笔 2.6 s 属同一类"启动一次性开销"。
+
+### 踩过的坑（照抄会浪费时间）
+
+- **`--no-config` 会让 `~~` 失效**。`~~/vs/MEMC_VFG_NV.vpy` 变成相对当前目录的
+  `vs/MEMC_VFG_NV.vpy`，插件根本没加载，表现为"管道收不到任何数据"。修法：去掉 `--no-config`，
+  或写成相对 `portable_config` 的 `vs/xxx.vpy` 并从该目录启动 mpv。
+- **mpv 的 vf 参数里不能直接写 `E:\...`**：`:` 是参数分隔符，会报
+  `The buffered-frames option must be an integer: /code/...`。`E\:/...` 转义在 vf 里也不认。
+- **PowerShell 内联中文路径必炸**（"表达式或语句中包含意外的标记"），一律用 Python
+  `subprocess.run(cmd_list)` 起进程。
+- 管道必须在 mpv 启动前建好：`TracePipe.start()` 要放在 `Popen` 之前，插件只重试 20×10 ms。
+
 ## Windows 等待原因的局限
 
 实测校准（`_waitcal.py`：sleep / Event.wait / 锁 / pipe read 五种场景）：
