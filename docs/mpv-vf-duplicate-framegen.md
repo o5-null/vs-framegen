@@ -23,8 +23,8 @@ mpv OSD 顶部显示 `23.976 → 599fps`，`Frame Rate: 23.976 fps (specified) 5
    `k7f_vpypar` 只按字符串比较 `ud == build_user_data()`，于是把“同样的设置”当成变化反复重建；
    重建又走回 `append`，重复条目就这样留下。
 
-`vs-dlssg/src/frame_gen.cpp:596-603` 里每经过一次 FrameGen 滤镜 fps 就乘一次 `multi`，
-`frame_gen.cpp:160-172` 写的 `_DurationNum/_DurationDen` 被 `vf_vapysynth` 逐帧累加，
+`vs-dlssg/src/fg_create.cpp:280-288` 里每经过一次 FrameGen 滤镜 fps 就乘一次 `multi`，
+`fg_props.cpp:20-23` 写的 `_DurationNum/_DurationDen` 被 `vf_vapysynth` 逐帧累加，
 所以 OSD 的 “estimated” 是真实的输出帧间隔，读数没错，错的是滤镜链。
 
 ## 修复

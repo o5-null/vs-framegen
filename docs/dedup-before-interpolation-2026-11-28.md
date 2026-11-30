@@ -7,14 +7,14 @@
 ## 一、结论
 
 1. **检测有，删帧没有。** `duplicate_threshold`（默认 0.005）已经在四个 DLL 里：命中即
-   `copyFrameWithProps` 整组复制、跳过引擎（`frame_gen.cpp:473-486`，`_DLSSGFallback=4`、
+   `copyFrameWithProps` 整组复制、跳过引擎（`fg_filter.cpp:328-346`，`_DLSSGFallback=4`、
    `_DLSSGDuplicate=1`）。它是"省 GPU + 保时长"，不是截图说的"去重"。
 2. **截图描述的抽搐，当前实现并没有消除。** 重复对不生成任何中间帧，A→B 的全部位移被压进
    重复对**之后**的那半个窗口，节奏恒为"停 k−1 格、动 1 格"（k = 一拍几）。`multi` 只提高
    平滑度，不改变这个比例。量化见第三节。
 3. **真正的去重必然改时间轴**：删掉重复帧后必须同时降 `fps`（或走 VFR），否则动作整体加速
-   k 倍。`frame_gen.cpp` 的输出帧数是 init 时定死的 `vi.numFrames * multi`
-   （`frame_gen.cpp:767`），所以"删帧"在本插件模型里无法表达；这不是漏做。
+   k 倍。`fg_create.cpp` 的输出帧数是 init 时定死的 `vi.numFrames * multi`
+   （`fg_create.cpp:274`），所以"删帧"在本插件模型里无法表达；这不是漏做。
 4. 业界同样分裂：SVP 的去重只支持"每隔一帧重复"这一最简单情形；SVFI 有 4 档去重但明确
    警告长番剧慎用；RIFE 的 `--skip` 是"剪短视频"，社区提的 `absorb` 方案至今未实现。
 
@@ -22,10 +22,10 @@
 
 | 位置 | 行为 |
 |---|---|
-| `frame_gen.cpp:455-456` | `duplicate = blockMax < duplicate_threshold`（32px 块内亮度最大绝对差） |
-| `frame_gen.cpp:473-486` | 命中：`copyFrameWithProps(a)`，**每个 slot 都复制 a**，不请求引擎 |
-| `frame_gen.cpp:276-302` | `applyTimelineProps` 逐 slot 写 `_DurationNum/_DurationDen`、`_AbsoluteTime` |
-| `frame_gen.cpp:334-336` | 写 `_DLSSGFallback=4`、`_DLSSGDuplicate=1` |
+| `fg_filter.cpp:184-185` | `duplicate = blockMax < duplicate_threshold`（32px 块内亮度最大绝对差） |
+| `fg_filter.cpp:328-346` | 命中：`makeHold()` → `copyFrameWithProps(a)`，**每个 slot 都复制 a**，不请求引擎 |
+| `fg_props.cpp:17-45` | `applyTimelineProps` 逐 slot 写 `_DurationNum/_DurationDen`、`_AbsoluteTime` |
+| `fg_props.cpp:69-79` | `markFrame()` 写 `_DLSSGFallback=4`、`_DLSSGDuplicate=1` |
 | `vdlssg-plugin.md:7` | 设计口径写死为"重复帧整组复制" |
 
 即：时长完全正确（重复帧该占多久就占多久），代价是那段时长内**一点运动都没有**，

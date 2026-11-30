@@ -104,8 +104,8 @@ mpv.exe --no-config --vo=gpu-next --gpu-api=d3d11 --hwdec=d3d11va --no-audio \
   `mpv-x86_64-playkit-2026.11.23-2`（发布于两个修复之前），`dist/stage/mpv.exe` 也是旧构建。
   用户若装的是分发包，看到的仍是缺陷 1/2 的行为。mpv 侧修复在 `mpv-src` 本地提交
   （`8f58700`），需要推上游并重新出 mpv 构建 artifact 才能进包。
-- `vs-dlssg` 侧 `2ea84dd` 是共享代码，VS 直连路径（`frame_gen.cpp` 读 `_Range`）同样受益，
-  但四个引擎 DLL 需要一起重编才会一致（`vs-dlssg/src/build.bat`）。
+- `vs-dlssg` 侧 `2ea84dd` 是共享代码，VS 直连路径（`fg_props.cpp` 的 `applySourceColor` 读 `_Range`）同样受益，
+  但五个引擎 DLL 需要一起重编才会一致（`vs-dlssg/src/build.bat`）。
 - BT.2020 / HDR(PQ) 路径代码上对齐了 DXGI 枚举，但没有 HDR 素材实测。
 - 生成帧在中段仍有几何抖动（源片段 30fps、6× 大幅运动时的光流/内容级问题），
   与色彩无关，未在本次范围内。

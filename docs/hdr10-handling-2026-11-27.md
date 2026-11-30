@@ -25,9 +25,9 @@ bt2020 / 30000/1001 fps / 4:19.659。
 
 | 位置 | 行为 |
 | --- | --- |
-| `vs-dlssg\src\frame_gen.cpp:397-406` | 从源帧读 `_Matrix`（缺则用 `_ColorSpace`）、`_Range`（==1 为 full）、`_ChromaLocation`；**不读 `_Transfer`/`_Primaries`** |
-| `vs-dlssg\src\frame_gen.cpp:365` | `newVideoFrame(..., a, core)`，a=源帧 → 输出继承全部颜色属性 |
-| `vs-dlssg\src\frame_gen.cpp:160-186` | `applyTimelineProps()` 只改 `_Duration*`/`_AbsoluteTime`/`_SceneChange*` |
+| `vs-dlssg\src\fg_props.cpp:81-102` | `applySourceColor()`：从源帧读 `_Matrix`（缺则用 `_ColorSpace`）、`_Range`（==1 为 full）、`_ChromaLocation`；**不读 `_Transfer`/`_Primaries`** |
+| `vs-dlssg\src\fg_filter.cpp:350` | `newVideoFrame(..., a, core)`，a=源帧 → 输出继承全部颜色属性 |
+| `vs-dlssg\src\fg_props.cpp:17-45` | `applyTimelineProps()` 只改 `_Duration*`/`_AbsoluteTime`/`_SceneChange*` |
 | `vs-dlssg\src\yuv.h` | `yuvCoefficients()` 支持 1/4/5/6/7/9/10（9/10=BT.2020：kr 0.2627/kg 0.6780/kb 0.0593）；YUV↔RGB 只有矩阵+量化范围，**无传递函数** |
 | `vs-dlssg\src\ngx_session.cpp:60` | 引擎工作缓冲：DLSS-G 用 `R16G16B16A16_FLOAT`，XeSS-FG 用 `R10G10B10A2_UNORM`；值仍是码值域浮点 |
 | `vs-dlssg\src\ngx_session.cpp:932-960` | `yuvRowToRgb()` 逐行按矩阵转 RGB 后送引擎 |
@@ -89,7 +89,7 @@ vvfg 基本等于码值算术中点；vdlssg 更靠近前一帧（自身运动/�
 
 | 文件 | 改动 |
 | --- | --- |
-| `vs-dlssg\src\frame_gen.cpp` | `_Range` 缺失且无 `_Matrix` 时读 `_ColorRange`（mpv 枚举 1=limited/0=full）；`isSceneCut()` 换成 HOG（`measureScene()`，9 bin 无符号、step 4、幅值门限 0.02、覆盖门限 5%），`scene_threshold` 默认 **0.12**；新增 `duplicate_threshold` 默认 0.005、`_DLSSGFallback=4`（重复帧）与 `_DLSSGDuplicate` |
+| `vs-dlssg\src\frame_gen.cpp`（现拆为 `fg_props.cpp` / `fg_scene.cpp` / `fg_filter.cpp`） | `_Range` 缺失且无 `_Matrix` 时读 `_ColorRange`（mpv 枚举 1=limited/0=full）；`isSceneCut()` 换成 HOG（`measureScene()`，9 bin 无符号、step 4、幅值门限 0.02、覆盖门限 5%），`scene_threshold` 默认 **0.12**；新增 `duplicate_threshold` 默认 0.005、`_DLSSGFallback=4`（重复帧）与 `_DLSSGDuplicate` |
 | `k7sfunc\src\k7sfunc\mod_vpy.py` | RGB→YUV 出口不再写死 `matrix_s="709"`，新增 `_framegen_matrix_s()`：`_Matrix` → `_ColorSpace` → `_Primaries`(BT.2020→2020ncl) → 709；`FRAMEGEN_VPY` 增加 `duplicate` 参数 |
 | 四个 `vs-dlssg\mpv\MEMC_*.vpy` | `Scene = 0.25 → 0.12`，新增 `Dup = 0.005` |
 | `vs-dlssg\README.md`、`vs-dlssg\docs\engines.md`、`docs\install.md`、`docs\vdlssg-plugin.md`、`docs\vdlssg-presets.md`、`docs\vsdlssg-vs-vdlssg.md` | 同步新的阈值默认值与检测口径、`_Range`/`_ColorRange` 回退说明 |

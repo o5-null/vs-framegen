@@ -41,7 +41,7 @@ vs-dlssg\bin\
 └─ fsr4\      smv_fsrfg_bridge.dll + AMD FidelityFX 运行库 + vkd3d-proton
 ```
 
-插件找包的顺序（`vs-dlssg\src\frame_gen.cpp:298` 的 `isProxyDir`，`:315` 的默认搜索）：
+插件找包的顺序（`vs-dlssg\src\fg_create.cpp:44` 的 `isProxyDir`，`:56` 的默认搜索）：
 
 1. `proxy_dir` 参数给了就用它，不再猜；
 2. 否则看 `<本 DLL 所在目录>\<包名>` 是不是有效包——`version.dll`（dlss45/xessfg）、

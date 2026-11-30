@@ -16,15 +16,15 @@
 
 | | `vsdlssg`（参考） | `vs-dlssg`（本仓） |
 |---|---|---|
-| 插件 id / 函数 | `com.vapourkit.dlssg` / `Interpolate`（`fg\plugin.cpp:188-190`） | `com.vapoursynth.<vdlssg\|vxessfg\|vvfg\|vfsr4>` / `FrameGen`（`frame_gen.cpp:465-471`） |
+| 插件 id / 函数 | `com.vapourkit.dlssg` / `Interpolate`（`fg\plugin.cpp:188-190`） | `com.vapoursynth.<vdlssg\|vxessfg\|vvfg\|vfsr4>` / `FrameGen`（`frame_gen.cpp:71-78`） |
 | 参数 | `clip, depth, motion:opt, runtime_dir, depth_inverted:opt, auto_motion:opt, scene_threshold:opt` | `clip, multi:opt, mv:opt, proxy_dir:opt, gpu:opt, scene_threshold:opt, duplicate_threshold:opt, camera:opt, log:opt` |
 | 深度 | **原生 API 必需**（`GRAYS`，`fg\plugin.cpp:139-145`），只能由 `dlssg.py` 自动生成 | **没有入口**，内部常量 0.5f 填满整张 R32F 纹理（`ngx_session.cpp:662-684`） |
 | 运动 | 可选 clip；缺省走内置 D3D12 Video 估计器（`auto_motion=1`） | 可选 `mv` clip；缺省零矢量常量纹理，**不做自动估计** |
-| 分辨率/帧率 | 三个 clip 必须同尺寸/同帧数/同 CFR（`fg\plugin.cpp:143-145`） | 只有 `mv` 需匹配（`frame_gen.cpp:386-396`） |
+| 分辨率/帧率 | 三个 clip 必须同尺寸/同帧数/同 CFR（`fg\plugin.cpp:143-145`） | 只有 `mv` 需匹配（`fg_create.cpp:100-134`） |
 | 有效分辨率 | D3D12 侧支持 `renderWidth/Height`，但 FG 固定 1:1 | 固定 1:1（`profiles.h` 无 DRS，`DynamicResolutionScaling=0`） |
-| 输出帧率/时间戳 | 自己把 `fpsNum/Den` 约分后翻倍，并逐帧写 `_DurationNum/_DurationDen`、给插入帧推 `_AbsoluteTime`（`fg\plugin.cpp:162-169,107-119`） | 已按此改写：`multi` 倍后 gcd 约分写回 `vi.fpsNum/fpsDen`，逐帧写 `_Duration*`、插入帧推 `_AbsoluteTime`（`frame_gen.cpp` `applyTimelineProps`）；不再需要调用方 `AssumeFPS` |
+| 输出帧率/时间戳 | 自己把 `fpsNum/Den` 约分后翻倍，并逐帧写 `_DurationNum/_DurationDen`、给插入帧推 `_AbsoluteTime`（`fg\plugin.cpp:162-169,107-119`） | 已按此改写：`multi` 倍后 gcd 约分写回 `vi.fpsNum/fpsDen`，逐帧写 `_Duration*`、插入帧推 `_AbsoluteTime`（`fg_props.cpp` 的 `applyTimelineProps`）；不再需要调用方 `AssumeFPS` |
 | 输出 props | `_DLSSGGenerated/_DLSSGFallback/_DLSSGSceneCut` + `_SceneChangePrev/Next` 重映射到双倍时间轴 | `_DLSSGGenerated/_DLSSGFallback/_DLSSGSceneCut/_DLSSGMultiFrameIndex`，并已把源 `_SceneChangePrev/Next` 重映射到输出时间轴（组首/组尾） |
-| 像素校验 | 逐像素校验有限且 0..1，否则抛错（`scene_detection.h:12-22`；HDR 直接不支持） | 完全不校验，越界值原样进运行库（`frame_gen.cpp:357-362` 只查格式） |
+| 像素校验 | 逐像素校验有限且 0..1，否则抛错（`scene_detection.h:12-22`；HDR 直接不支持） | 完全不校验，越界值原样进运行库（`fg_create.cpp:75-98` 只查格式） |
 
 ## 2. 引擎与倍数
 
@@ -69,9 +69,9 @@
 | | 参考 | 本仓 |
 |---|---|---|
 | 判据 | 64×36 网格采样（每格取中心像素）的 \|Δ\| 均值 **且** 每通道 16 bin 直方图距离，两者都 ≥ 阈值（`scene_detection.h:24-26,57`） | 两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离 `hog ≥ threshold`，与亮度无关；有效梯度覆盖不足 5% 的帧（黑场/渐隐）判非切镜 |
-| 默认值 | 0.15（`fg\plugin.cpp:22`） | 0.12（`frame_gen.cpp`）；另有 `duplicate_threshold=0.005` 判重复帧 |
+| 默认值 | 0.15（`fg\plugin.cpp:22`） | 0.12（`fg_create.cpp:297`）；另有 `duplicate_threshold=0.005` 判重复帧 |
 | 显式标志 | 优先看 `_SceneChangeNext/_SceneChangePrev`（`fg\plugin.cpp:86-87`） | 不看 |
-| 顺序 | 先 validate 像素再判切（故意，防止坏像素被 fallback 掩盖，`fg\plugin.cpp:82-85`） | 先判切，判中就不分配输出帧（`frame_gen.cpp:175-187`） |
+| 顺序 | 先 validate 像素再判切（故意，防止坏像素被 fallback 掩盖，`fg\plugin.cpp:82-85`） | 先判切，判中就不分配输出帧（`fg_filter.cpp:308-326`） |
 | 行为 | hold 左帧，`fallback=1` | 同（`fallback=1`）；另外 `fallback=2`（运行库抑制）、`3`（末对无右帧）、`4`（重复帧复制前一帧） |
 | 运行库抑制 | 读回 `pOutputDisableInterpolation`，非 0 → hold | 同，但只在 `multiFrameCount<=1` 时信任（`ngx_session.cpp:1031`），多帧时只当提示 |
 
@@ -106,7 +106,7 @@ Evaluate 前全局 UAV barrier（`参考 src\d3d12_ctx.cpp:918-921` / `vs-dlssg\
 
 ## 7. 多引擎（本仓独有）
 
-参考插件只有 DLSS-G。本仓把 VS 滤镜层（`frame_gen.cpp`，四个 DLL 同源）和引擎层拆开，
+参考插件只有 DLSS-G。本仓把 VS 滤镜层（`frame_gen.cpp` + `fg_*.cpp`，五个 DLL 同源）和引擎层拆开，
 `profiles.h:12-56` 决定命名空间/引擎/引擎包目录：
 
 | DLL | 引擎 | 路径要点 |
@@ -119,7 +119,7 @@ Evaluate 前全局 UAV barrier（`参考 src\d3d12_ctx.cpp:918-921` / `vs-dlssg\
 
 - 参考：`createVideoFilter(..., fmFrameState, ...)`（`fg\plugin.cpp:183`），`arInitial` 里
   `requestFrameFilter`，NGX 整对求值持进程级 mutex。
-- 本仓：`createVideoFilter2(..., fmUnordered, nullptr, 0, ...)`（`frame_gen.cpp:452-453`），
+- 本仓：`createVideoFilter2(..., fmUnordered, ...)`（`fg_create.cpp:370-373`），
   自己 request 源帧、声明无依赖；引擎会话全局单例 + mutex，CPU 打包/解包用
   `parallelRows`（NGX `min(hw,16)` / VFG 16 / FSR4 8）——**GPU 侧仍是一帧一同步，没有在飞队列**。
 - 两边都限制「一个进程一个分辨率 + 一个引擎」。

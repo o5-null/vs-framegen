@@ -94,7 +94,7 @@ VFG 固定 2×、FSR4 固定 2× 所以只认 `scene/pre_h/gpu/log`（FSR4 另�
   3 秒没有新数据（暂停、换片、滤镜被移除）就自动隐藏，暂停时保留最后一次数字。
   `stats` 与 `log` 独立：只要 OSD 行就把 `log` 关掉，stderr 不再打点。
 
-- 切镜计数：vpy 的探针读补帧**输出帧**上的 `_DLSSGSceneCut`（`vs-dlssg` 的 `frame_gen.cpp:331`
+- 切镜计数：vpy 的探针读补帧**输出帧**上的 `_DLSSGSceneCut`（`vs-dlssg` 的 `fg_props.cpp:69`
   `markFrame()` 写），按 `_DLSSGMultiFrameIndex == 1`（组首帧）一次切镜只记一次；没有该属性的
   路径（如 aji 的旧实现）不显示这个字段。行尾的「切镜 N」是本次播放的累计数，数字变大后整行
   转暖黄 3 秒（`STATS_CUT_FLASH`），停下再变回白色。计的是**引擎判定要断开的切镜**，与插件里

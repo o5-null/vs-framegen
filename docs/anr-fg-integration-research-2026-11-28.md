@@ -86,7 +86,7 @@ VULKAN: Init  Init_Ext  Init_Ext2  CreateFeature  CreateFeature1  EvaluateFeatur
 | 会话接口 | `acquire/release/generate/newStream/width/height`（`vfg_session.h` 为最简样式） | ANR 会话照此实现 |
 | motion 约定 | `ngx_session.cpp:1267` 注释：`R16G16_FLOAT` per texel，单位=帧像素，从当前帧指回上一帧，`mvecScale=1/w,1/h` | 与 DLSS-G 同约定，ANR 接受同一套 |
 | 引擎选择 | `fg_types.h:17` `Engine{Dlss,Xess,Vfg,Fsr4}` + `profiles.h` 编译期 profile（`FG_ENGINE/FG_SESSION_*`/`FG_PROXY_DIR`） | 加 `Anr` 即可 |
-| 多帧 | `engineMaxMulti`，`frame_gen.cpp:666` 与 per-pass `multiFrameIndex` | ANR `max_generated=5` → `6` |
+| 多帧 | `engineMaxMulti`（`fg_types.h:42`），一次 `generate(mult-1)` 出整组帧（`fg_filter.cpp:374-376`）与 per-pass `multiFrameIndex` | ANR `max_generated=5` → `6` |
 
 也就是说，**唯一缺的是一段"直接驱动 provider"的会话代码**，其余全部现成。
 
@@ -134,14 +134,14 @@ VULKAN: Init  Init_Ext  Init_Ext2  CreateFeature  CreateFeature1  EvaluateFeatur
 - 载入路径：`<proxy_dir>\anr\dlssg\nvngx_dlssg.dll`；`proxy_dir` 也允许直接指向 `Apex Neural Rendering FG` 目录，做两级探测。
 - 启动时读同目录 `nr_fg.ini`，**强行覆盖**两处以适配离线宿主：
   - `path = packed|linalg|dp4a`：禁止 `auto` 选到 Vulkan（我们的宿主没有 swapchain，ANR 的 Vulkan 路径依赖 `native bridge`：镜像 DXGI 纹理、hook 队列、等待 present，字符串里有 `our passes on fence {} did not finish in 1.5 s` 的超时逻辑）。
-  - `scene_cut` 保持 `1` 或由本插件的 cut 检测接管（`frame_gen.cpp` 已有基于梯度方向的切镜检测，`sceneThreshold=0.12`）。
+  - `scene_cut` 保持 `1` 或由本插件的 cut 检测接管（`fg_scene.cpp` 已有基于梯度方向的切镜检测，`sceneThreshold=0.12`）。
 - 颜色编码映射：`srgb8` ← SDR 8bit 片源（需确认 VS 侧 RGBS 的传函约定：若已是线性，需要先编码到 sRGB code value，否则整体 gamma 偏差）；`scrgb16` ← HDR 线性 FP16；`pq10` ← HDR10。`nits_per_unit` 决定线性 1.0 对应多少 nit，HDR 片源要按实际峰值亮度改（默认 80 是给游戏 tonemap 后的 SDR 量级）。
 - 版本锁：记录 provider sha256 与 `nr_fg.ini` 的 `build`；不匹配只告警不拒绝（Beta 迭代快），但日志里必须能看出用的是哪一版。
 
 ### 4.4 多帧与禁用语义
 
 - `max_generated=5` 对应 `engineMaxMulti=6`；每个生成帧一次 `EvaluateFeature`，`DLSSG.MultiFrameIndex/Count` 逐次设置，与现有 `runPass()`（`ngx_session.cpp:1584-1597`）一致。
-- `OutputDisableInterpolation`（`Gpu::disableTexture`）在 ANR 里是否同样被写，属待验证项；若不写，切镜时只能靠本插件自己的 copy-through 兜底（`frame_gen.cpp` 已有该逻辑）。
+- `OutputDisableInterpolation`（`Gpu::disableTexture`）在 ANR 里是否同样被写，属待验证项；若不写，切镜时只能靠本插件自己的 copy-through 兜底（`fg_filter.cpp` 的 `makeHold` 路径已有该逻辑）。
 
 ## 5. 主要风险与未知（spike 必须回答）
 

@@ -52,8 +52,8 @@ vdlssg 走进程内 NGX：
 
 | 位置 | 改动 |
 |---|---|
-| `vs-dlssg\src\frame_gen.cpp:332` | `multi` 上限 4 → 6，报错文案改为 `multi must be between 2 and 6` |
-| `vs-dlssg\src\frame_gen.cpp:298` | `isProxyDir` / 缺省搜索：`<插件目录>\dlss45\version.dll` 存在则用它，否则插件目录 |
+| `vs-dlssg\src\fg_create.cpp:203-211` | `multi` 上限 4 → 6，报错文案改为 `multi must be between 2 and 6` |
+| `vs-dlssg\src\fg_create.cpp:44`、`:56` | `isProxyDir` / 缺省搜索：`<插件目录>\dlss45\version.dll` 存在则用它，否则插件目录 |
 | `vs-dlssg\src\ngx_session.cpp` | 无改动。上限仍以运行时 `DLSSG.MultiFrameCountMax` 为准，超了报错 |
 
 `multi=6` 与 `multi=2` 走同一条 `generate()`；唯一的运行时差别是 `multiFrameCount` 参数。

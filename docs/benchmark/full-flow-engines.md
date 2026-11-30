@@ -20,7 +20,7 @@ API R4.2，源 `media\sintel_trailer_1080p.mp4` 的第 600 帧起 32 对真实�
 只把 warm-up 帧排除在计时外（`3*multi+4` 帧），其余全部计入。源侧单独测一个不加载引擎
 DLL 的 baseline，按倍数分摊后从全流程里扣掉，得到「引擎净耗时」。
 
-各引擎自报的 `evaluate` 字段（`frame_gen.cpp:426-430` 的日志行首字段）口径不同，不能直接横比：
+各引擎自报的 `evaluate` 字段（`fg_filter.cpp:419-424` 的日志行首字段）口径不同，不能直接横比：
 
 | 引擎 | evaluate 的含义 |
 |---|---|

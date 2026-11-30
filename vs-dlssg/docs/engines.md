@@ -9,7 +9,7 @@
 | `vvfg.FrameGen` | NVIDIA Video Frame Generation | `bin\vvfg.dll` | `vfg\` | 2–6 | R10G10B10A2 |
 | `vfsr4.FrameGen` | AMD FSR 4 帧生成（SmoothMyVideo 桥 + FSR runtime） | `bin\vfsr4.dll` | `fsr4\` | 2（固定） | RGBA16F（可退 RGBA8） |
 
-四个插件共用同一份 `frame_gen.cpp`（帧映射、切镜检测、属性输出）与同一套参数，只有 `profiles.h` 的六个宏与 `*_session.cpp` 不同。想加第五个引擎，只需再写一个 session 类并加一个 profile。
+五个插件共用同一份核心（`frame_gen.cpp` 入口 + `fg_create/fg_filter/fg_props/fg_scene.cpp`：帧映射、切镜检测、属性输出）与同一套参数，只有 `profiles.h` 的六个宏与 `*_session.cpp` 不同。想加第六个引擎，只需再写一个 session 类并加一个 profile。
 
 同一段源（1080p sintel `Trim 90..113` = 24 源帧，RTX 3080，`test\engine_bench.py`，已排除引擎装载的预热帧）：
 
@@ -120,7 +120,7 @@ DLL 的公开参数里 `Mode (uint32)` 是三档：0 low、1 medium、2 high，�
 
 围绕「把 CPU 的打包/解包藏到别的 lane 的 GPU 时间后面」试了三条路线，都实测否掉，代码已回退，只保留 `VFG_TIMING` 的分段诊断：
 
-1. **lane 并发（去全局锁，per-lane 暂存 + 池化分带线程）**：功能与画质都对（逐帧 md5 与串行构建全同：1080p 2×/6×、YUV420P10、4K 各一例），但收益为零，因为**本插件永远收不到并发请求**。在 `generate` 里数在途调用，python 多线程与 `vspipe -r 6` 下峰值恒为 1：`frame_gen.cpp` 用 `fmUnordered` 注册（同一实例一次只调一帧）。
+1. **lane 并发（去全局锁，per-lane 暂存 + 池化分带线程）**：功能与画质都对（逐帧 md5 与串行构建全同：1080p 2×/6×、YUV420P10、4K 各一例），但收益为零，因为**本插件永远收不到并发请求**。在 `generate` 里数在途调用，python 多线程与 `vspipe -r 6` 下峰值恒为 1：`fg_create.cpp` 用 `fmUnordered` 注册（同一实例一次只调一帧）。
 2. **改成 `fmParallelRequests` 强开并发**：core 会同时持有多个在途输出帧，10 GB 卡上 5 条 lane ×1.4 GB 直接进 WDDM 分页，1080p 6× medium 从 9 ms 变成 ~700 ms（130 帧 91.75 s → 274 s），用户侧表现为显存爆掉、卡顿。已改回。
 3. **整对下发 / 两帧流水（一次把所有 in-between 排进各自 lane 再逐个回读，或回读完一帧再补发一帧）**：high 档 multi=6 从 20.5 ms 变成 22.7 ms（稳定复现 5 次，慢 10%），medium 档 6.09 → 6.03（噪声内）。原因是 high 档 GPU 已饱和，多 context 同时跑反而切碎 SM 与缓存局部性；medium 档的 `wait`（3.4 ms）主要是每条 lane 各自上传同一个源帧（每对 10 次 8 MB H2D 走同一条 PCIe），重叠不解带宽。
 

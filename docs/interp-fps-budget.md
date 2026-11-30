@@ -8,7 +8,7 @@
 
 1. **单对成本与源帧率无关**。每对输入固定做 1 次颜色上传 + 1 次回读 + `multi-1` 次 evaluate，
    耗时只取决于分辨率、引擎和倍数；内容运动快慢、帧率高低都不改变流水线长度
-   （`vs-dlssg/src/frame_gen.cpp:61-63`，`ngx_session.cpp::generate`）。
+   （`vs-dlssg/src/fg_filter.cpp:374-376`，一次 `session->generate(...)` 出整组 `multi-1` 帧，`ngx_session.cpp::generate`）。
 2. **实时门槛与源帧率成反比**。要实时只需 `t_pair ≤ 1000 / 源fps` 毫秒；30 fps 给 33.3 ms，
    60 fps 只给 16.7 ms，**预算直接减半**。等价说法：60 fps 源每秒要跑两倍的"对"，
    固定开销（上传/回读/fence）也随之按秒计费两遍。

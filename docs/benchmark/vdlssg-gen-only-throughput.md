@@ -6,7 +6,7 @@ VapourSynth R74，DLSS-G `310.9.16.0` sm86 代理。测试脚本 `work\bench_gen
 
 ## 指标定义
 
-插件日志把每生成帧拆成五个字段（`frame_gen.cpp:426-430`）：
+插件日志把每生成帧拆成五个字段（`fg_filter.cpp:419-424`）：
 
 - **evaluate** = `d3d12_ctx.cpp:824` 的 `span(1,2)`，GPU timestamp 夹住 `NGX_D3D12_EVALUATE_DLSSG`，
   **不含** D3D12 上传（`span(0,1)`）与输出纹理 copy（`span(2,3)`）。这就是「仅帧生成」的耗时。

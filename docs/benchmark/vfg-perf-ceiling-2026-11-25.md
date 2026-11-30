@@ -86,7 +86,7 @@ H2D + 模型 + DtoH。high 档 71% 是模型计算（GPU util 70–78%）；medi
 结果：功能与画质完全正确（逐帧 md5 与串行构建全同：1080p 2× 46 帧、6× 138 帧、YUV420P10 46 帧、
 4K 6 帧），但**收益为 0**。在 `generate` 里数在途调用，python 多线程与 `vspipe -r 6` 下峰值恒为 1。
 
-根因：`frame_gen.cpp` 用 `fmUnordered` 注册（VapourSynth 注释：每请求都改内部状态的滤镜，
+根因：`frame_gen.cpp` 用 `fmUnordered` 注册（拆分后这行在 `fg_create.cpp:372-373`；VapourSynth 注释：每请求都改内部状态的滤镜，
 同一实例一次只调一帧）。对照实验证明 core 本身能并发（纯滤镜链 `vspipe -r 1` 19.1 fps vs `-r 6` 68.2 fps），
 是这个插件的派发模式决定的。已回退。
 
@@ -99,7 +99,7 @@ H2D + 模型 + DtoH。high 档 71% 是模型计算（GPU util 70–78%）；medi
 - 同配置 5 线程：130 帧 274 s（2108 ms/输出帧）；
 - vspipe 1200 帧：`-r 1` 130.94 s、`-r 6` 40.00 s。
 
-用户侧表现为「显存占用爆了所以卡顿」。已改回 `fmUnordered`，并在 `frame_gen.cpp` 的注册处留下注释
+用户侧表现为「显存占用爆了所以卡顿」。已改回 `fmUnordered`，并在 `fg_create.cpp` 的注册处留下注释
 记录这次实验（那里是最容易被下一个「想加速」的人踩第二次的地方）。
 
 ### 4.3 整对下发 / 两帧流水

@@ -4,7 +4,7 @@
 
 补帧引擎的切镜判定原来用「相邻两帧亮度差」，在 HDR 爆闪、番剧速度线定格、摇镜上大面积误报。
 本日把判据换成 **梯度方向直方图（HOG）距离**，重复帧用 **32px 块内最大亮度差**，两者都在
-`vs-dlssg\src\frame_gen.cpp` 里实现，四个插件（vdlssg / vvfg / vxessfg / vfsr4）共用。
+`vs-dlssg\src\fg_scene.cpp` 里实现（当时还在 `frame_gen.cpp` 里），五个插件（vdlssg / vxessfg / vvfg / vfsr4 / vanr）共用。
 真实素材上误报从 26.3 次/100 帧降到 1.3 次/100 帧，4K 上检测开销测不出来（128.0 vs 128.4 ms/源帧）。
 
 ## 为什么亮度不好用
@@ -22,7 +22,7 @@ HOG 只看梯度方向分布，与整体增益无关，两类之间还有 2.5 �
 
 ## 判据与默认值
 
-落点：`vs-dlssg\src\frame_gen.cpp` 的 `measureScene()`（替换原 `isSceneCut()`）。
+落点：`vs-dlssg\src\fg_scene.cpp` 的 `measureScene()`（替换原 `isSceneCut()`）。
 
 - 采样：`step = 4`（每 4 像素取一个亮度样本），亮度归一化到 [0,1]
 - HOG：`bins = 9`，无符号方向（0~π），幅值门限 `minMag = 0.02`
@@ -91,7 +91,7 @@ HOG 只看梯度方向分布，与整体增益无关，两类之间还有 2.5 �
 
 ## k7f 侧的同一套算法
 
-用户提出"多个插件共用一套 k7 检测"。四个插件 DLL 由同一份 `frame_gen.cpp` 编译，插件侧天然是一套
+用户提出"多个插件共用一套 k7 检测"。五个插件 DLL 由同一份 `fg_scene.cpp` 编译，插件侧天然是一套
 （`scene_threshold` / `duplicate_threshold`）；k7f 侧补了同口径实现，供纯 VS 脚本与自定义上游使用：
 
 - `k7sfunc.PROP_HOGDIFF(input, sample_step=4, bins=9, min_mag=0.02, min_coverage=0.05)` → 写 `SCPlaneStatsDiff`

@@ -207,7 +207,7 @@ UI 颜色 + UI 遮罩"三路输入，那是新的输入设计，不是预设开�
 
 `preset="a"` / `preset="c"`（`core.vdlssg.FrameGen`，其它引擎传了会报错）。实现：
 
-- `src\frame_gen.cpp` 解析参数（`b` 直接报错并解释原因）。
+- `src\fg_create.cpp` 解析参数（`b` 直接报错并解释原因）。
 - `src\ngx_session.cpp` 在 `Impl::init` 里、`loadProxy()` 之前把 `[DLSSG] Preset` 改写成 `A`/`C`
   （只替换该值，写临时文件再 `MoveFileExW` 换入），并用命名互斥 `Local\vs-dlssg-preset-ini`
   把"改写 + 装载 + 建 feature"串起来，避免两个进程互相覆盖。

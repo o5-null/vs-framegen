@@ -78,7 +78,7 @@ slot 1（含 reset+上传）:
 
 - `force8bit=0`（默认）：按源格式自动选择。`format.bits<=8` 用 8-bit 紧凑，`>8` 用 10-bit 布局。
 - `force8bit=1`：即使源是 P10，也把 GPU 转换结果量化到 8-bit 并紧凑打包；输出帧仍是源格式（P10 输出），CPU 侧把 8-bit 样本扩展回 10/12/16-bit。这样不改 VapourSynth 输出格式，也不影响 suppressed 帧。
-- 参数在 `frame_gen.cpp` 注册为 `force8bit:int:opt`，日志会打印 `force8bit=` 和 `GPU YUV readback: 8-bit packed, 3110400 bytes/frame (forced)`。
+- 参数在 `frame_gen.cpp` 的注册串里声明为 `force8bit:int:opt`（解析在 `fg_create.cpp:326-327`），日志会打印 `force8bit=` 和 `GPU YUV readback: 8-bit packed, 3110400 bytes/frame (forced)`。
 
 实现：
 

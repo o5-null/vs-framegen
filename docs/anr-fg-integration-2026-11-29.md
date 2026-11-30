@@ -2,7 +2,7 @@
 
 日期：2026-11-29
 状态：已实现、已通过判据验证（仅本地提交，未发布）
-相关：`docs/anr-fg-integration-research-2026-11-28.md`（前期可行性研究）、`vs-dlssg/src/anr_session.{h,cpp}`、`vs-dlssg/src/fg_io.{h,cpp}`、`vs-dlssg/src/frame_gen.cpp`
+相关：`docs/anr-fg-integration-research-2026-11-28.md`（前期可行性研究）、`vs-dlssg/src/anr_session.{h,cpp}`、`vs-dlssg/src/fg_io.{h,cpp}`、`vs-dlssg/src/fg_filter.cpp`（帧循环）
 
 ## 1. 结论
 
@@ -36,7 +36,7 @@ ANR 包按 `MultiFrameCount/MultiFrameIndex` 自己算 t，但它的 t 表不是
 
 ## 3. 关键实现决定
 
-### 3.1 喂帧前移一对（`frame_gen.cpp` 的 `kFeedAhead`）
+### 3.1 喂帧前移一对（`fg_filter.cpp` 的 `kFeedAhead`）
 
 包的 `EvaluateFeature` 返回的是「它此前已完整看到的两个真实帧」之间的插值，而不是刚推进去的那一帧与上一帧之间的插值。因此直接用 `(srcA, srcA+1)` 会产生恒定滞后一整对的输出（二值阶跃判据：`[0,0,0,0,1]` 的第 7 帧应为 0.5，实测 0.0）。
 
@@ -75,7 +75,7 @@ ANR 包按 `MultiFrameCount/MultiFrameIndex` 自己算 t，但它的 t 表不是
 | `vs-dlssg/src/anr_session.{h,cpp}` | `AnrValue`/`AnrParameter`（自实现 `NVSDK_NGX_Parameter`）、`AnrProvider`（`LoadLibraryW` + 10 个 D3D12 导出）、`forceD3d12Path`、`rewriteAnrPath`、`pickAdapter`、`evaluateDlssg`（逐条复刻 NGX helpers 的 Set 序列）、`Impl::init/shutdown/runPass/generate` |
 | `vs-dlssg/src/fg_types.h` | `Engine::Anr`、`engineMaxMulti` 返回 2（附实测依据） |
 | `vs-dlssg/src/profiles.h` | `FG_PLUGIN_VANR`（`vanr` / `anr_session.h` / `anr` / `FG_PROXY_DIR L"anr"`） |
-| `vs-dlssg/src/frame_gen.cpp` | `kFeedAhead`、`isProxyDir` 识别 `nr_fg.ini`、preset 报错带引擎名、`duplicate_threshold` 钳到 [0,1] |
+| `vs-dlssg/src/fg_filter.cpp` `fg_create.cpp` `fg_scene.cpp` `fg_props.cpp` | `kFeedAhead`（`fg_filter.cpp:45-49`）、`isProxyDir` 识别 `nr_fg.ini`（`fg_create.cpp:44-52`）、preset 报错带引擎名（`fg_create.cpp:140-169`）、`duplicate_threshold` 钳到 [0,1]（`fg_create.cpp:299-306`）——这些当时都还写在 `frame_gen.cpp` 一个文件里 |
 | `vs-dlssg/src/d3d12_ctx.{h,cpp}` | `realTexture()` / `real_` / `realState_` |
 | `vs-dlssg/src/build.bat` | `call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp"` |
 

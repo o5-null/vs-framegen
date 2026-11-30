@@ -194,7 +194,7 @@ lanczos 这种每帧工作量，`threads=4` 已经能拿到 0.53/0.83 ≈ 64% �
 
 | 名字 | 位置 | 含义 |
 |---|---|---|
-| `pair` (RAII `Span`) | `frame_gen.cpp` 的 `getFrame()`，`arAllFramesReady` 之后到函数返回 | 一次 VS 请求的总时长，任何退出路径都会 emit |
+| `pair` (RAII `Span`) | `fg_filter.cpp` 的 `getFrame()`，`arAllFramesReady` 之后到函数返回 | 一次 VS 请求的总时长，任何退出路径都会 emit |
 | `scene` (`Span`) | `measureScene` 外面 | 切镜检测耗时，`Scene=0` 时不出现 |
 | `generate` (`emit`) | `session->generate()` 前后 | 补帧引擎调用，args 里带 `eval_ms` / `upload_ms` / `readback_ms` / `gpu_ms` / `copy_ms` / `wall_ms` / `suppressed` / `scene_cut` |
 
@@ -241,8 +241,8 @@ scene     229 次  中位  2.18 ms  p90  2.86 ms  合计 0.48 s  线程 24
 
 | 名字 | 位置 | args |
 |---|---|---|
-| `cut` | `frame_gen.cpp` 的 `if (sceneCut)` 分支，在 `copyFrameWithProps` 之前 | `n` `src` `slot` `by`（`ext`/`builtin`）`hog` `next` `prev` |
-| `dup` | `if (duplicate)` 分支，同样在拷贝之前 | `n` `src` `slot` `by`（`all`/`threshold`）`block_max` `all` |
+| `cut` | `fg_filter.cpp` 的 `if (decision.sceneCut)` 分支，在 `makeHold` 之前 | `n` `src` `slot` `by`（`ext`/`builtin`）`hog` `next` `prev` |
+| `dup` | `if (decision.duplicate)` 分支，同样在拷贝之前 | `n` `src` `slot` `by`（`all`/`threshold`）`block_max` `all` |
 
 两者都用 `vtrace::instant()` 发送（**没有 `d` 字段**）。这带来三个连锁改动：
 

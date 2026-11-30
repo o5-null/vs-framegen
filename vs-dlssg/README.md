@@ -12,7 +12,7 @@ VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带�
 | 路径 | 内容 |
 |---|---|
 | `bin\vdlssg.dll` `bin\vxessfg.dll` `bin\vvfg.dll` `bin\vfsr4.dll` | 编译产物（x64），一个引擎一个插件 |
-| `src\*.cpp` `src\*.h` | 共用 `frame_gen.cpp`（滤镜、切镜检测）+ `d3d12_ctx.cpp`（D3D12 上下文）+ 各引擎的 `*_session.cpp`；`profiles.h` 决定一个 DLL 用哪套 |
+| `src\*.cpp` `src\*.h` | 共用核心（四个引擎同一份）：`frame_gen.cpp`（模块入口）、`fg_create.cpp`（参数解析与会话）、`fg_filter.cpp`（逐帧流水线）、`fg_props.cpp`（帧属性）、`fg_scene.cpp`（切镜/重复测量）+ `d3d12_ctx.cpp`（D3D12 上下文）+ 各引擎的 `*_session.cpp`；`profiles.h` 决定一个 DLL 用哪套，文件图见 `src\fg_filter.h` 顶部注释 |
 | `src\build.bat` | MSVC 构建脚本，一次编四个 DLL，`NGX_SDK` / `VS_INCLUDE` / `VCVARS` 可用环境变量覆盖 |
 | `bin\dlss45\` | DLSS 4.5 引擎包：`version.dll` 解锁代理 + `dlssg_sm86\`（backend/kernels/runtime/xefg）+ `dlssg_sm86.ini`（`MaxGeneratedFrames=5`，即单趟 6×） |
 | `bin\xessfg\` | 同一引擎包，`Engine=XeSS`、`MaxGeneratedFrames=3`（XeSS-FG，4×） |

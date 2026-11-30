@@ -18,7 +18,7 @@
 两条「同一家族的瘦后端」写法值得注意：`DRBA_HUB`（`mod_memc.py:139-239`）与
 `RIFE_ORT_HUB`（`:420-529`）吃全部公共逻辑，DML/CoreML/NV 只剩一个
 `def backend_param(...)` 闭包（`:261-263`、`:316-339`、`:592-594`）——和本仓
-`frame_gen.cpp` + `profiles.h` 把引擎差异压进一张表的思路是同一个。
+`fg_*.cpp` + `profiles.h` 把引擎差异压进一张表的思路是同一个。
 
 ## 2. 每个函数都走同一段外壳
 
@@ -101,7 +101,7 @@
 | fps | `AssumeFPS` 微帧率 | 同（`fpsnum=round(fps*Multi*1e6)`） |
 | 补边 | 补到 tile 整除 | 无（固定 1:1） |
 | 色彩 | RGBS/RGBH + 709，回程按 `_ColorRange` 还原 | RGBS + 709，回程 full→limited |
-| 后端抽象 | `_HUB` + `backend_param` 闭包 | `frame_gen.cpp` + `profiles.h` 四 DLL |
+| 后端抽象 | `_HUB` + `backend_param` 闭包 | `fg_*.cpp` + `profiles.h` 五 DLL |
 | 保护栏 | 源 fps ≤32、≤8.9 MP、模型存在性 | 只有 `Pre_H` 预缩放 |
 
 **可借鉴（按价值排序）**

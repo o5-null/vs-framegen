@@ -124,7 +124,7 @@ os.path.join(_here, os.pardir, os.pardir, "vs-plugins", "<dll>")
   `Multi = 4` → 三条 lane、`t=0.25/0.5/0.75`；`Multi = 6` → 五条 lane、
   `t=0.167…0.833`。全部 `exit=0`，时间轴帧率分别是 180 / 240 / 360。
 - 因此 2× 只是 vpy 里的默认值（且 vpy 不接收 `user-data` 的 `multi`），不是引擎限制；
-  `frame_gen.cpp:500-503` 里「video frame generation model only fills the middle …
+  `fg_create.cpp:204-206` 里「video frame generation model only fills the middle …
   stays at 2x」那句注释同样是残留。
 
 真正的限制是显存和吞吐：lane 数与倍数同增（1080p 每条约 1.5 GB），真实输出帧率随倍数

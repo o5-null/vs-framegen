@@ -21,17 +21,19 @@ pushd "%ROOT%"
 
 rem name=profile pairs; the profile macro is what selects the engine. Each engine links only the
 rem translation units it needs (the NGX ones pull in D3D12; the VFG one is CUDA-only).
-call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
-call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp" || goto build_failed
-call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp vfg_session.cpp" || goto build_failed
+rem The filter core (frame_gen.cpp, fg_create.cpp, fg_filter.cpp, fg_props.cpp, fg_scene.cpp) is
+rem shared by every engine; the engine-specific translation units follow it in each list.
+call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
+call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp" || goto build_failed
+call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp" || goto build_failed
 rem FSR4 drives smv_fsrfg_bridge.dll over Vulkan: the bridge hands out its shared textures as raw
 rem Vulkan exports (the bundled vkd3d-proton is patched), so the host imports them with Vulkan.
 if not exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" goto no_vulkan
-call :build_one vfsr4 FG_PLUGIN_VFSR4 "frame_gen.cpp fsr4_session.cpp fsr4_gpu.cpp fsr4_vk.cpp fsr4_vk_device.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
+call :build_one vfsr4 FG_PLUGIN_VFSR4 "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp fsr4_session.cpp fsr4_gpu.cpp fsr4_vk.cpp fsr4_vk_device.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
 rem ANR is an OptiScaler-style custom provider: the host loads its nvngx_dlssg.dll itself and drives
 rem the D3D12 exports with its own NVSDK_NGX_Parameter, so no _nvngx.dll is involved. It shares the
 rem D3D12 GPU helper and the pixel IO with the NGX engines.
-call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp" || goto build_failed
+call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp" || goto build_failed
 
 popd
 exit /b 0

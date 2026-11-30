@@ -1,0 +1,381 @@
+// frameGenCreate(): the vs.FrameGen() constructor.
+//
+// Everything here runs once per filter creation and never on the frame path: validating the clip,
+// resolving the engine package folder, parsing the parameters (each one either taken or refused
+// with an error that names the engine it would apply to), and taking ownership of the engine
+// session the per-frame pipeline will use.
+
+#include "fg_filter.h"
+
+#include "fg_props.h"
+#include "fg_types.h"
+#include "profiles.h"
+
+#include <Windows.h>
+
+#include <cmath>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+
+namespace {
+
+using fg::ColorFormat;
+using fg::ColorSpace;
+using fg::Config;
+using fg::Engine;
+using fg::engineMaxMulti;
+using fg::engineName;
+
+// Converts a UTF-8 parameter string to a wide path. Empty input gives an empty string.
+std::wstring wideFromUtf8(const char* text) {
+  if (!text || !*text) return std::wstring();
+  const int need = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+  if (need <= 0) return std::wstring();
+  std::wstring wide(size_t(need), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text, -1, &wide[0], need);
+  if (!wide.empty()) wide.pop_back();  // drop the terminator MultiByteToWideChar counted
+  return wide;
+}
+
+bool isProxyDir(const std::wstring& dir) {
+  // One runtime file stands for each package: version.dll for dlss45/xessfg (the sm_86 proxy),
+  // nvVFXVideoFrameGeneration.dll for vfg, the bridge for fsr4, nr_fg.ini for the ANR pack.
+  return GetFileAttributesW((dir + L"\\version.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\nvVFXVideoFrameGeneration.dll").c_str()) !=
+             INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\smv_fsrfg_bridge.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\nr_fg.ini").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Where the engine's runtime package lives: proxy_dir when the script named one, otherwise the
+// engine's own folder beside this DLL when it holds a package, otherwise this DLL's folder.
+std::wstring resolveProxyDir(const VSAPI* vsapi, const VSMap* in) {
+  // Default search order: the engine's own folder beside this DLL wins over the DLL's folder, so
+  // plugin and engine package ship as one directory tree.
+  std::wstring proxyDir = fgModuleDirectory();
+  const std::wstring engineDir = proxyDir + L"\\" FG_PROXY_DIR;
+  if (isProxyDir(engineDir)) proxyDir = engineDir;
+  // Each optional lookup reports "not found" through the same pointer, so clear it first: a stale
+  // error from an earlier key must not decide whether a later one was present.
+  int err = 0;
+  const char* proxyArg = vsapi->mapGetData(in, "proxy_dir", 0, &err);
+  if (err == 0 && proxyArg && *proxyArg) {
+    const std::wstring wide = wideFromUtf8(proxyArg);
+    if (!wide.empty()) proxyDir = wide;
+  }
+  return proxyDir;
+}
+
+// Accepts the two layouts the filter can move without converting: RGBS (float32 RGB) or planar
+// 8..16-bit YUV with subsampling up to 4:2:0. Fills `format` and reports whether it fits.
+bool detectFormat(const VSVideoInfo* vi, ColorFormat& format) {
+  if (!vi) return false;
+  const VSVideoFormat& v = vi->format;
+  if (v.colorFamily == cfRGB && v.sampleType == stFloat && v.bitsPerSample == 32 &&
+      v.numPlanes == 3) {
+    format.space = ColorSpace::Rgb;
+    format.bits = 32;
+    return true;
+  }
+  if (v.colorFamily == cfYUV && v.sampleType == stInteger && v.numPlanes == 3 &&
+      v.subSamplingW <= 1 && v.subSamplingH <= 1 && v.bitsPerSample >= 8 && v.bitsPerSample <= 16) {
+    format.space = ColorSpace::Yuv;
+    format.bits = v.bitsPerSample;
+    format.subW = 1 << v.subSamplingW;
+    format.subH = 1 << v.subSamplingH;
+    // Defaults for the colour encoding; the source frames' own _Matrix/_Range/_ChromaLocation take
+    // over per pair, exactly as they do for VapourSynth's own converters.
+    format.matrix = 1;
+    format.fullRange = false;
+    format.chromaLocation = 0;
+    return true;
+  }
+  return false;
+}
+
+// Checks the optional motion clip and reports its size (0,0 when it was not given). Returns false
+// after setting the filter error when the clip does not fit the source.
+bool readMotionClip(const VSAPI* vsapi, const VSMap* in, VSMap* out, const VSVideoInfo* vi,
+                    VSNode*& mvNode, int& mvWidth, int& mvHeight) {
+  mvNode = nullptr;
+  mvWidth = 0;
+  mvHeight = 0;
+  int err = 0;
+  VSNode* found = vsapi->mapGetNode(in, "mv", 0, &err);
+  if (err || !found) return true;
+  const VSVideoInfo* mvi = vsapi->getVideoInfo(found);
+  if (!mvi || mvi->format.colorFamily != cfRGB || mvi->format.sampleType != stFloat ||
+      mvi->format.bitsPerSample != 32 || mvi->format.numPlanes != 3) {
+    vsapi->mapSetError(out, FG_NS ": mv must be RGBS (float32 RGB)");
+    vsapi->freeNode(found);
+    return false;
+  }
+  // One frame per source frame: plane 0 = horizontal, plane 1 = vertical, in frame pixels, pointing
+  // from that frame to the one before it. Size is either the full frame (one vector per pixel) or
+  // half of it (one vector per 2x2 block, what Encore's estimator emits).
+  const bool fullSize = mvi->width == vi->width && mvi->height == vi->height;
+  const bool halfSize = mvi->width == (vi->width + 1) / 2 && mvi->height == (vi->height + 1) / 2;
+  if ((!fullSize && !halfSize) || mvi->numFrames != vi->numFrames || mvi->fpsNum != vi->fpsNum ||
+      mvi->fpsDen != vi->fpsDen) {
+    vsapi->mapSetError(out,
+                       FG_NS ": mv must be the frame size or half of it, one frame per source "
+                              "frame, and the same frame rate");
+    vsapi->freeNode(found);
+    return false;
+  }
+  mvNode = found;
+  mvWidth = mvi->width;
+  mvHeight = mvi->height;
+  return true;
+}
+
+// preset: DLSS-G model preset. The proxy pins it while it installs, so the session rewrites the
+// engine pack's INI before loading it (ngx_session.cpp) and no later call can change it. Parsed
+// here so a bad value fails before a device exists. B is refused rather than accepted and silently
+// ignored: it needs inputs this plugin cannot produce.
+bool readPreset(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+                std::string& error) {
+  int err = 0;
+  const char* presetArg = vsapi->mapGetData(in, "preset", 0, &err);
+  if (err != 0 || !presetArg || !*presetArg) return true;
+  std::string presetText(presetArg);
+  for (char& c : presetText) c = char(std::tolower(static_cast<unsigned char>(c)));
+  const char letter = presetText.size() == 1 ? presetText[0] : '\0';
+  if (engine != Engine::Dlss) {
+    error = std::string("preset only applies to vdlssg (DLSS-G): it is a key in that engine "
+                        "pack's dlssg_sm86.ini; this plugin is ") + engineName(engine);
+    return false;
+  }
+  if (letter == 'a') {
+    config.preset = 1;
+    return true;
+  }
+  if (letter == 'c') {
+    config.preset = 3;
+    return true;
+  }
+  if (letter == 'b') {
+    error = "preset b (UI recomposition) is not offered: it needs a HUD-less image plus a UI "
+            "colour/alpha plane, and this plugin hands DLSS-G one composited frame, so the runtime "
+            "ignores B and runs as A. Use a or c";
+    return false;
+  }
+  error = "preset must be \"a\" (default model) or \"c\" (FG Lite), got \"" + presetText + "\"";
+  return false;
+}
+
+// mode: VFG's model tier, the one quality/speed knob the engine has. 0 low, 1 medium, 2 high (the
+// default). Only vvfg carries more than one tier, so naming it elsewhere is an error rather than a
+// value that is silently ignored.
+bool readMode(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+              std::string& error) {
+  int err = 0;
+  const int64_t modeArg = vsapi->mapGetInt(in, "mode", 0, &err);
+  if (err != 0) return true;
+  if (engine != Engine::Vfg) {
+    error = std::string("mode only applies to vvfg (VFG), which is the only engine with model "
+                        "tiers; this plugin is ") + engineName(engine);
+    return false;
+  }
+  if (modeArg < 0 || modeArg > 2) {
+    error = "mode must be 0 (low), 1 (medium) or 2 (high), got " + std::to_string(modeArg);
+    return false;
+  }
+  config.quality = int(modeArg);
+  return true;
+}
+
+// Applies the multi bound for this engine. Reports the error text when the value does not fit.
+bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& multi,
+                   std::string& error) {
+  const int maxMulti = engineMaxMulti(engine);
+  int err = 0;
+  const int64_t value = vsapi->mapGetInt(in, "multi", 0, &err);
+  const bool given = err == 0;
+  if (!given) {
+    multi = 2;
+    return true;
+  }
+  if (value < 2 || value > maxMulti) {
+    // Upper bound comes from the engine. DLSS-G reaches 6 with MaxGeneratedFrames=5, XeSS-FG stops
+    // at 3 (four output frames per pair). The video frame generation model only fills the middle of
+    // a pair and passes any repeat of it through, so it stays at 2x, and so does ANR (fg_types.h).
+    error = maxMulti == 2 ? std::string("the ") + engineName(engine) +
+                                " engine interpolates one frame per pair, so multi must be 2"
+                          : "multi must be between 2 and " + std::to_string(maxMulti) +
+                                " for the " + engineName(engine) + " engine";
+    return false;
+  }
+  multi = int(value);
+  return true;
+}
+
+}  // namespace
+
+void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core,
+                          const VSAPI* vsapi) {
+  (void)userData;
+  int err = 0;
+
+  // Fixed at build time; it decides the back buffer format and how many frames a pair may produce.
+  const Engine engine = FG_ENGINE;
+
+  int multi = 2;
+  {
+    std::string error;
+    if (!validateMulti(vsapi, in, engine, multi, error)) {
+      vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+      return;
+    }
+  }
+
+  err = 0;
+  VSNode* node = vsapi->mapGetNode(in, "clip", 0, &err);
+  if (err || !node) {
+    vsapi->mapSetError(out, FG_NS ": clip is required");
+    return;
+  }
+  const VSVideoInfo* vi = vsapi->getVideoInfo(node);
+  // Two layouts are accepted: RGBS (what the filter started with), or planar YUV, which skips the
+  // two full-frame conversions a RGBS round trip costs. Subsampled YUV is converted by the session
+  // while it packs pixels, so the filter itself only ever moves bytes.
+  ColorFormat format;
+  if (!detectFormat(vi, format)) {
+    vsapi->mapSetError(out, FG_NS ": clip must be RGBS (float32 RGB) or planar 8..16-bit YUV");
+    vsapi->freeNode(node);
+    return;
+  }
+  if (vi->width <= 0 || vi->height <= 0) {
+    vsapi->mapSetError(out, FG_NS ": clip has no fixed size");
+    vsapi->freeNode(node);
+    return;
+  }
+
+  VSNode* mvNode = nullptr;
+  int mvWidth = 0;
+  int mvHeight = 0;
+  if (!readMotionClip(vsapi, in, out, vi, mvNode, mvWidth, mvHeight)) {
+    if (mvNode) vsapi->freeNode(mvNode);
+    vsapi->freeNode(node);
+    return;
+  }
+
+  auto* data = new FilterData();
+  data->vsapi = vsapi;
+  data->node = node;
+  data->mvNode = mvNode;
+  data->vi = *vi;
+  data->format = format;
+  data->multi = multi;
+  data->vi.numFrames = vi->numFrames >= 0 ? vi->numFrames * data->multi : vi->numFrames;
+  data->numFrames = vi->numFrames;
+  // The same length of video now covers multi times as many frames, so the rate is the source's
+  // times multi and each frame lasts a fraction of what it did. A source that declares no rate
+  // keeps none: there is no honest rate to invent, and the per-frame duration props are left as
+  // they were.
+  if (vi->fpsNum > 0 && vi->fpsDen > 0) {
+    const int64_t num = vi->fpsNum * int64_t(data->multi);
+    const int64_t den = vi->fpsDen;
+    const int64_t divisor = std::gcd(num, den);
+    data->vi.fpsNum = num / divisor;
+    data->vi.fpsDen = den / divisor;
+    data->timeline.slots = data->multi;
+    data->timeline.fpsNum = data->vi.fpsNum;
+    data->timeline.fpsDen = data->vi.fpsDen;
+  } else {
+    data->timeline.slots = data->multi;
+  }
+
+  err = 0;
+  data->sceneThreshold = vsapi->mapGetFloat(in, "scene_threshold", 0, &err);
+  // Gradient-orientation distance, so 0.12 has nothing to do with the old differences-of-brightness
+  // scale: true cuts measure 0.17+, effects and motion under 0.07.
+  if (err) data->sceneThreshold = 0.12;
+  err = 0;
+  data->duplicateThreshold = vsapi->mapGetFloat(in, "duplicate_threshold", 0, &err);
+  // Block-max luma difference in [0,1] luma units: two 10-bit code values. Real pairs bottom out
+  // around 0.027, near-duplicates are 0.001. Clamped so that 1.0 keeps its meaning as "all
+  // duplicate": an unclamped value above 1.0 would read like a stronger request while the
+  // comparison could still let a pair through when blockMax itself exceeds 1.0 (superwhite).
+  if (err) data->duplicateThreshold = 0.005;
+  if (data->duplicateThreshold < 0.0) data->duplicateThreshold = 0.0;
+  if (data->duplicateThreshold > 1.0) data->duplicateThreshold = 1.0;
+  data->log = vsapi->mapGetInt(in, "log", 0, &err) != 0 && err == 0;
+
+  Config config;
+  config.width = uint32_t(vi->width);
+  config.height = uint32_t(vi->height);
+  config.format = format;
+  config.motionWidth = uint32_t(mvWidth);
+  config.motionHeight = uint32_t(mvHeight);
+  err = 0;
+  config.adapterIndex = int(vsapi->mapGetInt(in, "gpu", 0, &err));
+  if (err || config.adapterIndex < 0) {
+    config.adapterIndex = 0;
+    config.adapterAuto = true;
+  } else {
+    config.adapterAuto = false;
+  }
+  config.proxyDir = resolveProxyDir(vsapi, in);
+  config.engine = engine;
+  config.log = data->log;
+  err = 0;
+  config.force8Bit = vsapi->mapGetInt(in, "force8bit", 0, &err) != 0 && err == 0;
+  if (data->log) {
+    const int api = vsapi->getAPIVersion();
+    std::fprintf(stderr, "[%s] core API %d.%d, args: gpu err=%d index=%d auto=%d log=%d force8bit=%d\n",
+                 FG_NS, api >> 16, api & 0xffff, err, config.adapterIndex, int(config.adapterAuto),
+                 int(data->log), int(config.force8Bit));
+  }
+
+  // Both engine-only knobs are parsed even for the other engines so that naming them there is a
+  // loud error instead of a silently ignored argument.
+  {
+    std::string error;
+    if (!readPreset(vsapi, in, engine, config, error) || !readMode(vsapi, in, engine, config, error)) {
+      vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+  }
+  data->camera = config.camera;
+
+  std::string error;
+  data->session = Session::acquire(config, error);
+  if (!data->session) {
+    vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+    if (data->mvNode) vsapi->freeNode(data->mvNode);
+    delete data;
+    vsapi->freeNode(node);
+    return;
+  }
+  data->streamId = data->session->newStream();
+
+  // The filter pulls its source frames itself, but the graph edge still has to exist: API 4 wants
+  // every node a filter requests to be one of its declared dependencies, and 4.1's node inspection
+  // reports exactly this list. rpGeneral because a frame asks for srcA and srcA+1 in whatever order
+  // the core schedules them; fmUnordered because frame n's output does not depend on the order.
+  //
+  // fmParallelRequests was tried here and reverted: it lets the core keep several requests in flight,
+  // but VapourSynth keeps every in-flight output frame alive while it does, and on a 10 GB card that
+  // already holds five lanes (~1.4 GB each) the process fell into WDDM paging: a 9 ms in-between
+  // became ~700 ms per frame. fmUnordered keeps one request at a time, which is what this plugin is
+  // built around; see docs/engines.md for the measurement.
+  const VSFilterDependency deps[] = {{data->node, rpGeneral}, {data->mvNode, rpGeneral}};
+  const int numDeps = data->mvNode ? 2 : 1;
+  VSNode* output = vsapi->createVideoFilter2("FrameGen", &data->vi, getFrame, freeFilter,
+                                             fmUnordered, deps, numDeps, data, core);
+  if (!output) {
+    vsapi->mapSetError(out, FG_NS ": createVideoFilter2 failed");
+    freeFilter(data, core, vsapi);
+    return;
+  }
+  vsapi->mapSetNode(out, "clip", output, maReplace);
+  vsapi->freeNode(output);
+}

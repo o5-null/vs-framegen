@@ -27,7 +27,7 @@ k7sfunc 已在 `sys.modules` 里），所以慢的不是脚本重算，而是插
 
 ## 做法
 
-1. `vs-dlssg/src/frame_gen.cpp`：`VapourSynthPluginInit2()` 里用
+1. `vs-dlssg/src/frame_gen.cpp`（拆分前还包含整条帧循环）：`VapourSynthPluginInit2()` 里用
    `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, ...)`
    把插件自己钉在进程里。之后 VSScript 的 `FreeLibrary()` 只减引用，模块与 static 全局存活。
 2. `vs-dlssg/src/fg_types.h`：新增 `fg::keepSessionAcrossFilters()`，读环境变量 `VSFG_KEEP`：

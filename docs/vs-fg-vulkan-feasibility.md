@@ -26,13 +26,13 @@
 
 ## 现状证据（代码级）
 
-统一入口 `vs-dlssg/src/frame_gen.cpp`：
+搜索器/入口 `vs-dlssg/src/frame_gen.cpp`，帧循环在 `fg_filter.cpp`（文件图见 `fg_filter.h`）：
 
-- `frame_gen.cpp:742-746` 注册即 CPU 契约：`"clip:vnode;multi:int:opt;…"` → `"clip:vnode;"`。没有 `vnode:gpu`。
-- `frame_gen.cpp:356` 输出 `vsapi->newVideoFrame(...)`；`frame_gen.cpp:366-373` 用
-  `getReadPtr/getWritePtr/getStride` 组装 `PlaneView`/`PlaneSink`（主机指针）；`frame_gen.cpp:401-403`
+- `frame_gen.cpp:73-78` 注册即 CPU 契约：`"clip:vnode;multi:int:opt;…"` → `"clip:vnode;"`。没有 `vnode:gpu`。
+- `fg_filter.cpp:350` 输出 `vsapi->newVideoFrame(...)`；`fg_filter.cpp:190-213` 用
+  `getReadPtr/getWritePtr/getStride` 组装 `PlaneView`/`PlaneSink`（主机指针）；`fg_filter.cpp:374-376`
   把 `sink` 交给 `session->generate(...)`。整条路径假定像素在 CPU 内存。
-- `frame_gen.cpp:734-741` 是唯一和 API 版本相关的地方：`apiVersion = min(coreApi, VAPOURSYNTH_API_VERSION)`，
+- `frame_gen.cpp:66-72` 是唯一和 API 版本相关的地方：`apiVersion = min(coreApi, VAPOURSYNTH_API_VERSION)`，
   低于 4.3 的内核上 GPU 入口必须自己门控。
 
 各引擎的传输实现：

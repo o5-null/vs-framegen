@@ -17,8 +17,8 @@
 |---|---|
 | `src/build.bat` | 四个 target 的公共编译行加 `/DVS_USE_LATEST_API`（头文件 `VapourSynth4.h` 里它把 `VAPOURSYNTH_API_MINOR` 置 2，即按 API 4.2 的结构体编译） |
 | `src/frame_gen.cpp` 入口 | `VapourSynthPluginInit2` 读 `vspapi->getAPIVersion()`，用 `min(核 API, 头文件 API)` 去 `configPlugin`——头文件是新的、核可能旧，声明高版本会被 `configPlugin` 拒绝 |
-| `src/frame_gen.cpp` 建滤镜 | `const VSFilterDependency deps[] = {{data->node, rpGeneral}, {data->mvNode, rpGeneral}};`，`numDeps = mv ? 2 : 1`，交给 `createVideoFilter2`。`rpGeneral` 是因为一帧要取 `srcA` 与 `srcA+1`，顺序由核调度决定 |
-| `src/frame_gen.cpp` 日志 | `log=1` 的那行打头加 `core API %d.%d`（`api>>16`、`api&0xffff`），方便确认实际核版本 |
+| `src/fg_create.cpp` 建滤镜 | `const VSFilterDependency deps[] = {{data->node, rpGeneral}, {data->mvNode, rpGeneral}};`，`numDeps = mv ? 2 : 1`，交给 `createVideoFilter2`。`rpGeneral` 是因为一帧要取 `srcA` 与 `srcA+1`，顺序由核调度决定 |
+| `src/fg_create.cpp` 日志 | `log=1` 的那行打头加 `core API %d.%d`（`api>>16`、`api&0xffff`），方便确认实际核版本 |
 | `vs-dlssg/README.md` | 构建要求后补一段 API 兼容说明；`scene_threshold` 的说明改成新的亮度语义 |
 
 刻意**没有**用 4.1/4.2 独有的东西：`clearNodeCache` 一组函数头文件里写着「不要在滤镜内部使用」，

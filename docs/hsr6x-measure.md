@@ -3,7 +3,7 @@
 素材：`测试数据\《崩坏：星穹铁道》星神★阿哈角色PV——「让骰子飞」 [rBgIpbQ4EOY].mkv`
 （3840×1632、5683 帧、30 fps、189.4 s，H.264 + YUV420；测色统一 `resize.Bicubic(format=vs.RGBS, matrix_in_s="709")`）
 
-插件：`vs-dlssg\src\frame_gen.cpp` + `vs-dlssg\bin\dlss45`（DLSS 4.5 引擎包，`MaxGeneratedFrames=5`，`multi=6`）。
+插件：`vs-dlssg\src\frame_gen.cpp`（入口）+ `fg_*.cpp`（帧循环/切镜/属性）+ `vs-dlssg\bin\dlss45`（DLSS 4.5 引擎包，`MaxGeneratedFrames=5`，`multi=6`）。
 
 ## 1. 选段
 
@@ -79,7 +79,7 @@
 
 ## 5. 切镜阈值：默认 0.15 在这类素材上太紧
 
-`vs-dlssg\src\frame_gen.cpp` 的 `isSceneCut`（原 `plugin\vdlssg.cpp:56-77`） 是「三平面、每 8 像素采样的平均绝对差 > 阈值」，numpy 复算与之逐位一致。`test\hsr_cutrate.py` 在 gap=1（真实用法）上统计帧 3400–3900：
+`vs-dlssg\src\fg_scene.cpp` 的 `measureScene`（当时叫 `isSceneCut`，原 `plugin\vdlssg.cpp:56-77`） 是「三平面、每 8 像素采样的平均绝对差 > 阈值」，numpy 复算与之逐位一致。`test\hsr_cutrate.py` 在 gap=1（真实用法）上统计帧 3400–3900：
 
 | 阈值 | 被判切镜（hold）的 pair 比例 |
 |---|---|
