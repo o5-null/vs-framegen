@@ -33,6 +33,15 @@
 
 跨仓库的改动要分别提交到各自的仓库；本仓库的 .gitignore 只负责把它们挡在外面，不会被一起提交。
 
+**三层分工**（不要混淆）：
+
+- 任务状态与跨仓库排期：GitHub Projects #4 <https://github.com/users/o5-null/projects/4>
+  （已挂 vs-framegen / K7sfunc / mpv-playkit-pre / vsaji，字段：优先级、范围）
+- 未来计划与先后顺序：`docs\ROADMAP.md`
+- 本文件保持"现状约束"（目录职责、Release 规则、构建与环境要求），**不写会变的计划**
+
+细节见 `docs\multi-repo-workspace.md`。
+
 ### 统一产物与共享缓存
 
 `repos\` 只装构建产出的交付归档与下载缓存（子仓库本身留在根下各自目录），多个子仓库共用：
