@@ -49,5 +49,20 @@ git -C mpv-playkit    commit -am "mpv-playkit: ..."
 
 ## 已知遗留
 
-- `tools/repo.ps1`（一键看 6 个仓库状态）还没写，见 issue #2。
 - `k7sfunc` 里有 39 个被追踪的 `__pycache__/*.pyc` 在刷屏，见 issue #1。
+
+## 本地 dashboard
+
+```powershell
+.\tools\repo.ps1 status                           # 6 个仓库一行一个：分支 / 领先落后 / 脏文件
+.\tools\repo.ps1 fetch                            # 全部 fetch --all --prune
+.\tools\repo.ps1 pull                             # 只拉自己的 4 个 fork，--ff-only，有分叉就停
+.\tools\repo.ps1 log -Count 20                     # 每个仓库最近 20 条
+.\tools\repo.ps1 each "git status --short"         # 在每个仓库里跑同一条命令
+```
+
+**这个脚本必须是 UTF-8 with BOM**：Windows PowerShell 5.1 按 ANSI 读无 BOM 的脚本，
+中文注释会吃掉后面的引号导致语法错误（已实测踩过）。改脚本时别用只写 UTF-8 无 BOM 的编辑器保存。
+
+另一个坑：所有脚本级变量在 `switch` 块里要用 `$script:` 前缀。`& script.ps1 -Command x`
+这种调用形式下，函数体里的裸 `$Var` 走动态作用域，拿不到脚本变量，会是 `$null`。

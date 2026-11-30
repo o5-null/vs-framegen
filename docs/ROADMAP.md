@@ -19,12 +19,10 @@
 
 ## 进行中
 
-### R1. 多仓库统一管理与计划入口
+### R1. 多仓库统一管理与计划入口 — 已完成
 - 涉及：全仓库
-- 现状：本地已物理同根（`E:\code\dlssg-vfi` 下 6 个独立 `.git`，主仓库 `.gitignore` 挡开）；
-  GitHub Projects #4 已把 4 个仓库挂上，带「优先级 / 范围」两个字段。
-- 剩余：本地 `tools/repo.ps1` 一键看 6 个仓库的分支/落后/脏文件；跨仓库功能提交时用
-  `git -C <子仓库>` 分别提交。
+- 结果：GitHub Projects #4 挂了 4 个仓库（带「优先级 / 范围」字段）；`tools/repo.ps1` 支持
+  `status / fetch / pull / log / each`，PS 5.1 与 7 都验过；三层分工写在 `docs/multi-repo-workspace.md`。
 
 ### R2. k7sfunc 工作树整理
 - 涉及：`k7sfunc`
@@ -69,3 +67,24 @@
 | sm86 上跑通 DLSS-G / XeSS-FG | 通过代理 / IAT 钩子，官方不支持的显卡可用 | `docs/dlssg-on-3080-spike.md` |
 | `frame_gen.cpp` 拆分为 `fg_*` 模块 | 单文件过大已拆 | `docs/frame-gen-split-2026-11-30.md` |
 | mpv-playkit 统一产物与共享缓存 | 子仓库共用 `repos/dist` 与 `repos/.cache` | `AGENT.md`「统一产物与共享缓存」 |
+| 本地多仓库 dashboard | `tools/repo.ps1`：status / fetch / pull / log / each，PS 5.1 与 7 都验过 | `docs/multi-repo-workspace.md` |
+
+---
+
+## 任务清单在哪
+
+上面这些条目是**意向**；具体执行与状态在 GitHub Projects #4。当前登记的 issue：
+
+| issue | 内容 | 优先级 |
+|---|---|---|
+| #4 | vsfg: 错误处理与正常路径的控制台输出 | P0 |
+| #8 | 修复 HDR 工作异常 | P0 |
+| #6 | vsfg: 超分辨率（SR）实现与 LDR 输入族阻塞 | P1 |
+| #5 | vsfg: ANR 插帧完善（质量对齐 + multi 上限 + 切镜） | P1 |
+| #3 | 调试器：VS 滤镜 / 原生滤镜行为分析 | P1 |
+| #7 | 迁移更多引擎到原生滤镜 | P2 |
+| #1 | k7sfunc: 把 `__pycache__` 从索引中摘掉 | P2 |
+| #2 | 本地多仓库 dashboard（已完成：`tools/repo.ps1`） | Done |
+
+依赖关系：**#8（HDR）是 #6（SR）的前置**——backend 的 SR 内核路由只覆盖 HDR 族，
+HDR 不通则 SR 无路可走。#3（调试器）依赖 #4（结构化日志）先落地。
