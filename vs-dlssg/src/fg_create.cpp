@@ -436,6 +436,11 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   config.log = data->log;
   err = 0;
   config.force8Bit = vsapi->mapGetInt(in, "force8bit", 0, &err) != 0 && err == 0;
+  // `camera` was registered in frame_gen.cpp but never parsed, leaving config.camera (and the
+  // SR and FG sessions that read it) permanently at 0. A missing or invalid value keeps 0.
+  err = 0;
+  config.camera = int(vsapi->mapGetInt(in, "camera", 0, &err));
+  if (err) config.camera = 0;
   if (data->log) {
     const int api = vsapi->getAPIVersion();
     std::fprintf(stderr, "[%s] core API %d.%d, args: gpu err=%d index=%d auto=%d log=%d force8bit=%d\n",
