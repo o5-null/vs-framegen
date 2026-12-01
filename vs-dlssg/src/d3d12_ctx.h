@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Minimal single-queue D3D12 host for one NGX frame-generation feature.
 // Ported from spike/gpu.h (proven against NGX on an RTX 3080 through dlssg_for_sm86).
 // Resource layout NGX accepts:
@@ -20,6 +20,7 @@
 #include <unordered_map>
 
 #include "fg_types.h"
+#include "ngx_session.h"  // SrTarget + the shared upload/readback helpers
 
 #if defined(_M_AVX2) || defined(__AVX2__)
 #include <immintrin.h>
@@ -128,7 +129,15 @@ inline void float8ToHalf8(const float* src, uint16_t* dst) {
 class Gpu {
  public:
   bool init(IDXGIAdapter1* adapter, uint32_t width, uint32_t height, uint32_t motionWidth,
-            uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error);
+            uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error,
+            D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT);
+  // Second Gpu on a device that is already up (the super resolution session borrows the frame
+  // generator's, because NGX binds its CUDA kernel chains to one device per process). Only the
+  // device is shared: this Gpu gets its own allocator, command list and fence, so the two sessions
+  // still submit independently. `adapter` and `colorFormat` are ignored in this form.
+  bool initShared(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t motionWidth,
+                  uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error,
+                  D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT);
 
   DXGI_FORMAT colorFormat() const { return colorFormat_; }
   ID3D12Device* device() const { return device_.Get(); }
@@ -161,12 +170,15 @@ class Gpu {
   void unmapMotion();
 
   bool begin(std::string& error);
-  // copyColor = false when the colour texture already holds the frame this pass must use: pass 2
-  // of the previous generated frame leaves exactly the next frame's "previous" frame in it.
   // copyMotion = true re-uploads the motion texture from the mapped upload buffer, which is what
   // a caller-supplied motion field needs; without it the texture keeps the constant zero field
   // copied once at init (two megabytes of traffic per pass that a constant field never needs).
+  // The colour texture is not touched here: see recordUploadColor.
   void recordPreEvaluate(bool copyColor = true, bool copyMotion = false);
+  // Upload the mapped colour buffer into the colour texture. Every frame goes through this, whether
+  // it arrived from the host or from a super resolution pass; recording it separately keeps the copy
+  // inside the caller's own timing bracket and lets the SR pass own the colour texture's state.
+  void recordUploadColor();
   // Call right after EvaluateFeature so the GPU work it queued is bracketed even on passes that
   // do not read the result back.
   void recordEvaluated();
@@ -226,11 +238,114 @@ class Gpu {
   void setProfiling(bool on) { profiling_ = on; }
   const GpuTimings& timings() const { return timings_; }
 
+  // Super resolution targets. They are allocated at init, next to the frame-sized family, because
+  // an SR pass needs all four of its textures inside the same recording as everything else:
+  //   srIn_    colour at the SR input size, uploaded from the caller's frames
+  //   srDepth_ / srMotion_  SR depth and motion, same size as srIn_
+  //   srOut_   colour at the SR output size, read back by the host
+  // The input side reuses the Gpu plane helpers (they are format-agnostic), so a host uploads with
+  // uploadColor/uploadDepth/uploadMotion and converts the result with a Resample, exactly as it does
+  // for the engine's own inputs. Without superResolution() none of this is allocated.
+  bool enableSuperResolution(uint32_t inWidth, uint32_t inHeight, uint32_t outWidth,
+                             uint32_t outHeight, std::string& error);
+  bool superResolution() const { return srIn_ != nullptr; }
+  uint32_t srInWidth() const { return srInWidth_; }
+  uint32_t srInHeight() const { return srInHeight_; }
+  uint32_t srOutWidth() const { return srOutWidth_; }
+  uint32_t srOutHeight() const { return srOutHeight_; }
+  uint32_t srInRowPitch() const { return srInFootprint_.Footprint.RowPitch; }
+  uint32_t srOutRowPitch() const { return srOutFootprint_.Footprint.RowPitch; }
+  uint32_t srDepthRowPitch() const { return srDepthFootprint_.Footprint.RowPitch; }
+  uint32_t srMotionRowPitch() const { return srMotionFootprint_.Footprint.RowPitch; }
+  ID3D12Resource* srInTexture() const { return srIn_.Get(); }
+  ID3D12Resource* srOutTexture() const { return srOut_.Get(); }
+  ID3D12Resource* srDepthTexture() const { return srDepth_.Get(); }
+  ID3D12Resource* srMotionTexture() const { return srMotion_.Get(); }
+  // Diagnostics: the state each SR input is expected to be left in before an evaluate.
+  D3D12_RESOURCE_STATES srInState() const { return srInState_; }
+  D3D12_RESOURCE_STATES srOutState() const { return srOutState_; }
+  D3D12_RESOURCE_STATES srDepthState() const { return srDepthState_; }
+  D3D12_RESOURCE_STATES srMotionState() const { return srMotionState_; }
+  // Bring the SR colour texture into a state the runtime can sample (COMMON) or write
+  // (UNORDERED_ACCESS). Recorded, so it needs an open pass.
+  void srTransitionIn(D3D12_RESOURCE_STATES after) { transition(srIn_.Get(), srInState_, after); }
+  void srTransitionOut(D3D12_RESOURCE_STATES after) {
+    transition(srOut_.Get(), srOutState_, after);
+  }
+  // Same for the two constant inputs: unlike the frame-sized pair these are filled once here,
+  // because the SR texture set exists only for engines that asked for it.
+  void recordSrConstantInputs();
+  // Fill the SR depth/motion textures from the upload buffers the caller mapped with
+  // mapSrDepth/mapSrMotion. The constants above are the fallback for hosts that have neither.
+  bool srConstantInputsNeeded() const { return !srConstantInputsCopied_; }
+  uint8_t* mapSrDepth(std::string& error);
+  void unmapSrDepth();
+  uint8_t* mapSrMotion(std::string& error);
+  void unmapSrMotion();
+  // Copy the mapped upload buffers into the SR depth/motion textures. Only meaningful after a
+  // mapSrDepth/mapSrMotion pair wrote them.
+  void recordSrInputsFromUploads();
+  // Hand the engine's frame-sized colour texture to SR as its input. `slot` 0/1 is the SR plane
+  // cache for this size; the copy is bounds-checked, so a source larger than the SR input is
+  // cropped to the top-left corner rather than read out of bounds.
+  void recordSrInputFromColor();
+  // SR output -> the frame-sized colour texture, so the rest of a pass (the engine) reads the
+  // upscaled frame from the usual place.
+  void recordSrOutputToColor();
+  uint8_t* mapSrIn(std::string& error);
+  void unmapSrIn();
+  const uint8_t* mapSrReadback(std::string& error);
+  void unmapSrReadback();
+  // Copy the SR output texture into its readback buffer (the host wants the frame on the CPU).
+  void recordSrOutputProbe();
+  // The readback attached to the SR output. Without super resolution on the Gpu they are the
+  // frame-sized pair, so a host may call them unconditionally.
+  uint32_t outputRowPitch() const { return srOut_ ? srOutRowPitch() : colorRowPitch(); }
+  uint64_t outputReadbackBytes() const {
+    return srOut_ ? srReadbackBytes_ : uint64_t(colorUploadBytes_);
+  }
+  const uint8_t* mapOutputReadback(std::string& error);
+  void unmapOutputReadback();
+  // Colour texture the rest of a pass reads: the SR output when it exists, else the engine's.
+  ID3D12Resource* passColorTexture() const { return srOut_ ? srOut_.Get() : color_.Get(); }
+  // Same, for writing a frame back into the session's colour texture. When the SR family exists
+  // this goes through srIn_ (the only colour texture that is also a copy destination) and then a
+  // bilinear resample into srOut_, so a frame is never silently cropped to the source size.
+  void recordColorToPassColor();
+  // Bridge side of super resolution, both only meaningful while the GPU has an SR output texture:
+  // the picture the bridge just converted moves into the SR input, and the SR result moves back so
+  // the engine pass that follows reads an upscaled colour texture.
+  void recordSrInputToColor();
+  void recordSrResultToColor();
+  // Same-device hand-off: point this GPU's colour texture slot at a texture it does not own (the SR
+  // session's output). No copy and no allocation happen; the borrowed pointer must outlive the use.
+  void borrowSrOutput(ID3D12Resource* texture);
+  // The SR family's own textures, for a caller that runs the engine and the SR session on one
+  // device and hands pictures between them without a host round trip.
+  ID3D12Resource* srInputTexture() const { return srIn_.Get(); }
+  ID3D12Resource* srOutputTexture() const { return srOut_.Get(); }
+
+  // Convert the frame-sized colour texture between sizes with a bilinear resample. Used when a
+  // path needs a frame at a size other than the one the texture family was built for.
+  bool enableResample(std::string& error);
+  // src is any texture with an SRV; dst any texture with a UAV. Both sizes are given explicitly
+  // because the textures may be any size in the family (and the SR set has its own two).
+  void recordResample(ID3D12Resource* src, D3D12_RESOURCE_STATES& srcState, uint32_t srcWidth,
+                      uint32_t srcHeight, ID3D12Resource* dst, D3D12_RESOURCE_STATES& dstState,
+                      uint32_t dstWidth, uint32_t dstHeight);
+
  private:
   bool createDevice(IDXGIAdapter1* adapter, std::string& error);
+  // Everything after the device exists: queue/allocator/list/fence, timing, then the textures.
+  // Both init() forms end here.
+  bool initAfterDevice(D3D12_COMMAND_LIST_TYPE listType, std::string& error);
   bool createResources(std::string& error);
   bool createDisable(std::string& error);
   bool createSharePipelines(std::string& error);
+  bool createResample(std::string& error);
+  // One SR plane from a shared default heap, created in COMMON (see the comment at the callers).
+  bool srCreateTexture(const D3D12_RESOURCE_DESC& desc, const char* label,
+                       ComPtr<ID3D12Resource>& out, std::string& error);
   void recordYuv420Convert();
   bool createUpload(const D3D12_RESOURCE_DESC& desc, ComPtr<ID3D12Resource>& buffer,
                     D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, uint64_t& bytes,
@@ -311,6 +426,36 @@ class Gpu {
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT motionFootprint_{};
   uint64_t colorUploadBytes_ = 0, depthUploadBytes_ = 0, motionUploadBytes_ = 0;
 
+  // Super resolution texture set (see enableSuperResolution). Empty unless the session asked for
+  // SR; srInWidth_ stays 0 then, and every sr*() entry point must not be called.
+  ComPtr<ID3D12Resource> srIn_, srOut_, srDepth_, srMotion_;
+  ComPtr<ID3D12Resource> srInUpload_, srDepthUpload_, srMotionUpload_, srReadback_;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT srInFootprint_{}, srOutFootprint_{}, srDepthFootprint_{},
+      srMotionFootprint_{};
+  uint64_t srInUploadBytes_ = 0, srDepthUploadBytes_ = 0, srMotionUploadBytes_ = 0,
+           srReadbackBytes_ = 0;
+  D3D12_RESOURCE_STATES srInState_ = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES srOutState_ = D3D12_RESOURCE_STATE_COMMON;
+  // SR planes are SHARED heaps allocated in COMMON, and the pass structure never puts one back on
+  // its way out; the state a pass left srIn_ in is recorded here and pushed onto the sample state
+  // that the family then keeps for transfers. `recordedSrWrite_` is the unrecorded counterpart: the
+  // state from the last copy into srIn_ that is still sitting in the command list, so the next
+  // transition starts from what the queue will actually have rather than from memory in COMMON.
+  D3D12_RESOURCE_STATES transferredSrIn_ = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES recordedSrWrite_ = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES srDepthState_ = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES srMotionState_ = D3D12_RESOURCE_STATE_COMMON;
+  uint32_t srInWidth_ = 0, srInHeight_ = 0, srOutWidth_ = 0, srOutHeight_ = 0;
+  // Bilinear resample, the one compute pass that changes the size of the frame family.
+  ComPtr<ID3D12DescriptorHeap> resampleHeap_;
+  ComPtr<ID3D12RootSignature> resampleRoot_;
+  ComPtr<ID3D12PipelineState> resamplePso_;
+  struct ResampleParams {
+    uint32_t srcWidth, srcHeight, dstWidth, dstHeight;
+  } resampleParams_{};
+  D3D12_RESOURCE_STATES resampleSrcState_ = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES resampleDstState_ = D3D12_RESOURCE_STATE_COMMON;
+
   D3D12_RESOURCE_STATES colorState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES outputState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES realState_ = D3D12_RESOURCE_STATE_COMMON;
@@ -326,6 +471,9 @@ class Gpu {
   // Depth (constant 0.5) and motion (all zero) are filled once by fillConstantInputs; their
   // textures never change, so the copies run on the first pass only instead of every frame.
   bool constantInputsCopied_ = false;
+  // Same for the SR depth/motion pair, which is separate: the first SR pass installs either the
+  // caller's planes or the 0.5 / zero fallback, and later passes re-copy only a live motion plane.
+  bool srConstantInputsCopied_ = false;
   GpuTimings timings_{};
   DXGI_FORMAT colorFormat_ = DXGI_FORMAT_R16G16B16A16_FLOAT;
   uint32_t width_ = 0, height_ = 0;

@@ -1,4 +1,4 @@
-// fsr4_vk.cpp - see fsr4_vk.h for why the host side is Vulkan.
+﻿// fsr4_vk.cpp - see fsr4_vk.h for why the host side is Vulkan.
 //
 // This file is the transfers and the Host methods: colour up, motion up, colour down and the
 // timeline waits. The instance, the device and the import of the bridge's handles live in

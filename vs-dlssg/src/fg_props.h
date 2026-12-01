@@ -1,4 +1,4 @@
-// Frame properties: reading the ones that decide a pair, and writing the ones the caller of this
+﻿// Frame properties: reading the ones that decide a pair, and writing the ones the caller of this
 // filter sees on an output frame.
 //
 // VapourSynth keeps frame properties in a map that lives with the frame. Nothing here touches
@@ -39,6 +39,12 @@ void applyTimelineProps(const VSAPI* vsapi, VSFrame* frame, const VSFrame* src,
 // Copy a rendered frame into a fresh output frame, preserving the props of propSrc.
 VSFrame* copyFrameWithProps(const VSAPI* vsapi, const VSFrame* src, const VSFrame* propSrc,
                             VSCore* core);
+
+// Nearest-neighbour copy of a whole frame at another size, though a packed layout would misplace
+// component order only inside a pixel: packed_ is out of scope because the plugins convert before
+// reaching here. Used where a picture is a repeat -- the super-resolution hold and the sr_order 1
+// hand-over -- so only the geometry changes and the source format is kept.
+VSFrame* copyScaled(const VSAPI* vsapi, const VSFrame* src, int width, int height, VSCore* core);
 
 // Which slot of a generated group this frame occupies, plus why it may not be generated.
 void markFrame(VSFrame* frame, const VSAPI* vsapi, int generated, int fallback, int sceneCut,

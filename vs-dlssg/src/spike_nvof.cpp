@@ -1,4 +1,4 @@
-// Minimal D3D12 NVOF probe.
+﻿// Minimal D3D12 NVOF probe.
 // Builds two synthetic luma frames (a square shifted by 8 px) and runs
 // NvOFAPICreateInstanceD3D12 -> nvOFExecuteD3D12, then reads back the flow.
 // This intentionally avoids the vdlssg session so NVOF API/sync can be

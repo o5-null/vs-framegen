@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Process-wide NGX frame-generation session: one D3D12 device, one feature, serialised
 // evaluation. The plugin hands whole RGBS planes in and gets the generated frame back as RGBS
 // planes.
@@ -18,12 +18,66 @@
 // 免得这个头把 d3d12.h 带进 vfg/fsr4 的编译单元。
 struct ID3D12Device;
 struct ID3D12CommandQueue;
+struct IUnknown;
+#define NVSDK_CONV __cdecl  // matches the NGX SDK, which the log callback typedef uses
 
 namespace vdlssg {
 
 // The session interface lives in fg_types.h; re-export it so this header stays the one place an
 // NGX-backed plugin includes.
 using fg::Config;
+// Host-side plane transfer helpers, shared with the SR session (sr_session.cpp). They live in
+// ngx_session.cpp because the row pool and the pack/unpack code is there, and the two sessions
+// differ only in which texture family they address.
+class Gpu;
+
+// The proxy resolves exactly one card per process; the SR session has to land on the same one, so
+// both sessions share this. The adapter comes back as a bare IUnknown* (an IDXGIAdapter1 with one
+// reference) because this header does not pull in dxgi.
+bool resolveAdapter(const fg::Config& config, IUnknown** adapterOut, std::string& error);
+// NGX's log sink, shared so the SR path logs into the same stream as the frame generator.
+void NVSDK_CONV ngxLogCallback(const char* message, int level, int source);
+
+// `sr` selects the super resolution texture family (its input for upload, its output for readback)
+// instead of the frame-sized one; both have their own row pitch and sizes.
+struct SrTarget {
+  bool on = false;
+};
+
+bool uploadColor(Gpu& gpu, const fg::PlaneView& frame, uint32_t width, uint32_t height,
+                 const fg::ColorFormat& format, std::string& error,
+                 const SrTarget* sr = nullptr, uint32_t srcWidth = 0, uint32_t srcHeight = 0);
+// The same, into one SR plane cache: `slot` 0 is the SR colour texture, 1 its motion field. A
+// host with an SR session of its own (the frame generator) uploads through these so the runtime's
+// colour, depth and constant motion planes all come from one pair of named textures.
+bool uploadSrPlane(Gpu& gpu, int slot, const fg::PlaneView& frame, uint32_t width, uint32_t height,
+                   const fg::ColorFormat& format, std::string& error);
+bool fillSrConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error);
+bool readbackColor(Gpu& gpu, const fg::PlaneSink& out, uint32_t width, uint32_t height,
+                   const fg::ColorFormat& format, std::string& error,
+                   const SrTarget* sr = nullptr);
+bool uploadMotion(Gpu& gpu, const fg::PlaneView& mv, std::string& error,
+                  const SrTarget* sr = nullptr);
+
+// The SR session hands a caller-supplied field to the runtime, so it needs the camera fit as well:
+// HALTON jitter and the clip-space matrices that `camera` 2/3 imply.
+void haltonJitter(int index, float& x, float& y);
+bool fitGlobalAffine(const fg::PlaneView& mv, uint32_t width, uint32_t height, float out[6]);
+// NVSDK_NGX_DLSS_Opt_Eval_Params comes from the NGX SDK, which only the .cpp includes; the SR
+// session fills the runtime-facing struct there and calls this through a plain matrix bundle.
+struct SrCameraParams {
+  float jitterX = 0.0f;
+  float jitterY = 0.0f;
+  bool reset = false;
+  // View/projection pair for the runtime; identity when `camera` is 0 or 1.
+  float cameraViewToClip[16] = {};
+  float clipToCameraView[16] = {};
+  float clipToPrevClip[16] = {};
+  bool cameraMotionIncluded = true;
+  bool orthoProjection = true;
+};
+void buildSrCamera(int camera, uint32_t width, uint32_t height, const float affine[6],
+                   SrCameraParams& out);
 using fg::ColorFormat;
 using fg::Engine;
 using fg::GenerateResult;
@@ -33,6 +87,11 @@ using fg::PlaneView;
 
 class NgxSession {
  public:
+  struct Impl;
+  // Defined in ngx_session.cpp; it drives the owned Impl while the scene is upscaled over the
+  // zero-copy bridge, so it needs access to the private nested type.
+  friend bool runBridgeUpscale(Impl& s, void* shared, const ColorFormat& format,
+                               GenerateResult& srResult, std::string& error);
 
   // Refcounted singleton. The first caller initialises the device and the NGX feature; later
   // callers with a different geometry are rejected (one feature per process).

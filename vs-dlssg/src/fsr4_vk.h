@@ -1,4 +1,4 @@
-// fsr4_vk.h - the Vulkan window onto the FSR bridge's shared surfaces.
+﻿// fsr4_vk.h - the Vulkan window onto the FSR bridge's shared surfaces.
 //
 // Why Vulkan and not D3D12: the bundled vkd3d-proton is patched (see
 // fsr4/source/vkd3d-proton-bfdb811-smv.patch) so that CreateSharedHandle hands out the raw

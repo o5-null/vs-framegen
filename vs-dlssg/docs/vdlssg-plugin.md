@@ -105,6 +105,57 @@ dlssg_sm86.ini)`，代理日志对应进程 `preset_id:3, lite_effective:1`；`b
 library path couldn't be determined`，改用 venv 的 python 直接 `exec` 那个 `.vpy`、取 `out.get_frame(i)`
 循环即可（`vspipe` 只在源脚本读不进来时才需要）。
 
+## 超分 `sr` / `sr_order`
+
+`core.vdlssg.FrameGen(clip, multi=2, sr="1920x1080", sr_order=0, ...)`：先用 DLSS 超分把画面放大到
+`sr` 指定的尺寸，再走补帧。只有 `vdlssg`（引擎包 `dlss45`）带 SR 运行库，其它引擎包（`xessfg`、
+`vfg`、`fsr4`、`anr`）传 `sr` 会直接报错。实现见 `src/sr_session.{h,cpp}`。
+
+**它是同一个 D3D12 设备上的第二条会话，不是第二个设备**：补帧会话建好设备后立刻用
+`srPublishDevice()` 发布，SR 会话用 `Gpu::initShared()` 建在自己的命令队列上。这是硬要求——
+NGX 的 CUDA 内核链按设备绑定，同进程第二个设备会让每次 `EvaluateDlssSr` 报
+`NvAPI_D3D12_LaunchCuKernelChain failed - nvapi status -1` 再转成 `0xbad00002`。
+因此 SR 存在时补帧排最前：`NgxSession::Impl::init` 在 `gpu` 就绪后才
+`SrSession::acquire`，拿不到共享设备就直接失败而不是退化成拷贝。
+
+- `sr` 只放大：目标小于源尺寸、或与源尺寸相等都在 `fg_create.cpp` 里被拒绝并给出具体文案；
+  目标尺寸同时成为节点输出尺寸（`vi.width/height`）。
+- 两档顺序由 `sr_order` 选，默认 `0`：
+
+  | `sr_order` | 做法 | 补帧分辨率 | 每源帧的 SR 次数 |
+  |---|---|---|---|
+  | `0`（默认） | 每个源帧先 SR 到目标尺寸，再在目标尺寸上补帧 | 目标尺寸 | 1 |
+  | `1` | 在源尺寸上补帧，所有输出帧（含生成的帧）事后再统一 SR | 源尺寸 | 每输出帧 1 次 |
+
+  `0` 的补帧在目标分辨率上做，边缘与运动矢量都更精确，代价是 SR 的历史序列被补帧"插队"
+  （补出来的帧不参与 SR 的历史）；`1` 的 SR 历史是等间隔的真实时间序列，但补帧本身是在低分辨率上
+  完成的，放大后生成的帧会比源帧更糊。默认取 `0`。
+- **两种尺寸必须分开传**：`Config::srWidth/srHeight` 是**目标**尺寸（`sr` 参数的解析结果），
+  `Config::srSrcWidth/srSrcHeight` 是脚本送进来的**源**尺寸。`sr_order 0` 时会话把
+  `width/height` 抬到目标，源尺寸只剩在后者里——`UploadColorImpl` 按源尺寸逐行读、
+  按目标的 pitch 写，是同一条行循环服务两种尺寸的唯一依据。用目标宽度去读源平面会越界。
+- 零拷贝：`sr_order 0` 下 SR 的输出纹理就是补帧会话的 colour 纹理（`Gpu::borrowSrOutput`）。
+  SR 先写自己的输出，随后该资源直接成为下一趟补帧的输入，中间没有回拷。共享设备之外的组合
+  （SR 独建设备）会走一次显式纹理拷贝。
+- 输入进 SR 的是**成品帧**：`sr` 通路不向运行库提供运动矢量，运动平面保持零场（`camera>=2` 时
+  仍按 `mv` 拟合 `clipToPrevClip`），因此 `camera` 在 SR 里的作用仅限于 jitter 与相机矩阵，
+  没有"真实运动矢量"这一路。
+- jitter：`camera=0` 时 `jitter=0`，不做亚像素抖动；`camera>=2` 时按 Halton(2,3) 序列在 [-0.5,0.5)
+  像素内抖动，`InJitterOffsetX/Y` 随之变化。
+- 与纹理桥互斥：`generateTextures` / `generateTexturesMulti`（宿主直接共享纹理的零拷贝通路）在
+  `sr` 打开时报错，因为它的输入纹理尺寸与目标尺寸不同。走平面（`generate`）的通路不受影响。
+- 进程级单例：SR 会话与补帧会话一样按进程复用，源尺寸/目标尺寸/像素布局任一变化都会要求重启
+  进程（`SrSession::acquire` 报 "only one source size, target size and pixel layout per process is
+  supported"）。
+- `sr` 依赖引擎包里的 SR 运行库：`<proxy_dir>\dlssg_sm86\runtime\nvngx_dlss.dll`。缺件时
+  `SuperSampling.Available=0`，初始化直接失败并打印驱动/运行库提示（原因与实测见
+  `docs\sr-capability-2026-11-30.md`）。
+- 只支持 RGBS 输入：SR 的输出回写成 RGBS 平面，YUV 反向转换尚未实现，`format.isYuv()` 会直接
+  被拒。
+- 验证入口：`test\sr_smoke.py`（`python sr_smoke.py 640 360 1280 720 0`，节点应为
+  `1280x720`、16 帧、无退化帧）；`test\probe\tt8.cpp` 在 VapourSynth 之外复刻同一条通路
+  （补帧会话 + SR 会话 + 两趟 evaluate），用于把插件问题和框架问题分开。
+
 ## 2026-11-16 修复与验证
 
 三个 bug 已修并验证（`vdlssg.dll` 重编译后跑 `test\smoke.py`）：

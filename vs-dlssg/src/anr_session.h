@@ -1,4 +1,4 @@
-// Apex Neural Rendering (ANR) frame generation session.
+﻿// Apex Neural Rendering (ANR) frame generation session.
 //
 // ANR ships as a replacement nvngx_dlssg.dll (an OptiScaler "custom provider"). It exports the
 // NGX provider surface, so it can be loaded directly by the host instead of going through

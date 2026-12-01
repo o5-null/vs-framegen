@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Planar YUV <-> float RGB, shared by every engine session.
 //
 // Why this exists: the filter used to take and return VapourSynth RGBS only, so a YUV source paid

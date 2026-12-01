@@ -1,4 +1,4 @@
-// NVIDIA Video Frame Generation (Video Effects SDK 1.3) as a VapourSynth frame-interpolation backend.
+﻿// NVIDIA Video Frame Generation (Video Effects SDK 1.3) as a VapourSynth frame-interpolation backend.
 //
 // Three pieces live here:
 //   1. a minimal CUDA *driver API* loader (nvcuda.dll via GetProcAddress, so the build needs no CUDA SDK),

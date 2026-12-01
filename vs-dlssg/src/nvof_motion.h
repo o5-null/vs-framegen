@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // Optional NVIDIA Optical Flow (NVOF) front-end for DLSS-G.
 //
 // NVOF estimates a dense flow field between the previous and current frame. DLSS-G already has

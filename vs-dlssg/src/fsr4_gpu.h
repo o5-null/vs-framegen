@@ -1,4 +1,4 @@
-// fsr4_gpu.h - frame conversion between the plugin's float planes and the bridge's staging buffers.
+﻿// fsr4_gpu.h - frame conversion between the plugin's float planes and the bridge's staging buffers.
 //
 // The textures themselves are imported by fsr4_vk.cpp (Vulkan); this layer only packs RGBS planes
 // into the RGBA upload buffer and unpacks the generated RGBA frame back into three planes.

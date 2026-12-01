@@ -1,4 +1,4 @@
-// fsr4_vk_impl.h - the pieces fsr4_vk.cpp and fsr4_vk_device.cpp share.
+﻿// fsr4_vk_impl.h - the pieces fsr4_vk.cpp and fsr4_vk_device.cpp share.
 //
 // The Vulkan host is split in two translation units: the device and the imports of the bridge's
 // handles here (fsr4_vk_device.cpp), and the transfers and the public Host methods

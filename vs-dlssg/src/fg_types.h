@@ -1,4 +1,4 @@
-// Types shared by the per-engine plugins and their sessions: the engine identity, the plugin's
+﻿// Types shared by the per-engine plugins and their sessions: the engine identity, the plugin's
 // configuration, and the plane views the filter hands in and out.
 //
 // A session (NgxSession for DLSS-G / XeSS-FG, VfgSession for NVIDIA VFG, FsrSession for AMD FSR,
@@ -130,6 +130,10 @@ struct GenerateResult {
   double wallMs = 0.0;
   double gpuMs = 0.0;  // GPU span of every pass in this call: input copies + evaluate + output copy
   double copyMs = 0.0;  // output texture -> readback, summed over passes
+  // Super resolution runs on a D3D12 device of its own, so its cost is kept apart: folded into
+  // evaluateMs it would look like the frame generator itself got slower.
+  double srMs = 0.0;        // SR evaluations in this call (one per upscaled source frame)
+  double srGpuMs = 0.0;     // GPU span of those evaluations
 };
 
 // Optional real motion source for DLSS-G. Off keeps the historical zero field; Nvof runs the
@@ -180,7 +184,29 @@ struct Config {
   // 0.4 dB PSNR-Y (softer, 0.41 vs 0.51 sharpness against ground truth on the 4K PV set). High is
   // ~1.7x faster than low yet half a dB better, so low is only worth it when VRAM is the limit.
   int quality = 1;
+  // Super resolution (DLSS SR through the same sm86 proxy that serves DLSS-G). The output frame
+  // is srWidth x srHeight instead of width x height; the engine upscales width x height to it.
+  // Both stay 0 when the script did not ask for SR, which keeps every existing path untouched.
+  uint32_t srWidth = 0;
+  uint32_t srHeight = 0;
+  // Size of the planes the caller hands in, when it differs from width/height. sr_order 0 puts the
+  // engine at the target size, but the filter still delivers clip-sized frames, and the SR session
+  // has to walk those planes at their own geometry. 0 means "the same as width/height".
+  uint32_t srSrcWidth = 0;
+  uint32_t srSrcHeight = 0;
+  // Where SR sits relative to interpolation:
+  //   0 = SR first: one upscale per source frame, then the interpolated frames are generated at
+  //       the output size (an interpolated frame never costs a second SR pass)
+  //   1 = FG first: every output frame, source and interpolated alike, is upscaled afterwards
+  int srOrder = 0;
 };
+
+// True when SR must hand its result to the engine without a CPU round trip: FG output at the source
+// size, sr_order 0. sr_order 1 has no engine evaluation after the upscale, so the filter reads the
+// SR frame back itself and every other combination is an error.
+inline bool srZeroCopy(const Config& config) {
+  return config.srWidth != 0 && config.srOrder == 0;
+}
 
 // Whether an engine session outlives the filter that created it.
 //

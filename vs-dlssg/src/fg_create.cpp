@@ -1,4 +1,4 @@
-// frameGenCreate(): the vs.FrameGen() constructor.
+﻿// frameGenCreate(): the vs.FrameGen() constructor.
 //
 // Everything here runs once per filter creation and never on the frame path: validating the clip,
 // resolving the engine package folder, parsing the parameters (each one either taken or refused
@@ -189,6 +189,84 @@ bool readMode(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config
   return true;
 }
 
+// sr: super resolution target size, "1920x1080" or "1920 1080". Empty disables it. The engine only
+// upscales, so a target smaller than the clip is an error rather than a silently ignored argument.
+bool parseSize(const std::string& text, uint32_t& width, uint32_t& height) {
+  long long values[2] = {0, 0};
+  int found = 0;
+  size_t i = 0;
+  while (i < text.size() && found < 2) {
+    while (i < text.size() && !std::isdigit(static_cast<unsigned char>(text[i]))) ++i;
+    if (i >= text.size()) break;
+    long long value = 0;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+      value = value * 10 + (text[i] - '0');
+      if (value > 65535) return false;
+      ++i;
+    }
+    values[found++] = value;
+  }
+  if (found != 2 || values[0] <= 0 || values[1] <= 0) return false;
+  width = uint32_t(values[0]);
+  height = uint32_t(values[1]);
+  return true;
+}
+
+// Only vdlssg carries the DLSS super resolution runtime, so naming sr on another engine is an error
+// rather than a value that is silently ignored.
+bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int width, int height,
+                         Config& config, std::string& error) {
+  int err = 0;
+  const char* srArg = vsapi->mapGetData(in, "sr", 0, &err);
+  uint32_t outWidth = 0;
+  uint32_t outHeight = 0;
+  if (err == 0 && srArg && *srArg) {
+    if (engine != Engine::Dlss) {
+      error = std::string("sr needs the DLSS super resolution runtime, which only vdlssg carries; "
+                          "this plugin is ") + engineName(engine);
+      return false;
+    }
+    if (!parseSize(srArg, outWidth, outHeight)) {
+      error = std::string("sr must be a target size such as \"1920x1080\", got \"") + srArg + "\"";
+      return false;
+    }
+    // Upscaling only: DLSS SR refuses to shrink, and one meaning for both order modes keeps them
+    // interchangeable.
+    if (outWidth < uint32_t(width) || outHeight < uint32_t(height)) {
+      error = "sr target " + std::to_string(outWidth) + "x" + std::to_string(outHeight) +
+              " is smaller than the clip's " + std::to_string(width) + "x" + std::to_string(height) +
+              "; super resolution only upscales";
+      return false;
+    }
+    if (outWidth == uint32_t(width) && outHeight == uint32_t(height)) {
+      error = "sr target equals the clip size (" + std::to_string(width) + "x" +
+              std::to_string(height) + "), so there is nothing to upscale; drop sr";
+      return false;
+    }
+  }
+
+  err = 0;
+  const int64_t order = vsapi->mapGetInt(in, "sr_order", 0, &err);
+  if (err == 0 && !outWidth) {
+    error = "sr_order only applies together with sr";
+    return false;
+  }
+  if (err == 0 && order != 0 && order != 1) {
+    error = "sr_order must be 0 (upscale each source frame, then interpolate) or 1 (interpolate "
+            "first, then upscale every output frame), got " + std::to_string(order);
+    return false;
+  }
+
+  config.srWidth = outWidth;
+  config.srHeight = outHeight;
+  // The filter keeps delivering clip-sized planes whichever order is used; sr_order 0 still runs
+  // the engine at the target, so the sessions that walk those planes need their real geometry.
+  config.srSrcWidth = uint32_t(width);
+  config.srSrcHeight = uint32_t(height);
+  config.srOrder = err == 0 ? int(order) : 0;
+  return true;
+}
+
 // Applies the multi bound for this engine. Reports the error text when the value does not fit.
 bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& multi,
                    std::string& error) {
@@ -332,11 +410,13 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
                  int(data->log), int(config.force8Bit));
   }
 
-  // Both engine-only knobs are parsed even for the other engines so that naming them there is a
+  // The engine-only knobs are parsed even for the other engines so that naming them there is a
   // loud error instead of a silently ignored argument.
   {
     std::string error;
-    if (!readPreset(vsapi, in, engine, config, error) || !readMode(vsapi, in, engine, config, error)) {
+    if (!readPreset(vsapi, in, engine, config, error) ||
+        !readMode(vsapi, in, engine, config, error) ||
+        !readSuperResolution(vsapi, in, engine, vi->width, vi->height, config, error)) {
       vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
       delete data;
@@ -345,6 +425,27 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     }
   }
   data->camera = config.camera;
+  // Super resolution changes the size the filter node reports: every frame it returns is already at
+  // the target, whichever order is used. sr_order 0 upscales first and lets the engine interpolate
+  // between two upscaled frames, so its sessions run at the target too; sr_order 1 interpolates at the
+  // source size and upscales the result, so only the SR session sees the target.
+  data->srWidth = config.srWidth;
+  data->srHeight = config.srHeight;
+  data->srOrder = config.srOrder;
+  data->srConfig = config;
+  if (config.srWidth) {
+    data->vi.width = int(config.srWidth);
+    data->vi.height = int(config.srHeight);
+    if (config.srOrder == 1) {
+      // The frame generator interpolates at the clip's own size; only the SR session uses the target.
+      config.srWidth = 0;
+      config.srHeight = 0;
+    } else {
+      // sr_order 0 interpolates two upscaled frames, so the engine session itself runs at the target.
+      config.width = data->srWidth;
+      config.height = data->srHeight;
+    }
+  }
 
   std::string error;
   data->session = Session::acquire(config, error);

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // The FSR frame-generation bridge (fsr4\smv_fsrfg_bridge.dll) and the shared-memory contract
 // it exposes to a host.
 //

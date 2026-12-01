@@ -1,4 +1,4 @@
-// Apex Neural Rendering (ANR) frame generation session.
+﻿// Apex Neural Rendering (ANR) frame generation session.
 //
 // ANR ships as a replacement nvngx_dlssg.dll: an OptiScaler "custom provider" that exports the
 // NGX D3D12 provider surface (Init/Init_Ext, CreateFeature, EvaluateFeature, ReleaseFeature,
@@ -825,6 +825,7 @@ bool AnrSession::Impl::runPass(bool reset, bool copyColor, bool copyMotion,
   gpu->recordDisableReset();
   // Same texture sharing as NgxSession: the colour texture already holds the frame this pass must
   // use whenever the previous generated frame ended on the next real frame.
+  if (copyColor) gpu->recordUploadColor();
   gpu->recordPreEvaluate(copyColor, copyMotion);
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};

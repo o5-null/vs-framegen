@@ -1,4 +1,4 @@
-/*
+﻿/*
  * pk_abi.h - ABI 4 的 canonical 契约（mpv 滤镜 playkit <-> vdlssg.dll）
  *
  * 本文件是 ABI 4 的唯一定义来源。存在两份逐字节完全相同的副本：

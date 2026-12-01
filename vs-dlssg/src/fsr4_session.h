@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // AMD FSR 4 frame generation for the vfsr4 plugin.
 //
 // The work happens in fsr4\smv_fsrfg_bridge.dll, which runs FSR on vkd3d-proton (Vulkan) and

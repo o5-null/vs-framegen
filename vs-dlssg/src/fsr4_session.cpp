@@ -1,4 +1,4 @@
-// The FSR4 session: bridge setup, the frame protocol, and the per-process singleton.
+﻿// The FSR4 session: bridge setup, the frame protocol, and the per-process singleton.
 //
 // The protocol, as fsrfg_bridge.cpp implements it: each fsrfg_frame_i feeds one real frame into the
 // shared colour and motion textures and returns (through the shared output texture) the midpoint

@@ -1,4 +1,4 @@
-// Shared pixel IO for the frame generation sessions. See fg_io.h for the contract and layout; the
+﻿// Shared pixel IO for the frame generation sessions. See fg_io.h for the contract and layout; the
 // bodies are the same code ngx_session.cpp has been running (needed by ANR, which drives the same
 // NGX feature surface through a different entry point).
 
@@ -150,6 +150,10 @@ class RowPool {
       fn(0u, height);
       return;
     }
+    // Only one job at a time. Without this a second run() overwrote fn_ while a worker was still
+    // draining the previous job's bands, and that worker then called the previous job's captured
+    // lambda -- whose stack frame had already returned (an access violation inside the caller).
+    std::unique_lock<std::mutex> job(job_);
     const uint32_t bands = (height + band - 1) / band;
     {
       std::lock_guard<std::mutex> lk(m_);
@@ -181,6 +185,8 @@ class RowPool {
       if (--remaining_ == 0) done_.notify_all();
     }
     std::unique_lock<std::mutex> lk(m_);
+    // Waited under m_: a band finishing on another thread decrements remaining_ and notifies with m_
+    // held, so taking the lock before the predicate cannot miss that notification.
     done_.wait(lk, [&] { return remaining_ == 0; });
   }
 
@@ -234,6 +240,8 @@ class RowPool {
   }
 
   std::vector<std::thread> workers_;
+  // Held for the whole of run(), so two pictures are never laid out in parallel.
+  std::mutex job_;
   std::mutex m_;
   std::condition_variable cv_;
   std::condition_variable done_;

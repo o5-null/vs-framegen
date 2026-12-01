@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // ABI 4 的提交队列：bridge 内唯一的 dispatch 线程 + FIFO（设计 §3.11 / §2.5）。
 //
 // 引擎的每次 process 都在 d3d12_ctx 的 endAndWait 上同步阻塞，所以 ABI 4 的 submit 只能

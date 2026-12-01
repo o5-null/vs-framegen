@@ -1,4 +1,4 @@
-// Scene measurement for one source pair. See fg_scene.h for what the two numbers mean.
+﻿// Scene measurement for one source pair. See fg_scene.h for what the two numbers mean.
 
 #include "fg_scene.h"
 

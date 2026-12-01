@@ -1,4 +1,4 @@
-// fsr4_vk_device.cpp - instance, device and the import of the bridge's handles.
+﻿// fsr4_vk_device.cpp - instance, device and the import of the bridge's handles.
 //
 // The bridge (fsr4\smv_fsrfg_bridge.dll) creates its own vkd3d-proton D3D12 device and
 // exports NT handles for three textures and a timeline semaphore. Its vkd3d build skips

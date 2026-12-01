@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // ABI 4 引擎侧 bridge 的内部契约：会话、dispatch 队列、共享 fence 缓存与校验/执行函数。
 // 只有 bridge.cpp（导出层）与 bridge_pipeline.cpp（校验+执行+open）包含它。
 

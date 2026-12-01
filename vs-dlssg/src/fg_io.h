@@ -1,4 +1,4 @@
-// Pixel IO and evaluation-matrix helpers shared by the frame generation sessions.
+﻿// Pixel IO and evaluation-matrix helpers shared by the frame generation sessions.
 //
 // These used to live inside ngx_session.cpp only. ANR needs the same upload/readback code, and
 // this repository's convention is one self-contained pixel-IO copy per engine translation unit

@@ -1,4 +1,4 @@
-// The per-frame pipeline: one output frame in, one output frame out.
+﻿// The per-frame pipeline: one output frame in, one output frame out.
 //
 // Four things can happen to an output slot, and they share the same shape: the sources for the pair
 // are resolved, then the slot is either generated or served from the source frame.
@@ -15,6 +15,9 @@
 
 #include "fg_props.h"
 #include "fg_scene.h"
+#if defined(FG_PLUGIN_VDLSSG)
+#include "sr_session.h"
+#endif
 #include "vtrace.h"
 
 #include <algorithm>
@@ -22,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 
 namespace {
@@ -36,6 +40,9 @@ using fg::GenerateResult;
 using fg::PlaneSink;
 using fg::PlaneView;
 using fg::SceneMeasure;
+#if defined(FG_PLUGIN_VDLSSG)
+using vdlssg::SrSession;
+#endif
 
 // ANR's provider answers with the interpolation of the pair its history already held when the
 // evaluate arrived, so every output frame would show the previous pair. Feeding the engine one
@@ -67,11 +74,46 @@ void releasePair(const VSAPI* vsapi, PairFrames& pair) {
   pair = PairFrames{};
 }
 
+
+// The source frame repeated as slot 0 of its group: same picture, at the node size, with properties
+// of its own because the timeline changed.
+VSFrame* makeSourceFrame(const VSAPI* vsapi, VSCore* core, const FilterData* data,
+                         const VSFrame* a, VSFrameContext* frameCtx) {
+  VSFrame* out = nullptr;
+  if (data->srWidth == 0) {
+    // Untouched path: one frame holding the source own planes, so no pixel is copied.
+    const VSFrame* planes[3] = {a, a, a};
+    const int indices[3] = {0, 1, 2};
+    out = vsapi->newVideoFrame2(vsapi->getVideoFrameFormat(a), vsapi->getFrameWidth(a, 0),
+                                vsapi->getFrameHeight(a, 0), planes, indices, a, core);
+  } else {
+    // With super resolution the node is at the target size in either order, so the repeat is scaled
+    // here. sr_order 0 could upscale it inside the engine pass instead, but that costs a full SR
+    // evaluation to recreate a picture the source already holds.
+    out = fg::copyScaled(vsapi, a, data->srWidth, data->srHeight, core);
+  }
+  if (!out) {
+    vsapi->setFilterError(FG_NS ": failed to allocate the source frame", frameCtx);
+    return nullptr;
+  }
+  fg::Timeline timeline = data->timeline;
+  timeline.slot = 0;
+  fg::applyTimelineProps(vsapi, out, a, timeline);
+  fg::markFrame(out, vsapi, 0, FB_NONE, 0, 0);
+  return out;
+}
+
 // The output frame that shows the source frame instead of a generated one. Callers own the result;
-// on failure the filter error is already set and nullptr is returned.
+// on failure the filter error is already set and nullptr is returned. The source is upscaled on the
+// CPU when the node is at the target size: the picture is a repeat of a frame the runtime already
+// evaluated, so a second engine pass would only recreate it.
 VSFrame* makeHold(const VSAPI* vsapi, VSCore* frameCtxCore, const FilterData* data,
                   const VSFrame* src, int slot, VSFrameContext* frameCtx, const char* what) {
-  VSFrame* held = fg::copyFrameWithProps(vsapi, src, src, frameCtxCore);
+  const bool scale = data->srWidth != 0;
+  // With super resolution the repeat has to line up with the size the node reports, so it is scaled on
+  // the CPU instead of upscaled again by the runtime.
+  VSFrame* held = scale ? fg::copyScaled(vsapi, src, data->srWidth, data->srHeight, frameCtxCore)
+                        : fg::copyFrameWithProps(vsapi, src, src, frameCtxCore);
   if (held) {
     fg::Timeline timeline = data->timeline;
     timeline.slot = slot;
@@ -214,6 +256,66 @@ void buildViews(const VSAPI* vsapi, const PairFrames& pair, VSFrame* out, PlaneV
 
 }  // namespace
 
+// Upscales one finished frame through the SR session. sr_order 1 interpolates at the clip size and
+// upscales every output frame afterwards, so this is the only path that sees a generated picture
+// here. The caller owns the result; on failure the filter error is already set.
+#if !defined(FG_PLUGIN_VDLSSG)
+// Only the vdlssg build carries the DLSS SR runtime; fg_create.cpp already refuses `sr` on the
+// other engines, so this body is unreachable there and only exists to keep the shared filter core
+// free of a link-time dependency on sr_session.cpp.
+VSFrame* upscaleFrame(const VSAPI*, FilterData*, const VSFrame*, const VSFrame*, int,
+                      VSFrameContext* frameCtx, VSCore*) {
+  return nullptr;  // never reached: sr is rejected before a frame is requested
+}
+#else
+VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
+                      const VSFrame* propSrc, int slot, VSFrameContext* frameCtx, VSCore* core) {
+  // The filter's own session is the frame generator's; the SR session is a second, separately sized
+  // one, shared process-wide like it is. acquire() is reference counted and rebuilds only when the
+  // size or layout changes, so this costs a lock and a compare per frame.
+  std::string error;
+  auto config = data->srConfig;
+  auto* session = SrSession::acquire(config, error);
+  if (!session) {
+    vsapi->setFilterError((FG_NS ": " + error).c_str(), frameCtx);
+    return nullptr;
+  }
+  VSFrame* out = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(src), data->srWidth,
+                                      data->srHeight, propSrc, core);
+  if (!out) {
+    vsapi->setFilterError(FG_NS ": failed to allocate the upscaled frame", frameCtx);
+    return nullptr;
+  }
+  PlaneView view{};
+  PlaneSink sink{};
+  for (int plane = 0; plane < 3; ++plane) {
+    view.data[plane] = vsapi->getReadPtr(src, plane);
+    view.stride[plane] = vsapi->getStride(src, plane);
+    sink.data[plane] = vsapi->getWritePtr(out, plane);
+    sink.stride[plane] = vsapi->getStride(out, plane);
+  }
+  // One stream id for both orders, so a seek resets them together and sr_order 1 does not blend the
+  // previous shot into the first frame after the seek.
+  const fg::ColorFormat format = fg::applySourceColor(vsapi, propSrc, data->format);
+  GenerateResult result{};
+  // No motion field is handed over: this picture is a finished frame, so the camera fit has nothing
+  // to measure and the runtime keeps its zero-motion plane, exactly as on the interpolated path.
+  bool ok = session->evaluate(view, nullptr, data->streamId, false, format, result, error);
+  if (ok) ok = session->readback(sink, data->streamId, format, result, error);
+  SrSession::release(session);
+  if (!ok) {
+    vsapi->freeFrame(out);
+    vsapi->setFilterError((FG_NS ": " + error).c_str(), frameCtx);
+    return nullptr;
+  }
+  fg::Timeline timeline = data->timeline;
+  timeline.slot = slot;
+  fg::applyTimelineProps(vsapi, out, propSrc, timeline);
+  fg::markFrame(out, vsapi, 1, FB_NONE, 0, slot);
+  return out;
+}
+#endif
+
 const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, void** frameData,
                               VSFrameContext* frameCtx, VSCore* core, const VSAPI* vsapi) {
   auto* data = static_cast<FilterData*>(instanceData);
@@ -263,20 +365,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // source's own duration no longer describes it. Editing the source frame's properties in place
   // would instead rewrite what every other consumer of that clip sees.
   if (slot == 0) {
-    const VSFrame* planes[3] = {a, a, a};
-    const int indices[3] = {0, 1, 2};
-    VSFrame* out = vsapi->newVideoFrame2(vsapi->getVideoFrameFormat(a),
-                                         vsapi->getFrameWidth(a, 0), vsapi->getFrameHeight(a, 0),
-                                         planes, indices, a, core);
+    VSFrame* out = makeSourceFrame(vsapi, core, data, a, frameCtx);
     if (!out) {
       vsapi->freeFrame(a);
-      vsapi->setFilterError(FG_NS ": failed to allocate the source frame", frameCtx);
       return nullptr;
     }
-    fg::Timeline timeline = data->timeline;
-    timeline.slot = slot;
-    fg::applyTimelineProps(vsapi, out, a, timeline);
-    fg::markFrame(out, vsapi, 0, FB_NONE, 0, slot);
     if (std::getenv("VFG_TIMING")) {
       const double total =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFetch0).count();
@@ -301,9 +394,17 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   PairFrames pair;
   if (!fetchPair(vsapi, data, srcA, frameCtx, pair)) return nullptr;
 
-  const int width = vsapi->getFrameWidth(pair.a, 0);
-  const int height = vsapi->getFrameHeight(pair.a, 0);
-  const PairDecision decision = decidePair(vsapi, data, pair.a, pair.b, width, height, core);
+  // The frame the engine generates is the size its session runs at. With sr_order 0 that is the
+  // target (the session was built at it), and the source frames handed in are upscaled inside the
+  // pass; with sr_order 1 it is the clip size and the picture is upscaled afterwards.
+  const int outWidth = data->srWidth && data->srOrder == 0 ? data->srWidth
+                                                           : vsapi->getFrameWidth(pair.a, 0);
+  const int outHeight = data->srWidth && data->srOrder == 0 ? data->srHeight
+                                                            : vsapi->getFrameHeight(pair.a, 0);
+  // The scene measurement reads the source frames, so it must walk them at their own size: the
+  // output size above can be larger than the pair, which would read past the end of the plane.
+  const PairDecision decision = decidePair(vsapi, data, pair.a, pair.b, vsapi->getFrameWidth(pair.a, 0),
+                                           vsapi->getFrameHeight(pair.a, 0), core);
 
   if (decision.sceneCut) {
     // Between two unrelated shots the honest answer is the frame before the cut. The decision comes
@@ -347,7 +448,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   // The pair is real and not a duplicate: hand it to the engine.
   const auto tAlloc0 = std::chrono::steady_clock::now();
-  VSFrame* out = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(pair.a), width, height, pair.a, core);
+  VSFrame* out =
+      vsapi->newVideoFrame(vsapi->getVideoFrameFormat(pair.a), outWidth, outHeight, pair.a, core);
   if (!out) {
     releasePair(vsapi, pair);
     vsapi->setFilterError(FG_NS ": failed to allocate the output frame", frameCtx);
@@ -401,6 +503,16 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     if (!held) return nullptr;
     fg::markFrame(held, vsapi, 1, FB_SUPPRESSED, 0, slot);
     return held;
+  }
+
+  // With sr_order 1 the pair was interpolated at the clip's own size, so the generated frame still
+  // has to be upscaled. Slot 0 and every hold are scaled by the filter itself, which is what makes the
+  // node legal at a single size. sr_order 0 needs nothing here: the engine already ran at the target.
+  if (data->srWidth && data->srOrder == 1) {
+    VSFrame* upscaled = upscaleFrame(vsapi, data, out, pair.a, slot, frameCtx, core);
+    vsapi->freeFrame(out);
+    releasePair(vsapi, pair);
+    return upscaled;  // nullptr already carries the filter error
   }
 
   fg::Timeline timeline = data->timeline;

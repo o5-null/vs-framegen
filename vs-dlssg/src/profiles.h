@@ -1,4 +1,4 @@
-// One profile per plugin. Every shipped DLL is a single engine, so a build selects exactly one
+﻿// One profile per plugin. Every shipped DLL is a single engine, so a build selects exactly one
 // profile and the shared filter code (frame_gen.cpp) fills in the names from it.
 //
 // A profile picks four things: the plugin's VapourSynth namespace and description, the engine and
@@ -9,7 +9,7 @@
 
 #include "fg_types.h"
 
-#if defined(FG_PLUGIN_VDLSSG)
+#if defined(FG_PLUGIN_VDLSSG) || defined(FG_PLUGIN_SRONT)
 
 #define FG_NS "vdlssg"
 #define FG_DESC "DLSS Frame Generation frame interpolation"
@@ -70,4 +70,16 @@
 
 #else
 #error "select a plugin profile: FG_PLUGIN_VDLSSG, FG_PLUGIN_VXESSFG, FG_PLUGIN_VVFG, FG_PLUGIN_VFSR4 or FG_PLUGIN_VANR"
+#endif
+
+// Control build for the supersampling repro: the DLSS super resolution session without a frame
+// generation feature in the process. It takes the vdlssg profile above (that is what sr_session.cpp
+// is compiled under), so only the filter itself differs.
+#ifdef FG_SR_ONLY
+// All of the filter's inputs are argc/argv text: a VapourSynth filter cannot carry an argument list
+// of its own, so they are fixed here.
+#undef FG_NS
+#undef FG_DESC
+#define FG_NS "sront"
+#define FG_DESC "DLSS super resolution only (control build, no frame generation)"
 #endif

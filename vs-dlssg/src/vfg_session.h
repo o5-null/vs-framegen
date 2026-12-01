@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // NVIDIA Video Frame Generation session: the effect from Video Effects SDK 1.3 (nvVFXVideoFrameGeneration)
 // running on a CUDA context of this process. No D3D12 device, no NGX proxy: the plugin owns three CUDA
 // surfaces and a stream, and the effect interpolates any time position between two of them.

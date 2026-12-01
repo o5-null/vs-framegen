@@ -1,4 +1,4 @@
-// dispatch.cpp - ABI 4 提交队列的实现（设计 §3.11）。
+﻿// dispatch.cpp - ABI 4 提交队列的实现（设计 §3.11）。
 //
 // 一个线程、一个 FIFO、每条 ticket 一个 auto-reset 事件。线程体只做"取一条 → 执行 →
 // 写结果 → 置事件"，所有等待都发生在滤镜线程的 wait()/result() 上，没有忙等。

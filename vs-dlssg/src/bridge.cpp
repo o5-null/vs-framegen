@@ -1,4 +1,4 @@
-// C ABI (ABI 4) used by the mpv filter playkit: D3D11 NV12/P010 shared NT handles in, the
+﻿// C ABI (ABI 4) used by the mpv filter playkit: D3D11 NV12/P010 shared NT handles in, the
 // engine writes the generated frames straight back into NV12/P010 shared textures.
 //
 // There is no VideoProcessor and no RGBA8 path here: an engine that can only write RGBA8 is

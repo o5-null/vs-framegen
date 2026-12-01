@@ -23,7 +23,7 @@ rem name=profile pairs; the profile macro is what selects the engine. Each engin
 rem translation units it needs (the NGX ones pull in D3D12; the VFG one is CUDA-only).
 rem The filter core (frame_gen.cpp, fg_create.cpp, fg_filter.cpp, fg_props.cpp, fg_scene.cpp) is
 rem shared by every engine; the engine-specific translation units follow it in each list.
-call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
+call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
 call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp" || goto build_failed
 call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp" || goto build_failed
 rem FSR4 drives smv_fsrfg_bridge.dll over Vulkan: the bridge hands out its shared textures as raw
@@ -34,6 +34,12 @@ rem ANR is an OptiScaler-style custom provider: the host loads its nvngx_dlssg.d
 rem the D3D12 exports with its own NVSDK_NGX_Parameter, so no _nvngx.dll is involved. It shares the
 rem D3D12 GPU helper and the pixel IO with the NGX engines.
 call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp" || goto build_failed
+rem sront: the DLSS super resolution session alone (sr_session.cpp needs d3d12_ctx and the plane
+rem helpers in ngx_session.cpp), with no frame generation feature in the process. It is the control
+rem for the supersampling repro: same source, same plugin code, only without DLSS-G in the same
+rem process. Only the frame generator's default size and format are fixed, so a plain VapourSynth
+rem script can drive it (see test/sr_probe.py).
+call :build_one sront FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp" "" "" "/DFG_SR_ONLY" || goto build_failed
 
 popd
 exit /b 0
@@ -45,13 +51,14 @@ set PROFILE=%~2
 set SOURCES=%~3
 set EXTRA_INC=%~4
 set EXTRA_LIBDIR=%~5
+set EXTRA_DEF=%~6
 set INC_ARG=
 set LIB_ARG=
 if not "%EXTRA_INC%"=="" set INC_ARG=/I"%EXTRA_INC%"
 if not "%EXTRA_LIBDIR%"=="" set LIB_ARG=/LIBPATH:"%EXTRA_LIBDIR%" vulkan-1.lib
 echo [build] %NAME%
 if not exist "..\obj\%NAME%" mkdir "..\obj\%NAME%"
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D%PROFILE% /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" /I"%ROOT%..\third_party\nvof" %INC_ARG% ^
+cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D%PROFILE% %EXTRA_DEF% /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" /I"%ROOT%..\third_party\nvof" %INC_ARG% ^
    /Fo:..\obj\%NAME%\ /Fe:..\bin\%NAME%.dll ^
    %SOURCES% ^
    /link /DLL /SUBSYSTEM:WINDOWS ^

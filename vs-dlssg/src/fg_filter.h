@@ -1,4 +1,4 @@
-// The filter instance and the contract between the pieces of the filter.
+﻿// The filter instance and the contract between the pieces of the filter.
 //
 // frame_gen.cpp used to hold everything: the scene measurement, the property writers, the per-frame
 // pipeline and the parameter parsing. The four engines share all of it and only differ by
@@ -70,6 +70,16 @@ struct FilterData {
   std::atomic<int> sceneMode{0};
   // Camera description passed to the runtime; see fg::Config::camera.
   int camera = 0;
+  // Super resolution target, copied from fg::Config. 0 means the filter is off and every output
+  // frame keeps the clip's own size; otherwise the node reports srWidth x srHeight and each source
+  // frame is upscaled before it is either repeated or interpolated (srOrder 0) or every output frame
+  // is upscaled after interpolation (srOrder 1).
+  int srWidth = 0;
+  int srHeight = 0;
+  int srOrder = 0;
+  // Everything SrSession::acquire needs, so the upscale pass can find the same session the engine
+  // path uses. Only srWidth/srHeight differ from the frame generator's config.
+  fg::Config srConfig;
 };
 
 // The filter entry points, so a caller in another translation unit can name them.

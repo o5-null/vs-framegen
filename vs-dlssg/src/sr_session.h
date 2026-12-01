@@ -1,0 +1,107 @@
+﻿// Shared helpers for the DLSS super-resolution session and the frame generator that drives it.
+//
+// Two things live here because both sessions size their own textures:
+//  * srInitNgx / srShutdownNgx -- NGX initialises once per process, so the reference count here is
+//    what decides when the RTX feature set is loaded and taken down again.
+//  * SrSession -- one D3D12 device, one DLSS SR feature, serialised evaluation. The frame generator
+//    runs it before interpolating (sr_order 0); otherwise the filter runs it after interpolation
+//    (sr_order 1).
+
+#pragma once
+
+#include "fg_types.h"
+#include "ngx_session.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace fg {
+struct Config;
+}
+
+struct ID3D12Resource;
+
+namespace vdlssg {
+
+class Gpu;
+
+using fg::ColorFormat;
+using fg::PlaneSink;
+using fg::PlaneView;
+
+// Takes a reference on the process-wide NGX core and loads the DLSS runtime from proxyDir. Returns
+// false with a message in `error` when the runtime is missing or NGX refuses to initialise.
+bool srInitNgx(ID3D12Device* device, const std::wstring& proxyDir, bool log, std::string& error);
+// Drops the reference; the last one shuts NGX down. The proxy itself is left loaded, like the frame
+// generator does, because unloading it while NGX may still hold pointers is unsafe.
+void srShutdownNgx();
+bool srNgxReady();
+
+// The device NGX is bound to in this process (null before the first srInitNgx). The frame generator
+// publishes its own as soon as it exists, so a super resolution session created afterwards can share
+// it instead of making a second device: NGX's CUDA kernel chains are per device, and a second one in
+// the same process made every SR evaluate fail with NvAPI_D3D12_LaunchCuKernelChain status -1.
+void srPublishDevice(ID3D12Device* device);
+ID3D12Device* srSharedDevice();
+
+class SrSession {
+  // Process-wide, reference counted and keyed on the source size, the target size and the pixel
+  // layout: those fix the texture family, so a second clip that disagrees is refused with a message
+  // rather than silently reallocating the first clip's textures.
+ public:
+  static SrSession* acquire(const fg::Config& config, std::string& error);
+  static void release(SrSession* session);
+
+  // One frame, entirely on the GPU: `src` and `mv` are already in the session's colour and motion
+  // textures, or -- when `src.data[0]` is null -- they are the planes to upload. The upscaled
+  // picture is left in the session's output texture, which is what the frame generator hands to NGX
+  // as the next pass's input. `reset` drops the temporal history -- a seek or a scene cut -- and a
+  // new streamId implies it.
+  bool evaluate(const PlaneView& src, const PlaneView* mv, uint64_t streamId, bool reset,
+                const ColorFormat& format, fg::GenerateResult& result, std::string& error);
+
+  // CPU side of evaluate(): the last evaluated output into `out`. Kept separate because the frame
+  // generator only pulls pixels when the host reads the frame, not while it interpolates.
+  bool readback(const PlaneSink& out, uint64_t streamId, const ColorFormat& format,
+                fg::GenerateResult& result, std::string& error);
+
+  // The session's own device and textures. The frame generator works on the same device: its colour
+  // texture is the size and format of this session's output, so an upscaled frame reaches it as one
+  // texture copy instead of a trip through host memory.
+  Gpu* gpu();
+
+  // Host-side upload into this session's own input textures. Offered so a caller that already holds
+  // a batch of frames (the frame generator's zero-copy bridge) can stage them while another pass is
+  // in flight; evaluate() then runs with an empty `src`.
+  bool upload(const PlaneView& src, const PlaneView* mv, const ColorFormat& format,
+              std::string& error);
+
+  uint64_t newStream();
+  uint32_t inWidth() const;
+  uint32_t inHeight() const;
+  uint32_t outWidth() const;
+  uint32_t outHeight() const;
+
+  // True when this session runs on the device the frame generator published, so its textures are
+  // shared: the engine can fill this session's input directly and read its output with no copy.
+  bool sharesDevice() const;
+  // The session's input and output textures, as resources the shared device can copy from and into.
+  // The input gets the picture the engine's colour texture holds; the output receives the SR result.
+  ID3D12Resource* inputTexture() const;
+  ID3D12Resource* outputTexture() const;
+
+  ~SrSession();
+
+  // The session lives in a process-wide slot guarded by a mutex; a plain delete from a caller would
+  // race with acquire() on another filter's thread, so destruction happens only under that mutex.
+  static void operator delete(void* p);
+
+ private:
+  SrSession();
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace vdlssg

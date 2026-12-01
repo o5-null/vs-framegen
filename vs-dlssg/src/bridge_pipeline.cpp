@@ -1,4 +1,4 @@
-// bridge_pipeline.cpp - ABI 4 引擎侧的"一条 ticket 怎么执行"与 open/校验。
+﻿// bridge_pipeline.cpp - ABI 4 引擎侧的"一条 ticket 怎么执行"与 open/校验。
 //
 // 导出层（bridge.cpp）只做参数解包与错误码转换；这里放需要 D3D12 与 ngx_session 的实质工作：
 // LUID 选卡、格式校验、输出/fence 句柄校验、共享 fence 缓存、dispatch 执行体、open 流程。

@@ -1,4 +1,4 @@
-// NGX/DLSS-G session. The call order mirrors spike/main.cpp, which is proven against the
+﻿// NGX/DLSS-G session. The call order mirrors spike/main.cpp, which is proven against the
 // dlssg_for_sm86 proxy on an sm_86 card:
 //   Init -> GetCapabilityParameters -> AllocateParameters -> CREATE_DLSSG -> two Eval passes.
 // Never switch to the static nvsdk_ngx_s.lib: the dynamic loader is what brings the real
@@ -7,6 +7,10 @@
 #include "ngx_session.h"
 
 #include "d3d12_ctx.h"
+#include "fg_props.h"
+#if defined(FG_PLUGIN_VDLSSG)
+#include "sr_session.h"
+#endif
 #include "nvof_motion.h"
 #include "yuv.h"
 
@@ -81,8 +85,8 @@ int g_refCount = 0;
 
 std::atomic<bool> g_logEnabled{false};
 
-void NVSDK_CONV ngxLogCallback(const char* message, NVSDK_NGX_Logging_Level level,
-                               NVSDK_NGX_Feature source) {
+void NVSDK_CONV ngxLogCallbackLocal(const char* message, NVSDK_NGX_Logging_Level level,
+                                    NVSDK_NGX_Feature source) {
   if (!g_logEnabled.load(std::memory_order_relaxed)) return;
   std::fprintf(stderr, "[vdlssg ngx %s fg=%d] %s\n",
                level == NVSDK_NGX_LOGGING_LEVEL_VERBOSE ? "V" : "I", int(source), message);
@@ -463,7 +467,8 @@ bool pickAdapterMatching(ComPtr<IDXGIAdapter1>& adapter, bool matchLowLuid, unsi
 
 // Which device the session runs on. gpu= names one; otherwise the certificate comes from the proxy
 // itself, and only when it left no record does the session fall back to a preferred adapter.
-bool resolveAdapter(const Config& config, ComPtr<IDXGIAdapter1>& adapter, std::string& error) {
+bool resolveAdapterLocal(const Config& config, ComPtr<IDXGIAdapter1>& adapter,
+                         std::string& error) {
   const char* tag = config.engine == Engine::Dlss ? "vdlssg" : "vxessfg";
   if (!config.adapterAuto) return pickAdapter(config.adapterIndex, adapter, error);
 
@@ -567,6 +572,21 @@ void perspectiveRH(float fovY, float aspect, float nearZ, float farZ, float out[
 }
 
 // Solves the 3x3 system m * x = b with Cramer's rule.
+// Van der Corput / Halton in base 2 and 3: the pair DLSS SR documents for jitter, in texels. The
+// runtime subtracts the offset when it samples the history, so the host does not move the image.
+float haltonSample(int index, int base) {
+  float f = 1.0f;
+  float r = 0.0f;
+  int i = index;
+  while (i > 0) {
+    f /= float(base);
+    r += f * float(i % base);
+    i /= base;
+  }
+  return r;
+}
+
+
 bool solve3(const double m[3][3], const double b[3], double out[3]) {
   const auto det3 = [](const double a[3][3]) {
     return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
@@ -588,7 +608,7 @@ bool solve3(const double m[3][3], const double b[3], double out[3]) {
 // describes exactly that displacement. A single global fit keeps camera rotation/zoom and discards
 // most object motion, so the solution is refined once on the samples that agree with it.
 // out = {a0, a1, a2, b0, b1, b2}, identity = all zeros.
-bool fitGlobalAffine(const PlaneView& mv, uint32_t width, uint32_t height, float out[6]) {
+bool fitGlobalAffineLocal(const PlaneView& mv, uint32_t width, uint32_t height, float out[6]) {
   if (!mv.data[0] || !mv.data[1] || width == 0 || height == 0) return false;
   const float* pu = reinterpret_cast<const float*>(mv.data[0]);
   const float* pv = reinterpret_cast<const float*>(mv.data[1]);
@@ -752,6 +772,7 @@ void buildEvalOptions(NVSDK_NGX_DLSSG_Opt_Eval_Params& o, uint32_t width, uint32
   o.reset = reset;
 }
 
+
 // Row-parallel helper for the float/half shuffling. One thread only sustains about 1 GB/s of this
 // work, so the copies used to cost roughly twenty times what the DLSS-G evaluation costs (200 ms
 // against 8 ms for a generated 2160p frame). Creating fifteen threads for every upload and every
@@ -774,6 +795,10 @@ class RowPool {
       fn(0u, height);
       return;
     }
+    // Only one job at a time. Without this a second run() overwrote fn_ while a worker was still
+    // draining the previous job's bands, and that worker then called the previous job's captured
+    // lambda -- whose stack frame had already returned (an access violation inside the caller).
+    std::unique_lock<std::mutex> job(job_);
     const uint32_t bands = (height + band - 1) / band;
     {
       std::lock_guard<std::mutex> lk(m_);
@@ -804,6 +829,8 @@ class RowPool {
       std::lock_guard<std::mutex> lk(m_);
       if (--remaining_ == 0) done_.notify_all();
     }
+    // Waited under m_: a band finishing on another thread decrements remaining_ and notifies with m_
+    // held, so taking the lock before the predicate cannot miss that notification.
     std::unique_lock<std::mutex> lk(m_);
     done_.wait(lk, [&] { return remaining_ == 0; });
   }
@@ -858,6 +885,8 @@ class RowPool {
   }
 
   std::vector<std::thread> workers_;
+  // Held for the whole of run(), so two pictures are never laid out in parallel.
+  std::mutex job_;
   std::mutex m_;
   std::condition_variable cv_;
   std::condition_variable done_;
@@ -924,28 +953,38 @@ inline void packRgba4(const float* r, const float* g, const float* b, uint16_t* 
 // RGBS planes, or planar YUV converted on the way, -> the colour upload buffer (A = 1). Rows go
 // through the copy pitch, which is padded. The texture's format decides the packing: RGBA half for
 // DLSS-G, packed 10:10:10:2 for XeSS-FG.
-bool uploadColor(Gpu& gpu, const PlaneView& frame, uint32_t width, uint32_t height,
-                 const ColorFormat& format, std::string& error) {
-  uint8_t* base = gpu.mapColor(error);
+// `width`/`height` are the destination texture's, `srcWidth`/`srcHeight` the caller's planes. They
+// differ with sr_order 0, where the engine runs at the target while the filter still delivers
+// clip-sized frames: each row is read at the source geometry and written into the target's pitch.
+bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32_t srcHeight,
+                     uint32_t width, uint32_t height, const ColorFormat& format, std::string& error,
+                     const SrTarget* sr) {
+  uint8_t* base = sr ? gpu.mapSrIn(error) : gpu.mapColor(error);
   if (!base) return false;
-  const size_t pitch = size_t(gpu.colorRowPitch());
+  const size_t pitch = size_t(sr ? gpu.srInRowPitch() : gpu.colorRowPitch());
   const bool tenBit = gpu.colorFormat() == DXGI_FORMAT_R10G10B10A2_UNORM;
   const bool yuv = format.isYuv();
   const YuvQuant quant = yuvQuant(format.bits, format.fullRange);
   const YuvCoefficients co = yuvCoefficients(format.matrix);
-  parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+  if (yuv && (srcWidth != width || srcHeight != height)) {
+    // The YUV converter maps a whole picture, so it cannot serve a size change.
+    error = "vdlssg: a super resolution upload cannot rescale planar YUV input";
+    return false;
+  }
+  parallelRows(srcHeight, [&](uint32_t y0, uint32_t y1) {
     // A YUV source is converted a row at a time into these, so the packing loop below reads the
     // same layout either way.
-    std::vector<float> rgb(yuv ? size_t(width) * 3 : 0);
+    std::vector<float> rgb(yuv ? size_t(srcWidth) * 3 : 0);
     float* rowR = yuv ? rgb.data() : nullptr;
-    float* rowG = yuv ? rgb.data() + width : nullptr;
-    float* rowB = yuv ? rgb.data() + size_t(width) * 2 : nullptr;
-    for (uint32_t y = y0; y < y1; ++y) {
+    float* rowG = yuv ? rgb.data() + srcWidth : nullptr;
+    float* rowB = yuv ? rgb.data() + size_t(srcWidth) * 2 : nullptr;
+    for (uint32_t y = y0; y < y1 && y < srcHeight; ++y) {
       const float* r;
       const float* g;
       const float* b;
       if (yuv) {
-        yuvRowToRgb(frame, format, int(width), int(height), int(y), quant, co, rowR, rowG, rowB);
+        yuvRowToRgb(frame, format, int(srcWidth), int(srcHeight), int(y), quant, co, rowR, rowG,
+                    rowB);
         r = rowR;
         g = rowG;
         b = rowB;
@@ -956,13 +995,13 @@ bool uploadColor(Gpu& gpu, const PlaneView& frame, uint32_t width, uint32_t heig
       }
       if (tenBit) {
         auto* dst = reinterpret_cast<uint32_t*>(base + size_t(y) * pitch);
-        for (uint32_t x = 0; x < width; ++x) dst[x] = packRgb10(r[x], g[x], b[x]);
+        for (uint32_t x = 0; x < srcWidth; ++x) dst[x] = packRgb10(r[x], g[x], b[x]);
         continue;
       }
       auto* dst = reinterpret_cast<uint16_t*>(base + size_t(y) * pitch);
       uint32_t x = 0;
-      for (; x + 4 <= width; x += 4) packRgba4(r + x, g + x, b + x, dst + size_t(x) * 4);
-      for (; x < width; ++x) {
+      for (; x + 4 <= srcWidth; x += 4) packRgba4(r + x, g + x, b + x, dst + size_t(x) * 4);
+      for (; x < srcWidth; ++x) {
         dst[size_t(x) * 4 + 0] = floatToHalfFast(r[x]);
         dst[size_t(x) * 4 + 1] = floatToHalfFast(g[x]);
         dst[size_t(x) * 4 + 2] = floatToHalfFast(b[x]);
@@ -970,7 +1009,11 @@ bool uploadColor(Gpu& gpu, const PlaneView& frame, uint32_t width, uint32_t heig
       }
     }
   });
-  gpu.unmapColor();
+  if (sr) {
+    gpu.unmapSrIn();
+  } else {
+    gpu.unmapColor();
+  }
   return true;
 }
 
@@ -1027,12 +1070,14 @@ inline uint16_t expand10To(uint32_t v, int bits) {
 // The colour texture the engine wrote -> the caller's planes. RGBS comes back unchanged; a YUV
 // caller gets planar YUV, with chroma as a box average of the subW x subH block (what an encoder
 // does, and what keeps a flat area neutral).
-bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t height,
-                   const ColorFormat& format, std::string& error) {
+// `sr` reads the SR output readback instead of the frame-sized one: that is the upscaled frame,
+// at a different size than the engine's colour texture.
+bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t height,
+                       const ColorFormat& format, std::string& error, const SrTarget* sr) {
   // DLSS-G only: the engine's RGBA16F was already converted to packed planar 4:2:0 on the GPU, so
   // the PCIe transfer is 3.1 MB (8-bit) or 6.2 MB (10-bit) instead of 16.6 MB. The host only
   // unpacks the words and, when the output is wider than the packed depth, expands the samples.
-  if (gpu.yuv420Enabled() && format.isYuv() &&
+  if (!sr && gpu.yuv420Enabled() && format.isYuv() &&
       gpu.colorFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT) {
     const uint8_t* packed = gpu.mapYuvReadback(error);
     if (!packed) return false;
@@ -1131,9 +1176,9 @@ bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t heig
     return true;
   }
 
-  const uint8_t* raw = gpu.mapReadback(error);
+  const uint8_t* raw = sr ? gpu.mapSrReadback(error) : gpu.mapReadback(error);
   if (!raw) return false;
-  const size_t pitch = size_t(gpu.colorRowPitch());
+  const size_t pitch = size_t(sr ? gpu.srOutRowPitch() : gpu.colorRowPitch());
   const bool tenBit = gpu.colorFormat() == DXGI_FORMAT_R10G10B10A2_UNORM;
   const auto unpackRow = [&](int y, float* r, float* g, float* b) {
     if (tenBit) {
@@ -1165,7 +1210,11 @@ bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t heig
                   reinterpret_cast<float*>(out.data[2] + y * out.stride[2]));
       }
     });
-    gpu.unmapReadback();
+    if (sr) {
+      gpu.unmapSrReadback();
+    } else {
+      gpu.unmapReadback();
+    }
     return true;
   }
 
@@ -1193,7 +1242,11 @@ bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t heig
         writer.writeBlock(int(cy), rows, count);
       }
     });
-    gpu.unmapReadback();
+    if (sr) {
+      gpu.unmapSrReadback();
+    } else {
+      gpu.unmapReadback();
+    }
     return true;
   }
 
@@ -1260,19 +1313,23 @@ bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t heig
       }
     }
   });
-  gpu.unmapReadback();
+  if (sr) {
+    gpu.unmapSrReadback();
+  } else {
+    gpu.unmapReadback();
+  }
   return true;
 }
 
 // Motion field in the runtime's convention: R16G16_FLOAT per texel, units of frame pixels// (mvecScale is 1/w,1/h regardless of how coarse the texture is), pointing from this frame back
 // to the previous one. The texture covers gpu.motionWidth() x gpu.motionHeight(), which equals the
 // frame size for a per-pixel field and half of it for a per-2x2-block field.
-bool uploadMotion(Gpu& gpu, const PlaneView& mv, std::string& error) {
-  uint8_t* base = gpu.mapMotion(error);
+bool UploadMotionImpl(Gpu& gpu, const PlaneView& mv, std::string& error, const SrTarget* sr) {
+  uint8_t* base = sr ? gpu.mapSrMotion(error) : gpu.mapMotion(error);
   if (!base) return false;
-  const size_t pitch = size_t(gpu.motionRowPitch());
-  const uint32_t width = gpu.motionWidth();
-  parallelRows(gpu.motionHeight(), [&](uint32_t y0, uint32_t y1) {
+  const size_t pitch = size_t(sr ? gpu.srMotionRowPitch() : gpu.motionRowPitch());
+  const uint32_t width = sr ? gpu.srInWidth() : gpu.motionWidth();
+  parallelRows(sr ? gpu.srInHeight() : gpu.motionHeight(), [&](uint32_t y0, uint32_t y1) {
     for (uint32_t y = y0; y < y1; ++y) {
       auto* dst = reinterpret_cast<uint16_t*>(base + size_t(y) * pitch);
       const float* u = reinterpret_cast<const float*>(mv.data[0] + y * mv.stride[0]);
@@ -1283,7 +1340,11 @@ bool uploadMotion(Gpu& gpu, const PlaneView& mv, std::string& error) {
       }
     }
   });
-  gpu.unmapMotion();
+  if (sr) {
+    gpu.unmapSrMotion();
+  } else {
+    gpu.unmapMotion();
+  }
   return true;
 }
 
@@ -1320,6 +1381,114 @@ bool fillConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& 
 
 }  // namespace
 
+// jitter and the SR camera description are shared with sr_session.cpp, so they live outside the
+// anonymous namespace above.
+void haltonJitter(int index, float& x, float& y) {
+  x = haltonSample(index + 1, 2) - 0.5f;
+  y = haltonSample(index + 1, 3) - 0.5f;
+}
+
+// The same camera description for DLSS SR, which takes the matrices in plain float[16] form rather
+// than a per-feature option struct. Modes and the affine fit match buildEvalOptions exactly, so a
+// script that is happy with `camera` for the frame generator gets the same camera for SR.
+void buildSrCamera(int camera, uint32_t width, uint32_t height, const float affine[6],
+                   SrCameraParams& out) {
+  for (int i = 0; i < 4; ++i) {
+    out.cameraViewToClip[i * 5] = 1.0f;
+    out.clipToCameraView[i * 5] = 1.0f;
+    out.clipToPrevClip[i * 5] = 1.0f;
+  }
+  out.jitterX = 0.0f;
+  out.jitterY = 0.0f;
+  out.cameraMotionIncluded = true;
+  out.orthoProjection = true;
+
+  constexpr float kFovY = 1.04719755f;
+  if (camera >= 1) {
+    float p[16];
+    float pinv[16];
+    perspectiveRH(kFovY, float(width) / float(height), 0.1f, 100.0f, p);
+    if (invert4(p, pinv)) {
+      for (int i = 0; i < 16; ++i) {
+        out.cameraViewToClip[i] = p[i];
+        out.clipToCameraView[i] = pinv[i];
+      }
+      out.orthoProjection = false;
+    }
+  }
+  if (camera >= 2 && affine) {
+    // Pixel -> clip (row-vector convention): x = 2px/w - 1, y = 1 - 2py/h.
+    const float s[16] = {2.0f / float(width), 0.0f, -1.0f, 0.0f,
+                         0.0f, -2.0f / float(height), 1.0f, 0.0f,
+                         0.0f, 0.0f, 1.0f, 0.0f,
+                         0.0f, 0.0f, 0.0f, 1.0f};
+    const float a4[16] = {affine[1], affine[4], 0.0f, 0.0f,
+                          affine[2], affine[5], 0.0f, 0.0f,
+                          0.0f, 0.0f, 1.0f, 0.0f,
+                          affine[0], affine[3], 0.0f, 1.0f};
+    float sinv[16];
+    float tmp[16];
+    float m[16];
+    mul4(a4, s, tmp);
+    if (invert4(s, sinv)) {
+      mul4(sinv, tmp, m);
+      for (int i = 0; i < 16; ++i) out.clipToPrevClip[i] = m[i];
+    }
+  }
+  if (camera >= 3) out.cameraMotionIncluded = false;
+}
+
+// ---------------------------------------------------------------- shared host-side transfer
+// The frame generator and the SR session move the same kind of planes; only the texture family they
+// address differs (the `sr` argument). The implementations live in the anonymous namespace above, so
+// these are thin public entry points for sr_session.cpp.
+bool uploadColor(Gpu& gpu, const PlaneView& frame, uint32_t width, uint32_t height,
+                 const ColorFormat& format, std::string& error, const SrTarget* sr,
+                 uint32_t srcWidth, uint32_t srcHeight) {
+  return UploadColorImpl(gpu, frame, srcWidth ? srcWidth : width, srcHeight ? srcHeight : height,
+                         width, height, format, error, sr);
+}
+
+bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t height,
+                   const ColorFormat& format, std::string& error, const SrTarget* sr) {
+  return ReadbackColorImpl(gpu, out, width, height, format, error, sr);
+}
+
+bool uploadMotion(Gpu& gpu, const PlaneView& mv, std::string& error, const SrTarget* sr) {
+  return UploadMotionImpl(gpu, mv, error, sr);
+}
+
+bool fillSrConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error) {
+  return fillConstantInputs(gpu, width, height, error);
+}
+
+bool resolveAdapter(const Config& config, IUnknown** adapterOut, std::string& error) {
+  ComPtr<IDXGIAdapter1> adapter;
+  if (!resolveAdapterLocal(config, adapter, error)) return false;
+  *adapterOut = adapter.Detach();
+  return true;
+}
+
+bool fitGlobalAffine(const PlaneView& mv, uint32_t width, uint32_t height, float out[6]) {
+  return fitGlobalAffineLocal(mv, width, height, out);
+}
+
+void NVSDK_CONV ngxLogCallback(const char* message, int level, int source) {
+  ngxLogCallbackLocal(message, NVSDK_NGX_Logging_Level(level), NVSDK_NGX_Feature(source));
+}
+
+#if defined(FG_PLUGIN_VDLSSG)
+// Super resolution over the zero-copy bridge. The host's shared texture becomes the engine's colour
+// texture, gets upscaled by the SR session, and the result is copied back into that colour texture
+// so the engine pass that follows interpolates an upscaled picture. Declared here and defined after
+// Impl, because it drives a session that Impl owns.
+struct Impl;
+bool runBridgeUpscale(NgxSession::Impl& s, void* shared, const ColorFormat& format,
+                      GenerateResult& srResult, std::string& error);
+#else
+struct Impl;
+#endif
+
 struct NgxSession::Impl {
   std::unique_ptr<Gpu> gpu;
   std::unique_ptr<NvOfMotion> nvof;
@@ -1331,6 +1500,11 @@ struct NgxSession::Impl {
   NVSDK_NGX_Handle* feature = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;
+  // The size of the frames the caller hands in. The same as width/height except with sr_order 0,
+  // where the engine runs at the target and the clip stays at its own size; the SR upload needs the
+  // planes' geometry to walk them.
+  uint32_t srcWidth = 0;
+  uint32_t srcHeight = 0;
   // Pixel layout the caller hands in and expects back (RGBS or planar YUV). Only the layout part is
   // fixed per session; the colour encoding arrives with each generate() call, read from the source
   // frame's own properties.
@@ -1372,6 +1546,22 @@ struct NgxSession::Impl {
   HANDLE ngxSlot = nullptr;  // named mutex that marks this process as having taken the NGX slot
   float affinePrev[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   float affineCur[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  // sr_order 0: every frame that reaches DLSS-G is upscaled first, so this generator's textures are
+  // created at the target size by then. The SR session is acquired in init() and released in
+  // shutdown(); it stays null when super resolution is off or when sr_order 1 leaves the upscale to
+  // the filter's own pass.
+#if defined(FG_PLUGIN_VDLSSG)
+  SrSession* srSession = nullptr;
+#endif
+  uint64_t srStreamId = 0;
+
+  // sr_order 0 only: run the SR evaluation for a frame the host already uploaded into the SR
+  // session's own textures. The upscaled picture stays on the GPU, in the SR output texture, which
+  // the frame generator's colour texture is filled from afterwards (Gpu::recordColorToPassColor).
+  // `src` is empty by design: the upload happened one step earlier, next to the motion field, so the
+  // pixels were still where the caller had them.
+  bool upscale(const fg::PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult, bool reset,
+               std::string& error);
 
   bool init(const Config& config, std::string& error);
   void shutdown();
@@ -1405,6 +1595,11 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   width = config.width;
   height = config.height;
   format = config.format;
+  // srWidth/srHeight are the super resolution *target*, never the source. The planes the caller
+  // hands in are the clip's own size, which sr_order 0 no longer carries in width/height (fg_create
+  // raises those to the target), so fg_create passes it separately as srSrcWidth/srSrcHeight.
+  srcWidth = config.srSrcWidth ? config.srSrcWidth : config.width;
+  srcHeight = config.srSrcHeight ? config.srSrcHeight : config.height;
   // The session owns one motion texture size for its lifetime, so two clips that disagree on it
   // cannot share the singleton.
   motionWidth = config.motionWidth ? config.motionWidth : config.width;
@@ -1434,14 +1629,35 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   if (!loadProxy(config.proxyDir, proxyModule, error)) return false;
 
   ComPtr<IDXGIAdapter1> adapter;
-  if (!resolveAdapter(config, adapter, error)) return false;
+  if (!resolveAdapterLocal(config, adapter, error)) return false;
 
   gpu.reset(new Gpu());
+  // The engine works at the SR target when upscaling (sr_order 0 puts the clip size in srWidth), so
+  // the colour texture has to be created at that size -- not at the clip's.
+  const uint32_t engineWidth = width;
+  const uint32_t engineHeight = height;
   // Pass the resolved sizes: config.motionWidth is 0 when the caller did not supply a motion clip.
-  if (!gpu->init(adapter.Get(), width, height, motionWidth, motionHeight, colorFormatFor(engine),
-                 error)) {
+  if (!gpu->init(adapter.Get(), engineWidth, engineHeight, motionWidth, motionHeight,
+                 colorFormatFor(engine), error)) {
     return false;
   }
+  // sr_order 0: the frame generator works at the target size, so the SR feature has to exist before
+  // any pass runs. sr_order 1 leaves width/height at the clip size and the filter upscales after
+  // interpolation, so nothing is acquired here.
+  // sr_order 0 builds the SR session further down, once this session's device is published: the two
+  // must share it (see srPublishDevice), and that is only possible after Gpu exists.
+  Config srConfig = config;
+  std::string srError;
+  if (config.srWidth) {
+    // srWidth/srHeight are the *target* (fg_create's `sr` argument). The SR session takes the planes
+    // the filter hands in, so its source is the clip size; the engine's own width/height stay the
+    // target for sr_order 0 and are untouched by this copy.
+    srConfig.width = config.srSrcWidth ? config.srSrcWidth : config.width;
+    srConfig.height = config.srSrcHeight ? config.srSrcHeight : config.height;
+    srConfig.srSrcWidth = srConfig.width;
+    srConfig.srSrcHeight = srConfig.height;
+  }
+
   // DLSS-G returns RGBA16F; when the host wants planar 4:2:0 we can convert on the GPU and read
   // back only the packed YUV buffer, instead of pulling 16.6 MB of half floats over PCIe.
   if (engine == Engine::Dlss && format.isYuv()) {
@@ -1462,6 +1678,28 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
   gpu->setProfiling(true);
+
+  // Announce this device first: the super resolution session built below borrows it rather than
+  // making a second one (see srPublishDevice).
+#if defined(FG_PLUGIN_VDLSSG)
+  srPublishDevice(gpu->device());
+  if (config.srWidth) {
+    // Now that the device is known, the SR session can be laid on top of it: one device for both is
+    // what lets an upscaled frame reach the engine as a texture it already owns, and it is also what
+    // NGX needs -- its CUDA kernel chains are bound per device, and a second device in this process
+    // made every SR evaluate fail with NvAPI_D3D12_LaunchCuKernelChain status -1.
+    srSession = SrSession::acquire(srConfig, srError);
+    if (!srSession) {
+      error = srError;
+      return false;
+    }
+    if (!srSession->sharesDevice()) {
+      error = "vdlssg: the super resolution session could not use the frame generator's device";
+      return false;
+    }
+    srStreamId = srSession->newStream();
+  }
+#endif
 
   // NVOF is only useful on the shared-texture bridge, and only the DLSS engine consumes an
   // external motion field. Auto quietly keeps the zero field when the driver/runtime is absent.
@@ -1490,7 +1728,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   common.PathListInfo = {searchPaths, 2};
   common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
   common.LoggingInfo.DisableOtherLoggingSinks = true;
-  common.LoggingInfo.LoggingCallback = &ngxLogCallback;
+  common.LoggingInfo.LoggingCallback = &ngxLogCallbackLocal;
 
   wchar_t temp[MAX_PATH + 1]{};
   if (!GetTempPathW(MAX_PATH, temp)) {
@@ -1554,6 +1792,12 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
 }
 
 void NgxSession::Impl::shutdown() {
+#if defined(FG_PLUGIN_VDLSSG)
+  if (srSession) {
+    SrSession::release(srSession);
+    srSession = nullptr;
+  }
+#endif
   if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
   if (capabilities) NVSDK_NGX_D3D12_DestroyParameters(capabilities);
   params = nullptr;
@@ -1739,6 +1983,83 @@ void NgxSession::releaseSharedResources() {
   if (impl_->gpu) impl_->gpu->dropSharedResources();
 }
 
+// sr_order 0: the picture DLSS-G consumes has been upscaled, so it is a plain RGBS frame of the
+// generator's own size. This only marshals it: the frame arrives in this session's colour texture,
+// goes to the SR session, and comes back here ready for the pass that follows.
+bool NgxSession::Impl::upscale(const PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult,
+                              bool reset, std::string& error) {
+#if defined(FG_PLUGIN_VDLSSG)
+  if (!srSession) {
+    error = "vdlssg: super resolution was requested but its session is not available";
+    return false;
+  }
+  // The host uploaded the frame into the SR session's own colour and motion textures (SrSession::upload),
+  // so an empty view tells the session not to upload again; it only runs the runtime. One stream id
+  // for the whole clip, so the SR history is dropped exactly where the frame generator drops its own.
+  // When the two sessions share a device the SR output *is* the engine's colour texture after the
+  // borrow, so there is nothing to copy back. Only a session that made a device of its own needs the
+  // explicit texture copy (and the fence between the two queues that comes with it).
+  const auto handOff = [](Impl& impl, std::string& err) {
+    if (impl.srSession->sharesDevice()) {
+      impl.gpu->borrowSrOutput(impl.srSession->outputTexture());
+      return true;
+    }
+    if (!impl.gpu->begin(err)) return false;
+    impl.gpu->recordSrResultToColor();
+    return impl.gpu->endAndWait(err);
+  };
+  // Both sessions sit on the same device, so "before" is per-pass: either this pass rebuilt the
+  // frame generator's colour texture (set reset) or it did not (history carries over).
+  const PlaneView uploaded{};
+  if (!srSession->evaluate(uploaded, nullptr, srStreamId, reset, fmt, srResult, error)) return false;
+  return handOff(*this, error);
+#else
+  (void)src;
+  (void)fmt;
+  (void)srResult;
+  (void)error;
+  return false;
+#endif
+}
+
+#if defined(FG_PLUGIN_VDLSSG)
+bool runBridgeUpscale(NgxSession::Impl& s, void* shared, const ColorFormat& format,
+                      GenerateResult& srResult, std::string& error) {
+  // sr_order 0 with the bridge: the picture the engine interpolates from has to be upscaled first,
+  // and both sessions live on this process's single device, so the frames never leave the GPU.
+  //
+  //   convert -> sr.uploadFromColour (colour texture -> SR input)
+  //   sr.evaluate(no planes)  -- reads the SR input, writes the SR output
+  //   borrow -> the engine's colour texture becomes the SR output itself, so the pass that follows
+  //             interpolates the upscaled picture in place
+  //
+  // The colour texture is only swapped to the SR output *after* the last use of its own resource;
+  // swapping first would leave recordSrInputToColor() copying from the borrowed texture into itself.
+  (void)shared;
+  if (!s.srSession->sharesDevice()) {
+    // Separate devices: nothing can be shared, so this path would need a host round trip. It is not
+    // reachable from the plugin (the frame generator always publishes its device first) and is
+    // refused rather than silently doing nothing.
+    error = "vdlssg: super resolution needs the frame generator's device to hand over frames "
+            "without a copy";
+    return false;
+  }
+  s.gpu->recordConvertInput(0);
+  if (!s.gpu->endAndWait(error)) return false;
+  if (!s.gpu->begin(error)) return false;
+  s.gpu->recordSrInputToColor();
+  if (!s.gpu->endAndWait(error)) return false;
+  if (!s.srSession->evaluate(PlaneView{}, nullptr, s.srStreamId, false, format, srResult, error)) {
+    return false;
+  }
+  // The SR pass ends with its output in a sampled state and the engine's queue is a different one,
+  // so the copy order is: SR program has finished (evaluate waits its fence), now the engine takes
+  // the output over as its colour texture.
+  s.gpu->borrowSrOutput(s.srSession->outputTexture());
+  return true;
+}
+#endif
+
 bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const PlaneView* prevMv,
                           const PlaneView* curMv, uint64_t streamId, int64_t pairIndex,
                           uint32_t multiFrameCount, uint32_t multiFrameIndex,
@@ -1783,7 +2104,7 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   if (s.camera >= 2) {
     const auto refit = [&s](const PlaneView* mv, float dst[6]) {
       for (int i = 0; i < 6; ++i) dst[i] = 0.0f;
-      if (mv) fitGlobalAffine(*mv, s.width, s.height, dst);
+      if (mv) fitGlobalAffineLocal(*mv, s.width, s.height, dst);
     };
     refit(prevMv, s.affinePrev);
     refit(curMv, s.affineCur);
@@ -1805,18 +2126,83 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   double uploadMs = 0.0;
   double readbackMs = 0.0;
 
+  // sr_order 0: the engine works at the target size, so each picture the filter hands in has to be
+  // reconstructed through DLSS SR first. Both are finished frames, so no motion field goes with
+  // them and the runtime keeps its zero-motion plane -- the camera metadata above still describes
+  // the pair, and the SR history follows the same stream id the frame caches do.
+  //
+  // field is uploaded with the same two copies, because the SR evaluation and this pass share it.
+  // The SR session is not compiled into the other engines (see FG_PLUGIN_VDLSSG).
+#if defined(FG_PLUGIN_VDLSSG)
+  const bool upscaling = s.srSession != nullptr;
+#else
+  const bool upscaling = false;
+#endif
+  // `fromPlanes` copies the caller's planes in first; otherwise the frame is already in this
+  // session's colour texture and only has to be handed to the SR side. Either way the SR result ends
+  // up in this session's colour texture, ready for the pass that follows. An empty result means no
+  // upscale ran.
+  // `resetSr` restarts the super resolution history on this evaluation; the caller decides from the
+  // frame generator's own reset rule so both sides forget the past at the same frame.
+  const auto stageUpscale = [&s, &format, &error, upscaling](const PlaneView& src, bool fromPlanes,
+                                                            const PlaneView* mv,
+                                                            GenerateResult& srResult,
+                                                            bool resetSr) {
+    if (upscaling) {
+      // The picture enters through the SR session. There are two shapes, decided by the caller, not
+      // by this session's sizes: sr_order 0 (the plugin's path) runs the engine at the target, so
+      // every frame it is handed still has to be reconstructed by DLSS SR before it can be used,
+      // and the filter hands the *clip* frames -- smaller than this session's colour texture. That
+      // is why the planes are uploaded rather than copied out of the colour texture.
+#if defined(FG_PLUGIN_VDLSSG)
+      if (src.data[0] && !s.srSession->upload(src, mv, format, error)) return false;
+#endif
+      if (!s.upscale(PlaneView{}, format, srResult, resetSr, error)) return false;
+    }
+    if (!fromPlanes) {
+      // The frame is already in this session's colour texture: it was upscaled on the way in, or
+      // another slot of the same pair left both textures ready.
+      return true;
+    }
+    // `src` is the caller's own frame, so its size is not necessarily this session's: sr_order 0
+    // runs the engine at the target while the filter still hands clip-sized planes. Walk the source
+    // with its own geometry (srcWidth/srcHeight) and write the destination at this session's size --
+    // reading a 640-wide picture as 1280 wide is what ran off the end of the buffer.
+    return uploadColor(*s.gpu, src, s.width, s.height, format, error, nullptr, s.srcWidth,
+                       s.srcHeight);
+  };
+
   double spent = 0.0;
   double gpuSpent = 0.0;
   double copySpent = 0.0;
+  // True when the current frame's upscale for this pair is already in the SR output texture and in
+  // this session's colour texture; another slot of the same pair reuses both.
+  bool upReady = false;
+  // The SR evaluations of this call, so the numbers they produced join this call's totals instead of
+  // being reported as engine time.
+  GenerateResult upResult{};
+  double srSpent = 0.0;
+  double srGpuSpent = 0.0;
+  // sr_order 0 hands SR the picture the frame generator is about to interpolate from, so its history
+  // is only meaningful while that picture is the same chain of frames. A pair the engine starts over
+  // (a new clip, a seek, or any pair that is not the immediate successor of the last one) starts the
+  // SR history over as well; dropping it mid-chain is what produced the first NVSDK_NGX_Result_Fail.
+  const bool srReset = !nextPair && !samePair;
+
   if (!samePair) {
-    // Pass 1: previous frame. It resets the temporal history; its output is thrown away.
+    // Pass 1: previous frame. It resets the temporal history; its output is thrown away. Its picture
+    // is upscaled here too when this is not the pair that pass 2 just left behind (`nextPair`).
     if (!nextPair) {
       const auto t = clockNow();
-      if (!uploadColor(*s.gpu, prev, s.width, s.height, format, error)) return false;
+      GenerateResult upPrev{};
+      if (!stageUpscale(prev, true, prevMv, upPrev, srReset)) return false;
       uploadMs += sinceMs(t);
+      srSpent += upPrev.evaluateMs;
+      srGpuSpent += upPrev.gpuMs;
       // Same reuse rule as the colour texture: the previous pair's pass 2 left its current frame's
-      // motion field in the texture, and that frame is this pair's previous frame.
-      if (prevMv) {
+      // motion field in the texture, and that frame is this pair's previous frame. With SR on it was
+      // handed over with the colour above.
+      if (prevMv && !upscaling) {
         const auto m = clockNow();
         if (!uploadMotion(*s.gpu, *prevMv, error)) return false;
         uploadMs += sinceMs(m);
@@ -1829,15 +2215,29 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     gpuSpent += s.gpu->timings().totalMs;
     copySpent += s.gpu->timings().copyMs;
 
+    // The current frame. With SR on it is already in the colour texture from the shared-texture
+    // host; otherwise it has to be uploaded.
     const auto t = clockNow();
-    if (!uploadColor(*s.gpu, cur, s.width, s.height, format, error)) return false;
+    if (!stageUpscale(cur, true, curMv, upResult, srReset)) return false;
     uploadMs += sinceMs(t);
+    srGpuSpent += upResult.gpuMs;
+    srSpent += upResult.evaluateMs;
     s.pairSeeded = false;
+  } else if (upscaling && !upReady) {
+    // Another slot of a pair whose upscale was lost with the earlier call: the SR history already
+    // holds the previous picture, so redo it from the engine's own copy rather than interpolate
+    // between a picture and its copy.
+    const auto t = clockNow();
+    if (!stageUpscale(cur, false, curMv, upResult, srReset)) return false;
+    upReady = true;
+    uploadMs += sinceMs(t);
+    srGpuSpent += upResult.gpuMs;
+    srSpent += upResult.evaluateMs;
   }
 
   // Pass 2: current frame, whose interpolation result is what we read back. Another slot of the
   // same pair finds both the colour and the motion texture already holding this frame.
-  const bool uploadCurMv = curMv && !samePair;
+  const bool uploadCurMv = curMv && !samePair && !upscaling;
   if (uploadCurMv) {
     const auto m = clockNow();
     if (!uploadMotion(*s.gpu, *curMv, error)) return false;
@@ -1865,6 +2265,10 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   result.uploadMs = uploadMs;
   result.gpuMs = gpuSpent;
   result.copyMs = copySpent;
+  // Super resolution runs on its own device, so its cost is reported apart from the engine's: summed
+  // into evaluateMs it would look like the frame generator got slower.
+  result.srMs = srSpent;
+  result.srGpuMs = srGpuSpent;
   if (result.suppressed) {
     result.wallMs = sinceMs(wallStart);
     return true;
@@ -1907,22 +2311,70 @@ bool NgxSession::generateTextures(void* prev, void* cur, uint64_t streamId, int6
     s.lastPairIndex = -1;
     s.seededPairIndex = -1;
   }
+  // Two things constrain this path once super resolution is on: the bridge writes the host's
+  // textures straight into the engine's colour texture, so the clip and the engine must agree on a
+  // size, and the SR session must take exactly that same picture. Keeping the clip at the target
+  // size (sr_order 0) satisfies both; the engine's colour texture is then filled by the SR pass
+  // rather than by the bridge's convert.
+#if defined(FG_PLUGIN_VDLSSG)
+  if (s.srSession && (s.srSession->inWidth() != s.width || s.srSession->inHeight() != s.height)) {
+    // sr_order 0 must upscale the very picture the engine interpolates, so the SR session works at
+    // the clip's size; a mismatch means the SR target was set up for a different clip.
+    error = "vdlssg: sr source size does not match the clip size";
+    return false;
+  }
+#endif
   if (!s.gpu->enableSharedTextures(format, error)) return false;
   if (!s.gpu->openSharedInput(prev, 0, error)) return false;
   if (!s.gpu->openSharedInput(cur, 1, error)) return false;
   if (!s.gpu->openSharedOutput(out, error)) return false;
 
   const auto wallStart = std::chrono::steady_clock::now();
-  // Pass 1: previous frame into colour, reset the temporal history. Pass 2: current frame and the
-  // requested intermediate index. The texture bridge skips PlaneView and the readback entirely.
-  if (!s.gpu->begin(error)) return false;
-  s.gpu->recordConvertInput(0);
-  if (!s.gpu->endAndWait(error)) return false;
-  if (!s.runPass(true, false, false, false, 1, 1, nullptr, error)) return false;
+  const auto clockNow = [] { return std::chrono::steady_clock::now(); };
+  const auto sinceMs = [](std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+  };
+  double convCurMs = 0.0;
+  // SR work is timed apart from the engine passes: it runs on its own device and would otherwise be
+  // charged to the generator in the reported numbers.
+  double srMs = 0.0;
+  double srGpuMs = 0.0;
+  double seedMs = 0.0;
+#if defined(FG_PLUGIN_VDLSSG)
+  if (s.srSession) {
+    // sr_order 0 with the bridge: the previous frame has to be upscaled before the seed pass and
+    // the current one before the interpolation pass.
+    const auto tSrPrev = wallStart;
+    GenerateResult srResult;
+    if (!runBridgeUpscale(s, prev, format, srResult, error)) return false;
+    srMs += srResult.evaluateMs;
+    srGpuMs += srResult.gpuMs;
+    if (!s.runPass(true, false, false, false, 1, 1, nullptr, error)) return false;
+    seedMs = sinceMs(tSrPrev);
 
-  if (!s.gpu->begin(error)) return false;
-  s.gpu->recordConvertInput(1);
-  if (!s.gpu->endAndWait(error)) return false;
+    const auto tSrCur = clockNow();
+    srResult = GenerateResult{};
+    if (!runBridgeUpscale(s, cur, format, srResult, error)) return false;
+    srMs += srResult.evaluateMs;
+    srGpuMs += srResult.gpuMs;
+    convCurMs = sinceMs(tSrCur);
+  } else
+#endif
+  {
+    // Pass 1: previous frame into colour, reset the temporal history. Pass 2: current frame and the
+    // requested intermediate index. The texture bridge skips PlaneView and the readback entirely.
+    if (!s.gpu->begin(error)) return false;
+    s.gpu->recordConvertInput(0);
+    if (!s.gpu->endAndWait(error)) return false;
+    if (!s.runPass(true, false, false, false, 1, 1, nullptr, error)) return false;
+
+    if (!s.gpu->begin(error)) return false;
+    s.gpu->recordConvertInput(1);
+    if (!s.gpu->endAndWait(error)) return false;
+  }
+  // Both inputs are on the GPU now. The cut check only matters for the pass that follows, so it runs
+  // whichever way the colour texture was filled.
   if (!s.runPass(false, true, false, false, multiFrameCount, multiFrameIndex, nullptr, error, true)) {
     return false;
   }
@@ -1935,6 +2387,8 @@ bool NgxSession::generateTextures(void* prev, void* cur, uint64_t streamId, int6
   result.wallMs = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - wallStart)
                       .count();
+  result.srMs = srMs;
+  result.srGpuMs = srGpuMs;
   return true;
 }
 
@@ -1979,6 +2433,18 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
     s.lastPairIndex = -1;
     s.seededPairIndex = -1;
   }
+  // The zero-copy bridge writes the host's textures straight into the engine's colour texture, which
+  // only works while both are the same size. sr_order 0 keeps the clip at the target size, so the
+  // bridge still applies; the engine's colour texture is then filled by the SR pass rather than by
+  // the bridge's convert, and the shares are only opened here.
+#if defined(FG_PLUGIN_VDLSSG)
+  if (s.srSession && (s.srSession->inWidth() != s.width || s.srSession->inHeight() != s.height)) {
+    // sr_order 0 must upscale the very picture the engine interpolates, so the SR session works at
+    // the clip's size; a mismatch means the SR target was set up for a different clip.
+    error = "vdlssg: sr source size does not match the clip size";
+    return false;
+  }
+#endif
   if (!s.gpu->enableSharedTextures(format, error)) return false;
   if (!s.gpu->openSharedInput(prev, 0, error)) return false;
   if (!s.gpu->openSharedInput(cur, 1, error)) return false;
@@ -2016,6 +2482,8 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   };
   double convPrevMs = 0.0, seedMs = 0.0, convCurMs = 0.0, evalMs = 0.0;
   double recMs = 0.0, waitMs = 0.0, gpuEvalMs = 0.0, gpuTotalMs = 0.0;
+  double srTotalMs = 0.0;
+  GenerateResult srResult;
 
   const auto wallStart = std::chrono::steady_clock::now();
   // The seed is only needed when the history does not already end with this pair's prev: after the
@@ -2024,9 +2492,21 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   const bool needSeed = !(s.pairSeeded && s.lastPairIndex + 1 == pairIndex);
   if (needSeed) {
     const auto tConvPrev = clockNow();
+#if defined(FG_PLUGIN_VDLSSG)
+    if (s.srSession) {
+      srResult = GenerateResult{};
+      if (!runBridgeUpscale(s, prev, format, srResult, error)) return false;
+      srTotalMs += srResult.evaluateMs;
+    } else {
+      if (!s.gpu->begin(error)) return false;
+      s.gpu->recordConvertInput(0);
+      if (!s.gpu->endAndWait(error)) return false;
+    }
+#else
     if (!s.gpu->begin(error)) return false;
     s.gpu->recordConvertInput(0);
     if (!s.gpu->endAndWait(error)) return false;
+#endif
     convPrevMs = sinceMs(tConvPrev);
     const auto tSeed = clockNow();
     if (!s.runPass(true, false, false, false, 1, 1, nullptr, error)) return false;
@@ -2034,12 +2514,25 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   }
 
   const auto tConvCur = clockNow();
+#if defined(FG_PLUGIN_VDLSSG)
+  if (s.srSession) {
+    srResult = GenerateResult{};
+    if (!runBridgeUpscale(s, cur, format, srResult, error)) return false;
+    srTotalMs += srResult.evaluateMs;
+  } else {
+    if (!s.gpu->begin(error)) return false;
+    s.gpu->recordConvertInput(1);
+    if (!s.gpu->endAndWait(error)) return false;
+  }
+#else
   if (!s.gpu->begin(error)) return false;
   s.gpu->recordConvertInput(1);
   if (!s.gpu->endAndWait(error)) return false;
+#endif
   convCurMs = sinceMs(tConvCur);
-  // Both inputs are on the GPU now: measure how far apart they are. A cut pair must not be
-  // interpolated, or every generated frame blends two different shots.
+  // Both inputs are on the GPU now: the engine interpolates between the two current frames, so it
+  // has to know how far apart they are. A cut pair must not be interpolated, or every generated
+  // frame blends two different shots.
   double cutMean = 0.0;
   if (s.gpu->begin(error)) {
     s.gpu->recordLumaDiff();
@@ -2069,9 +2562,10 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   evalMs = sinceMs(tEval);
   if (trace) {
     std::fprintf(stderr,
-                 "[vdlssg] multi timing n=%u conv_prev=%.2f seed=%.2f conv_cur=%.2f eval=%.2f "
+                 "[vdlssg] multi timing n=%u conv_prev=%.2f sr=%.2f seed=%.2f conv_cur=%.2f "
+                 "eval=%.2f "
                  "(%0.2f/eval) rec=%.2f wait=%.2f gpu_eval=%.2f gpu_total=%.2f total=%.2f\n",
-                 outCount, convPrevMs, seedMs, convCurMs, evalMs,
+                 outCount, convPrevMs, srTotalMs, seedMs, convCurMs, evalMs,
                  outCount ? evalMs / outCount : 0.0, recMs, waitMs, gpuEvalMs, gpuTotalMs,
                  sinceMs(wallStart));
   }
@@ -2102,6 +2596,7 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   // 只统计 evaluate pass，reset / 输入转换 pass 不计；除以 outCount 即单帧值。
   result.evaluateMs = gpuEvalMs;
   result.gpuMs = gpuTotalMs;
+  result.srMs = srTotalMs;
   return true;
 }
 

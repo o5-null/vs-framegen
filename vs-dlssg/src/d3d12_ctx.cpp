@@ -1,4 +1,4 @@
-#include "d3d12_ctx.h"
+﻿#include "d3d12_ctx.h"
 
 #include <d3dcompiler.h>
 #include <d3d12sdklayers.h>
@@ -162,6 +162,37 @@ void main(uint3 id : SV_DispatchThreadID) {
     uv |= quant(chromaOff + cr * chromaScale) << (i * 16 + 8);
   }
   Dst[(W * H / 4) + cy * (CW / 2) + bx] = uv;
+}
+)";
+
+// Bilinear resample between two same-format colour textures. It is the fallback bridge when a
+// texture must change size and no smarter filter is at hand: preparing the SR input when the
+// source is larger than the SR render size, and pushing the engine's frame-sized result into a
+// different output size. Sampling is done in texel space with half-texel centring, so an integer
+// 2x upscale reproduces a plain box/bilinear interpolation and a 1:1 copy is exact.
+const char* kResampleShader = R"(
+cbuffer Params : register(b0) {
+  uint SW, SH, DW, DH;
+};
+
+Texture2D<float4> Src : register(t0);
+RWTexture2D<float4> Dst : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= DW || id.y >= DH) return;
+  // Destination texel centre in source texel units, then its two neighbours and the weight.
+  float2 pos = (float2(id.xy) + 0.5) * float2(SW, SH) / float2(DW, DH) - 0.5;
+  // Clamp the fetch positions to the edge: a border texel then simply repeats itself.
+  int2 p0 = (int2)floor(pos);
+  int2 c0 = clamp(p0, int2(0, 0), int2(SW - 1, SH - 1));
+  int2 c1 = clamp(p0 + 1, int2(0, 0), int2(SW - 1, SH - 1));
+  float2 f = saturate(pos - floor(pos));
+  float4 a = Src.Load(int3(c0, 0));
+  float4 b = Src.Load(int3(c1.x, c0.y, 0));
+  float4 c = Src.Load(int3(c0.x, c1.y, 0));
+  float4 d = Src.Load(int3(c1, 0));
+  Dst[id.xy] = lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 )";
 
@@ -331,7 +362,8 @@ std::string hr(const char* stage, HRESULT r) {
 }  // namespace
 
 bool Gpu::init(IDXGIAdapter1* adapter, uint32_t width, uint32_t height, uint32_t motionWidth,
-               uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error) {
+               uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error,
+               D3D12_COMMAND_LIST_TYPE listType) {
   width_ = width;
   height_ = height;
   // DLSS-G wants RGBA16F; XeSS-FG accepts only 8-bit or 10-bit UNORM back buffers.
@@ -341,18 +373,39 @@ bool Gpu::init(IDXGIAdapter1* adapter, uint32_t width, uint32_t height, uint32_t
   motionWidth_ = motionWidth;
   motionHeight_ = motionHeight;
   if (!createDevice(adapter, error)) return false;
+  return initAfterDevice(listType, error);
+}
 
+bool Gpu::initShared(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t motionWidth,
+                     uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error,
+                     D3D12_COMMAND_LIST_TYPE listType) {
+  if (!device) {
+    error = "shared Gpu needs a device";
+    return false;
+  }
+  width_ = width;
+  height_ = height;
+  colorFormat_ = colorFormat;
+  motionWidth_ = motionWidth;
+  motionHeight_ = motionHeight;
+  // Only the device is borrowed; the reference keeps it alive for this Gpu's lifetime, so an SR
+  // session that outlives (or precedes) the frame generator still owns a device NGX can follow.
+  device_ = device;
+  return initAfterDevice(listType, error);
+}
+
+bool Gpu::initAfterDevice(D3D12_COMMAND_LIST_TYPE listType, std::string& error) {
   D3D12_COMMAND_QUEUE_DESC qd{};
-  qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  qd.Type = listType;
   if (FAILED(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) {
     error = "CreateCommandQueue failed";
     return false;
   }
-  if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator_)))) {
+  if (FAILED(device_->CreateCommandAllocator(listType, IID_PPV_ARGS(&allocator_)))) {
     error = "CreateCommandAllocator failed";
     return false;
   }
-  if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.Get(), nullptr,
+  if (FAILED(device_->CreateCommandList(0, listType, allocator_.Get(), nullptr,
                                         IID_PPV_ARGS(&list_)))) {
     error = "CreateCommandList failed";
     return false;
@@ -759,6 +812,474 @@ void Gpu::setYuvColor(const fg::ColorFormat& format) {
   yuvParams_.maxValue = float(q.maxValue);
 }
 
+bool Gpu::createResample(std::string& error) {
+  if (resamplePso_) return true;
+
+  D3D12_DESCRIPTOR_RANGE ranges[2]{};
+  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  ranges[0].NumDescriptors = 1;
+  ranges[0].BaseShaderRegister = 0;
+  ranges[0].OffsetInDescriptorsFromTableStart = 0;
+  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+  ranges[1].NumDescriptors = 1;
+  ranges[1].BaseShaderRegister = 0;
+  ranges[1].OffsetInDescriptorsFromTableStart = 0;
+
+  D3D12_ROOT_PARAMETER rp[3]{};
+  rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  rp[0].DescriptorTable.NumDescriptorRanges = 1;
+  rp[0].DescriptorTable.pDescriptorRanges = &ranges[0];
+  rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  rp[1].DescriptorTable.NumDescriptorRanges = 1;
+  rp[1].DescriptorTable.pDescriptorRanges = &ranges[1];
+  rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  rp[2].Constants.ShaderRegister = 0;
+  rp[2].Constants.Num32BitValues = 4;
+
+  D3D12_ROOT_SIGNATURE_DESC rd{};
+  rd.NumParameters = 3;
+  rd.pParameters = rp;
+  ComPtr<ID3DBlob> sig;
+  ComPtr<ID3DBlob> sigError;
+  HRESULT r = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigError);
+  if (FAILED(r)) {
+    error = sigError ? std::string(static_cast<const char*>(sigError->GetBufferPointer()))
+                     : hr("SerializeRootSignature (resample)", r);
+    return false;
+  }
+  r = device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                   IID_PPV_ARGS(&resampleRoot_));
+  if (FAILED(r)) {
+    error = hr("CreateRootSignature (resample)", r);
+    return false;
+  }
+
+  ComPtr<ID3DBlob> cs;
+  ComPtr<ID3DBlob> csError;
+  r = D3DCompile(kResampleShader, std::strlen(kResampleShader), "resample.hlsl", nullptr, nullptr,
+                 "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &csError);
+  if (FAILED(r)) {
+    error = csError ? std::string(static_cast<const char*>(csError->GetBufferPointer()))
+                    : hr("D3DCompile (resample)", r);
+    return false;
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+  pd.pRootSignature = resampleRoot_.Get();
+  pd.CS.pShaderBytecode = cs->GetBufferPointer();
+  pd.CS.BytecodeLength = cs->GetBufferSize();
+  r = device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&resamplePso_));
+  if (FAILED(r)) {
+    error = hr("CreateComputePipelineState (resample)", r);
+    return false;
+  }
+
+  D3D12_DESCRIPTOR_HEAP_DESC hd{};
+  hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  hd.NumDescriptors = 2;
+  hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+  r = device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&resampleHeap_));
+  if (FAILED(r)) {
+    error = hr("CreateDescriptorHeap (resample)", r);
+    return false;
+  }
+  return true;
+}
+
+bool Gpu::enableResample(std::string& error) { return createResample(error); }
+
+void Gpu::recordResample(ID3D12Resource* src, D3D12_RESOURCE_STATES& srcState, uint32_t srcWidth,
+                         uint32_t srcHeight, ID3D12Resource* dst,
+                         D3D12_RESOURCE_STATES& dstState, uint32_t dstWidth, uint32_t dstHeight) {
+  if (!resamplePso_ || !src || !dst) return;
+  transition(src, srcState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+  const UINT stride = device_->GetDescriptorHandleIncrementSize(
+      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu = resampleHeap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu = resampleHeap_->GetGPUDescriptorHandleForHeapStart();
+
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+  sd.Format = colorFormat_;
+  sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.Texture2D.MipLevels = 1;
+  device_->CreateShaderResourceView(src, &sd, cpu);
+
+  D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+  ud.Format = colorFormat_;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device_->CreateUnorderedAccessView(dst, nullptr, &ud, {cpu.ptr + stride});
+
+  const ResampleParams p{srcWidth, srcHeight, dstWidth, dstHeight};
+  resampleParams_ = p;
+
+  list_->SetPipelineState(resamplePso_.Get());
+  list_->SetComputeRootSignature(resampleRoot_.Get());
+  ID3D12DescriptorHeap* heaps[] = {resampleHeap_.Get()};
+  list_->SetDescriptorHeaps(1, heaps);
+  list_->SetComputeRootDescriptorTable(0, gpu);
+  list_->SetComputeRootDescriptorTable(1, {gpu.ptr + stride});
+  list_->SetComputeRoot32BitConstants(2, 4, &resampleParams_, 0);
+  // One thread per destination texel, in 8x8 tiles.
+  list_->Dispatch((dstWidth + 7) / 8, (dstHeight + 7) / 8, 1);
+
+  // The shader read the source and wrote the destination: both are now in the states above, and the
+  // callers decide what to do next. A UAV barrier keeps the write visible to whatever follows.
+  D3D12_RESOURCE_BARRIER ub{};
+  ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  ub.UAV.pResource = dst;
+  list_->ResourceBarrier(1, &ub);
+}
+
+bool Gpu::enableSuperResolution(uint32_t inWidth, uint32_t inHeight, uint32_t outWidth,
+                                uint32_t outHeight, std::string& error) {
+  if (srIn_) {
+    if (inWidth == srInWidth_ && inHeight == srInHeight_ && outWidth == srOutWidth_ &&
+        outHeight == srOutHeight_) {
+      return true;
+    }
+    error = "super resolution targets are fixed for the GPU session lifetime";
+    return false;
+  }
+  srInWidth_ = inWidth;
+  srInHeight_ = inHeight;
+  srOutWidth_ = outWidth;
+  srOutHeight_ = outHeight;
+
+  const auto dh = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+
+  // The planes are created in the state DLSS samples them in, so the session never has to move
+  // them: an upload leaves the copy destination state behind, and a later transition out of it is
+  // what the runtime rejects.
+  D3D12_RESOURCE_DESC tex{};
+  tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  tex.Width = inWidth;
+  tex.Height = inHeight;
+  tex.DepthOrArraySize = 1;
+  tex.MipLevels = 1;
+  tex.Format = colorFormat_;
+  tex.SampleDesc.Count = 1;
+  tex.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  tex.Flags = D3D12_RESOURCE_FLAG_NONE;
+  HRESULT r;
+  if (!srCreateTexture(tex, "sr colour input", srIn_, error)) return false;
+  if (!createUpload(tex, srInUpload_, srInFootprint_, srInUploadBytes_, "sr input", error)) {
+    return false;
+  }
+
+  // Depth and motion stay at the render size: DLSS SR expects them next to the colour input, not
+  // at the size it upscales to. Motion vectors are in render pixels, which MVScale reports.
+  D3D12_RESOURCE_DESC inDesc = tex;
+  inDesc.Format = kDepthFormat;
+  if (!srCreateTexture(inDesc, "sr depth", srDepth_, error)) return false;
+  if (!createUpload(inDesc, srDepthUpload_, srDepthFootprint_, srDepthUploadBytes_, "sr depth",
+                    error)) {
+    return false;
+  }
+  inDesc.Format = kMotionFormat;
+  if (!srCreateTexture(inDesc, "sr motion", srMotion_, error)) return false;
+  if (!createUpload(inDesc, srMotionUpload_, srMotionFootprint_, srMotionUploadBytes_, "sr motion",
+                    error)) {
+    return false;
+  }
+
+  // The upscaled frame: RGBA16F with a UAV so the runtime writes it, and a readback buffer sized
+  // for its own copyable footprint (the frame-sized one does not fit an arbitrary output size).
+  D3D12_RESOURCE_DESC outDesc = tex;
+  outDesc.Width = outWidth;
+  outDesc.Height = outHeight;
+  outDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  if (!srCreateTexture(outDesc, "sr output", srOut_, error)) return false;
+  UINT rows = 0;
+  UINT64 rowSize = 0;
+  device_->GetCopyableFootprints(&outDesc, 0, 1, 0, &srOutFootprint_, &rows, &rowSize,
+                                 &srReadbackBytes_);
+  if (rows != outDesc.Height) {
+    error = "GetCopyableFootprints returned an invalid sr output footprint";
+    return false;
+  }
+  D3D12_RESOURCE_DESC rb{};
+  rb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rb.Width = srReadbackBytes_;
+  rb.Height = 1;
+  rb.DepthOrArraySize = 1;
+  rb.MipLevels = 1;
+  rb.SampleDesc.Count = 1;
+  rb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  const auto rh = heapProps(D3D12_HEAP_TYPE_READBACK);
+  r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &rb,
+                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                       IID_PPV_ARGS(&srReadback_));
+  if (FAILED(r)) {
+    error = hr("CreateCommittedResource (sr readback)", r);
+    return false;
+  }
+  return createResample(error);
+}
+
+bool Gpu::srCreateTexture(const D3D12_RESOURCE_DESC& desc, const char* label,
+                          ComPtr<ID3D12Resource>& out, std::string& error) {
+  // Measured on this machine: an SR plane allocated from a plain (unshared) heap makes every
+  // evaluate fail with NvAPI_D3D12_LaunchCuKernelChain status -1, while the same picture, sizes and
+  // passes succeed when the planes sit in SHARED heaps -- which is what the standalone probe
+  // (test/probe/srprobe.cpp, test/probe/t5.cpp) always used. NGX opens its inputs to register them
+  // with the CUDA interop path, and a committed resource that was never shared cannot be opened.
+  const auto dh = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+  HRESULT r = device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_SHARED, &desc,
+                                               D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                               IID_PPV_ARGS(&out));
+  if (FAILED(r)) {
+    error = hr((std::string("CreateCommittedResource (") + label + ", shared)").c_str(), r);
+    return false;
+  }
+  return true;
+}
+
+void Gpu::recordSrConstantInputs() {
+  if (!srIn_) return;
+  // Depth 0.5 everywhere (a plane at the middle of the frustum) and zero motion: the same neutral
+  // field fillConstantInputs writes for the frame-sized pair, only once because nothing overwrites
+  // these textures.
+  {
+    const uint32_t pitch = srDepthFootprint_.Footprint.RowPitch;
+    void* mapped = nullptr;
+    if (FAILED(srDepthUpload_->Map(0, nullptr, &mapped))) return;
+    auto* row = reinterpret_cast<float*>(mapped);
+    for (uint32_t x = 0; x < srInWidth_; ++x) row[x] = 0.5f;
+    for (uint32_t y = 1; y < srInHeight_; ++y) {
+      std::memcpy(reinterpret_cast<uint8_t*>(mapped) + size_t(y) * pitch, row,
+                  size_t(srInWidth_) * sizeof(float));
+    }
+    srDepthUpload_->Unmap(0, nullptr);
+  }
+  {
+    void* mapped = nullptr;
+    if (FAILED(srMotionUpload_->Map(0, nullptr, &mapped))) return;
+    std::memset(mapped, 0, size_t(srMotionFootprint_.Footprint.RowPitch) * srInHeight_);
+    srMotionUpload_->Unmap(0, nullptr);
+  }
+  copyUploadToTexture(srDepthUpload_.Get(), srDepthFootprint_, srDepth_.Get(), srDepthState_);
+  copyUploadToTexture(srMotionUpload_.Get(), srMotionFootprint_, srMotion_.Get(), srMotionState_);
+  srConstantInputsCopied_ = true;
+}
+
+uint8_t* Gpu::mapSrDepth(std::string& error) {
+  void* mapped = nullptr;
+  const HRESULT r = srDepthUpload_->Map(0, nullptr, &mapped);
+  if (FAILED(r)) {
+    error = hr("sr depth Map", r);
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(mapped);
+}
+
+void Gpu::unmapSrDepth() { srDepthUpload_->Unmap(0, nullptr); }
+
+uint8_t* Gpu::mapSrMotion(std::string& error) {
+  void* mapped = nullptr;
+  const HRESULT r = srMotionUpload_->Map(0, nullptr, &mapped);
+  if (FAILED(r)) {
+    error = hr("sr motion Map", r);
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(mapped);
+}
+
+void Gpu::unmapSrMotion() { srMotionUpload_->Unmap(0, nullptr); }
+
+void Gpu::recordSrInputsFromUploads() {
+  if (!srIn_) return;
+  copyUploadToTexture(srDepthUpload_.Get(), srDepthFootprint_, srDepth_.Get(), srDepthState_);
+  copyUploadToTexture(srMotionUpload_.Get(), srMotionFootprint_, srMotion_.Get(), srMotionState_);
+  srConstantInputsCopied_ = true;
+}
+
+void Gpu::recordSrInputFromColor() {
+  if (!srIn_) return;
+  const uint32_t w = srInWidth_ < width_ ? srInWidth_ : width_;
+  const uint32_t h = srInHeight_ < height_ ? srInHeight_ : height_;
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = srIn_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = color_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  D3D12_BOX box{};
+  box.left = 0;
+  box.top = 0;
+  box.front = 0;
+  box.right = w;
+  box.bottom = h;
+  box.back = 1;
+
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  recordedSrWrite_ = D3D12_RESOURCE_STATE_COPY_DEST;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+}
+
+void Gpu::recordSrOutputToColor() {
+  if (!srOut_) return;
+  const uint32_t w = srOutWidth_ < width_ ? srOutWidth_ : width_;
+  const uint32_t h = srOutHeight_ < height_ ? srOutHeight_ : height_;
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = color_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = srOut_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  D3D12_BOX box{};
+  box.left = 0;
+  box.top = 0;
+  box.front = 0;
+  box.right = w;
+  box.bottom = h;
+  box.back = 1;
+
+  transition(srOut_.Get(), srOutState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_DEST);
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+}
+
+uint8_t* Gpu::mapSrIn(std::string& error) {
+  void* mapped = nullptr;
+  const HRESULT r = srInUpload_->Map(0, nullptr, &mapped);
+  if (FAILED(r)) {
+    error = hr("sr input Map", r);
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(mapped);
+}
+
+void Gpu::unmapSrIn() { srInUpload_->Unmap(0, nullptr); }
+
+const uint8_t* Gpu::mapSrReadback(std::string& error) {
+  void* mapped = nullptr;
+  const HRESULT r = srReadback_->Map(0, nullptr, &mapped);
+  if (FAILED(r)) {
+    error = hr("sr readback Map", r);
+    return nullptr;
+  }
+  return static_cast<const uint8_t*>(mapped);
+}
+
+void Gpu::unmapSrReadback() { srReadback_->Unmap(0, nullptr); }
+
+const uint8_t* Gpu::mapOutputReadback(std::string& error) {
+  return srOut_ ? mapSrReadback(error) : mapReadback(error);
+}
+
+void Gpu::unmapOutputReadback() {
+  if (srOut_) {
+    unmapSrReadback();
+  } else {
+    unmapReadback();
+  }
+}
+
+void Gpu::recordColorToPassColor() {
+  if (!srOut_) {
+    // Without super resolution the engine's colour texture already is the pass colour.
+    return;
+  }
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = srIn_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = color_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  D3D12_BOX box{};
+  box.left = 0;
+  box.top = 0;
+  box.front = 0;
+  box.right = width_;
+  box.bottom = height_;
+  box.back = 1;
+
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  recordedSrWrite_ = D3D12_RESOURCE_STATE_COPY_DEST;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+
+  // The engine's output is at the source size, so stretch it to the SR target instead of leaving
+  // the corners of the target untouched.
+  recordResample(srIn_.Get(), srInState_, width_, height_, srOut_.Get(), srOutState_, srOutWidth_,
+                 srOutHeight_);
+}
+
+void Gpu::recordSrInputToColor() {
+  if (!srOut_) return;
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = srIn_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = color_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  D3D12_BOX box{};
+  box.left = 0;
+  box.top = 0;
+  box.front = 0;
+  box.right = width_;
+  box.bottom = height_;
+  box.back = 1;
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  recordedSrWrite_ = D3D12_RESOURCE_STATE_COPY_DEST;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+}
+
+// Same-device hand-off: the frame generator's device is the SR session's, so its colour texture is
+// the SR output resource itself. No copy is involved and a stale/duplicated `srOut_` cannot be
+// involved either: the caller drives the SR session's textures directly.
+void Gpu::borrowSrOutput(ID3D12Resource* texture) {
+  color_ = texture;
+  colorState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+}
+
+void Gpu::recordSrResultToColor() {
+  if (!srOut_) return;
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = color_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = srOut_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  // The SR target is what the following pass works at, so the whole output texture comes back.
+  D3D12_BOX box{};
+  box.left = 0;
+  box.top = 0;
+  box.front = 0;
+  box.right = srOutWidth_;
+  box.bottom = srOutHeight_;
+  box.back = 1;
+  transition(srOut_.Get(), srOutState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_DEST);
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+void Gpu::recordSrOutputProbe() {
+  if (!srOut_) return;
+  transition(srOut_.Get(), srOutState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = srReadback_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint = srOutFootprint_;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = srOut_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+}
+
 bool Gpu::enableSharedTextures(const fg::ColorFormat& format, std::string& error) {
   if (shareInPso_) {
     setSharedColor(format);
@@ -1004,9 +1525,15 @@ bool Gpu::openSharedOutput(void* handle, std::string& error) {
 
 void Gpu::recordConvertInput(int slot) {
   if (!shareInPso_ || slot < 0 || slot > 1 || !shareIn_[slot]) return;
+  // SR mode: the shared frame is converted into this pass's super resolution input, so for an SR
+  // session the frame family around it is never involved.
+  ID3D12Resource* colorTex = srIn_ ? srIn_.Get() : color_.Get();
+  D3D12_RESOURCE_STATES& colorTracked = srIn_ ? srInState_ : colorState_;
+  const uint32_t dstWidth = srIn_ ? srInWidth_ : width_;
+  const uint32_t dstHeight = srIn_ ? srInHeight_ : height_;
   transition(shareIn_[slot].Get(), shareInState_[slot],
              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition(colorTex, colorTracked, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
   ID3D12DescriptorHeap* heaps[] = {shareHeap_.Get()};
   list_->SetDescriptorHeaps(1, heaps);
@@ -1033,35 +1560,46 @@ void Gpu::recordConvertInput(int slot) {
   ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
   ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
   ud.Texture2D.MipSlice = 0;
-  device_->CreateUnorderedAccessView(color_.Get(), nullptr, &ud, h);
+  device_->CreateUnorderedAccessView(colorTex, nullptr, &ud, h);
+
+  ShareParams params = shareParams_;
+  params.width = dstWidth;
+  params.height = dstHeight;
+  params.chromaWidth = dstWidth / 2;
+  params.chromaHeight = dstHeight / 2;
 
   D3D12_GPU_DESCRIPTOR_HANDLE g = shareHeap_->GetGPUDescriptorHandleForHeapStart();
   list_->SetComputeRootDescriptorTable(0, g);
   g.ptr += 2 * inc;
   list_->SetComputeRootDescriptorTable(1, g);
-  list_->SetComputeRoot32BitConstants(2, 12, &shareParams_, 0);
-  list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+  list_->SetComputeRoot32BitConstants(2, 12, &params, 0);
+  list_->Dispatch((dstWidth + 7) / 8, (dstHeight + 7) / 8, 1);
 
   D3D12_RESOURCE_BARRIER barrier{};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.UAV.pResource = color_.Get();
+  barrier.UAV.pResource = colorTex;
   list_->ResourceBarrier(1, &barrier);
-  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(colorTex, colorTracked, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(shareIn_[slot].Get(), shareInState_[slot], D3D12_RESOURCE_STATE_COMMON);
 }
 
 void Gpu::recordConvertOutput() {
   if (!shareOutPso_ || !shareOut_) return;
+  // SR session: the upscaled frame is converted, and the shared frame holds the SR output size.
+  ID3D12Resource* srcTex = srOut_ ? srOut_.Get() : output_.Get();
+  D3D12_RESOURCE_STATES& srcState = srOut_ ? srOutState_ : outputState_;
+  const uint32_t frameWidth = srOut_ ? srOutWidth_ : width_;
+  const uint32_t frameHeight = srOut_ ? srOutHeight_ : height_;
   // YCbCr out: write the finished planes ourselves and copy them into the shared frame. The video
   // processor is not used at all here, so the filter's copy of the frame is all that is left.
   if (shareOutIsYuv_) {
     const bool tenBit = shareBits_ == 10;
-    const uint32_t cw = (width_ + 1) / 2;
-    const uint32_t ch = (height_ + 1) / 2;
+    const uint32_t cw = (frameWidth + 1) / 2;
+    const uint32_t ch = (frameHeight + 1) / 2;
     bool stale = !yuvOutY_ || !yuvOutUV_;
     if (!stale) {
       const D3D12_RESOURCE_DESC d = yuvOutY_->GetDesc();
-      stale = d.Width != width_ || d.Height != height_;
+      stale = d.Width != frameWidth || d.Height != frameHeight;
     }
     if (stale) {
       yuvOutY_.Reset();
@@ -1084,7 +1622,7 @@ void Gpu::recordConvertOutput() {
                                                 D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                 IID_PPV_ARGS(&out));
       };
-      HRESULT yr = make(width_, height_,
+      HRESULT yr = make(frameWidth, frameHeight,
                         tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM, yuvOutY_);
       HRESULT ur = yr;
       if (SUCCEEDED(yr)) {
@@ -1098,7 +1636,7 @@ void Gpu::recordConvertOutput() {
       }
     }
 
-    transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    transition(srcTex, srcState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(yuvOutY_.Get(), yuvOutYState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(yuvOutUV_.Get(), yuvOutUVState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -1115,7 +1653,7 @@ void Gpu::recordConvertOutput() {
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sd.Texture2D.MipLevels = 1;
-    device_->CreateShaderResourceView(output_.Get(), &sd, h);
+    device_->CreateShaderResourceView(srcTex, &sd, h);
     h.ptr += inc;
     D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
     ud.Format = tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
@@ -1221,7 +1759,7 @@ void Gpu::recordConvertOutput() {
   D3D12_RESOURCE_STATES& dstState = useLocal ? outLocalState_ : shareOutState_;
   const bool probe = std::getenv("VDLSSG_CONVPROBE") != nullptr;
   const auto t0 = std::chrono::steady_clock::now();
-  transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(srcTex, srcState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   transition(dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   const auto t1 = std::chrono::steady_clock::now();
 
@@ -1238,7 +1776,7 @@ void Gpu::recordConvertOutput() {
   sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   sd.Texture2D.MipLevels = 1;
-  device_->CreateShaderResourceView(output_.Get(), &sd, h);
+  device_->CreateShaderResourceView(srcTex, &sd, h);
   const auto t2 = std::chrono::steady_clock::now();
   h.ptr += 2 * inc;
   D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -1256,10 +1794,15 @@ void Gpu::recordConvertOutput() {
   g.ptr += 2 * inc;
   list_->SetComputeRootDescriptorTable(1, g);
   const auto c3 = std::chrono::steady_clock::now();
-  list_->SetComputeRoot32BitConstants(2, 12, &shareParams_, 0);
+  ShareParams outParams = shareParams_;
+  outParams.width = frameWidth;
+  outParams.height = frameHeight;
+  outParams.chromaWidth = frameWidth / 2;
+  outParams.chromaHeight = frameHeight / 2;
+  list_->SetComputeRoot32BitConstants(2, 12, &outParams, 0);
   const auto c1 = std::chrono::steady_clock::now();
   const auto t3a = c3;
-  list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+  list_->Dispatch((frameWidth + 7) / 8, (frameHeight + 7) / 8, 1);
   const auto t3a2 = std::chrono::steady_clock::now();
 
   D3D12_RESOURCE_BARRIER barrier{};
@@ -1606,6 +2149,14 @@ void Gpu::copyUploadToTexture(ID3D12Resource* upload,
 
 void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
   mark(0);
+  // The super resolution session evaluates on its own device: it samples the planes uploaded into
+  // srIn_/srDepth_/srMotion_ and writes srOut_, so none of the frame-sized leftovers below apply
+  // (an output transition into UNORDERED_ACCESS, or a global barrier after it, makes the runtime's
+  // kernel launch fail on the next evaluation).
+  if (superResolution()) {
+    mark(1);
+    return;
+  }
   // NGX keeps temporal history in resources this code never names; a global UAV barrier makes
   // the previous evaluation's writes visible to this one.
   D3D12_RESOURCE_BARRIER flush{};
@@ -1613,10 +2164,11 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
   flush.UAV.pResource = nullptr;
   list_->ResourceBarrier(1, &flush);
 
-  // Skipped when the previous pair left exactly this frame in the colour texture.
-  if (copyColor) {
-    copyUploadToTexture(colorUpload_.Get(), colorFootprint_, color_.Get(), colorState_);
-  }
+  // The colour texture is not re-uploaded here: every caller that wants it refreshed does that
+  // itself (recordUploadColor, or the super resolution pass that writes it), which keeps the
+  // upload inside the caller's own timing bracket.
+  (void)copyColor;
+
   // Depth is a constant 0.5 plane and motion defaults to all zero, both uploaded once at init: the
   // contents never change, and re-copying them cost 66 MB of traffic per generated 2160p frame.
   // A caller-supplied motion field does change every pass, and only then is copyMotion set.
@@ -1627,6 +2179,8 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
   } else if (copyMotion) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
   }
+  // Every evaluation wants both targets in UNORDERED_ACCESS; the tracked state makes this the first
+  // one a no-op, so the depth/motion planes above only land before the first evaluate of the pass.
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   // The real-frame target is written by the same evaluate, so it needs the same UAV state.
   transition(real_.Get(), realState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1634,6 +2188,10 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
 }
 
 void Gpu::recordEvaluated() { mark(2); }
+void Gpu::recordUploadColor() {
+  if (!colorUpload_) return;
+  copyUploadToTexture(colorUpload_.Get(), colorFootprint_, color_.Get(), colorState_);
+}
 
 void Gpu::recordOutputProbe() {
   if (!readback_ || !output_) return;

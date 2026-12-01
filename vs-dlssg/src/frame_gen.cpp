@@ -1,4 +1,4 @@
-// One source, one engine per DLL (see profiles.h): vdlssg.dll runs DLSS-G, vxessfg.dll runs
+﻿// One source, one engine per DLL (see profiles.h): vdlssg.dll runs DLSS-G, vxessfg.dll runs
 // XeSS-FG, and the CUDA / FidelityFX engines get their own DLLs the same way. Nothing in this
 // plugin picks an engine at runtime, so a package never carries a model it cannot run.
 //
@@ -74,6 +74,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                            "clip:vnode;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
                            "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
                            "log:int:opt;force8bit:int:opt;preset:data:opt;"
-                           "mode:int:opt;",
+                           "mode:int:opt;sr:data:opt;sr_order:int:opt;",
                            "clip:vnode;", frameGenCreate, nullptr, plugin);
 }

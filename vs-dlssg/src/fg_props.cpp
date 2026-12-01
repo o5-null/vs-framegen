@@ -1,12 +1,49 @@
-// Frame properties: reading the ones that decide a pair, and writing the ones the caller of this
+﻿// Frame properties: reading the ones that decide a pair, and writing the ones the caller of this
 // filter sees on an output frame. See fg_props.h.
 
 #include "fg_props.h"
 
 #include <cstddef>
 #include <cstring>
+#include <memory>
 
 namespace fg {
+
+// Nearest-neighbour copy of a whole frame, changing only its size. It is what an upscaled hold and
+// an upscaled repeat of a source frame need: the picture is a repeat, so there is nothing to
+// reconstruct, and the runtime has already seen it. Only the geometry differs, so the source
+// format is kept as it is.
+VSFrame* copyScaled(const VSAPI* vsapi, const VSFrame* src, int width, int height, VSCore* core) {
+  const VSVideoFormat* vfmt = vsapi->getVideoFrameFormat(src);
+  VSFrame* dst = vsapi->newVideoFrame(vfmt, width, height, src, core);
+  if (!dst) return nullptr;
+  const int bytesPerSample =
+      (vfmt->sampleType == stFloat && vfmt->bitsPerSample == 32) ? 4 : (vfmt->bitsPerSample > 8 ? 2 : 1);
+  for (int plane = 0; plane < 3; ++plane) {
+    const int srcWidth = vsapi->getFrameWidth(src, plane);
+    const int srcHeight = vsapi->getFrameHeight(src, plane);
+    const int dstWidth = vsapi->getFrameWidth(dst, plane);
+    const int dstHeight = vsapi->getFrameHeight(dst, plane);
+    // Precomputed nearest-neighbour tables keep the copy a table read per pixel.
+    std::unique_ptr<int[]> xmap(new int[size_t(dstWidth)]);
+    for (int x = 0; x < dstWidth; ++x) xmap[x] = int(int64_t(x) * srcWidth / dstWidth);
+    std::unique_ptr<int[]> ymap(new int[size_t(dstHeight)]);
+    for (int y = 0; y < dstHeight; ++y) ymap[y] = int(int64_t(y) * srcHeight / dstHeight);
+    const uint8_t* s = vsapi->getReadPtr(src, plane);
+    const ptrdiff_t ss = vsapi->getStride(src, plane);
+    uint8_t* d = vsapi->getWritePtr(dst, plane);
+    const ptrdiff_t ds = vsapi->getStride(dst, plane);
+    for (int y = 0; y < dstHeight; ++y) {
+      const uint8_t* row = s + ymap[y] * ss;
+      uint8_t* outRow = d + y * ds;
+      for (int x = 0; x < dstWidth; ++x) {
+        std::memcpy(outRow + size_t(x) * bytesPerSample, row + size_t(xmap[x]) * bytesPerSample,
+                    size_t(bytesPerSample));
+      }
+    }
+  }
+  return dst;
+}
 
 bool framePropInt(const VSAPI* vsapi, const VSFrame* frame, const char* key, int64_t& value) {
   int err = 0;

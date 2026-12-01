@@ -1,4 +1,4 @@
-// Scene measurement for one source pair: the cut distance and the duplicate difference.
+﻿// Scene measurement for one source pair: the cut distance and the duplicate difference.
 //
 // Split out of frame_gen.cpp because it is the only part of the filter that reads pixels on the
 // host: it has its own cost model (1 ms at 1080p, 4 ms at 4K) and its own tuning constants, and it

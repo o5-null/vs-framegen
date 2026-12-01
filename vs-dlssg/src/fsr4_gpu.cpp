@@ -1,4 +1,4 @@
-// fsr4_gpu.cpp - the frame packing around the Vulkan import in fsr4_vk.cpp.
+﻿// fsr4_gpu.cpp - the frame packing around the Vulkan import in fsr4_vk.cpp.
 //
 // Colour goes up as RGBA (half or byte, alpha 1) and comes back the same way; motion goes up as
 // RG16F in frame pixels pointing from the current frame to the previous one, which is the unit and
