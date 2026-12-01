@@ -57,12 +57,15 @@ bool readbackColor(Gpu& gpu, const fg::PlaneSink& out, uint32_t width, uint32_t 
                    const fg::ColorFormat& format, std::string& error,
                    const SrTarget* sr = nullptr);
 bool uploadMotion(Gpu& gpu, const fg::PlaneView& mv, std::string& error,
-                  const SrTarget* sr = nullptr);
+                  const SrTarget* sr = nullptr, uint32_t srcWidth = 0, uint32_t srcHeight = 0);
 
 // The SR session hands a caller-supplied field to the runtime, so it needs the camera fit as well:
 // HALTON jitter and the clip-space matrices that `camera` 2/3 imply.
 void haltonJitter(int index, float& x, float& y);
-bool fitGlobalAffine(const fg::PlaneView& mv, uint32_t width, uint32_t height, float out[6]);
+// `mvWidth`/`mvHeight` are the field's own geometry; a caller passes the frame size there when its
+// field is full size.
+bool fitGlobalAffine(const fg::PlaneView& mv, uint32_t mvWidth, uint32_t mvHeight, uint32_t width,
+                     uint32_t height, float out[6]);
 // NVSDK_NGX_DLSS_Opt_Eval_Params comes from the NGX SDK, which only the .cpp includes; the SR
 // session fills the runtime-facing struct there and calls this through a plain matrix bundle.
 struct SrCameraParams {

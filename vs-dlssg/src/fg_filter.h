@@ -40,6 +40,10 @@ struct FilterData {
   // Optional motion clip: plane 0 = horizontal, plane 1 = vertical, in pixels, pointing from a
   // frame back to the one before it. Frame k holds the field for source frame k.
   VSNode* mvNode = nullptr;
+  // The motion clip's own geometry: the full frame size, or half of it when the estimator emits one
+  // vector per 2x2 block (fg_create.cpp allows both). The engine and the SR session resample it.
+  int mvWidth = 0;
+  int mvHeight = 0;
   VSVideoInfo vi{};
   // Layout the clip hands in and the output must match; the colour encoding is refreshed per pair
   // from the source frame's properties.

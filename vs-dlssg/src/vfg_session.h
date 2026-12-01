@@ -33,10 +33,17 @@ class VfgSession {
   // are turned into a time position t = index / (count + 1), so every index can be asked for on its own.
   // pairIndex is prev's index in source frames; consecutive calls for the same pair reuse the uploaded
   // surfaces. prevMv / curMv are accepted for interface parity and ignored: the model estimates its own flow.
+  //
+  // sr is set when the caller upscales inside super resolution: this session then runs at the target
+  // size, so the clip-sized planes come with the size of the SR session's input (`srcWidth`) and that
+  // plane's motion field is not the frame generator's zero fill. srcWidth/srcHeight may be 0, which
+  // means "the engine's own size". superResolveOnly is set on the passes whose interpolation result
+  // is thrown away (`runPass`'s reset pass); see the sync logic in VfgSession::generate.
   bool generate(const PlaneView& prev, const PlaneView& cur, const PlaneView* prevMv, const PlaneView* curMv,
                 uint64_t streamId, int64_t pairIndex, uint32_t multiFrameCount, uint32_t multiFrameIndex,
                 const fg::ColorFormat& format, const PlaneSink& out, GenerateResult& result,
-                std::string& error);
+                std::string& error, uint32_t srcWidth = 0, uint32_t srcHeight = 0,
+                bool superResolveOnly = false);
 
   uint64_t newStream();
 

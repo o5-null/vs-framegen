@@ -66,6 +66,7 @@
 | 八引擎横向基准（吞吐 + 1080p VMAF） | DLSS-G 最快最软、VFG 4K 反超、RIFE 质量最好 | `docs/benchmark.md`、`bench/results/report.md` |
 | sm86 上跑通 DLSS-G / XeSS-FG | 通过代理 / IAT 钩子，官方不支持的显卡可用 | `docs/dlssg-on-3080-spike.md` |
 | `frame_gen.cpp` 拆分为 `fg_*` 模块 | 单文件过大已拆 | `docs/frame-gen-split-2026-11-30.md` |
+| vdlssg DLSS 超分（`sr` / `sr_order`）跑通 + 真实运动矢量 + 仅超分 `multi=1` | 共设备零拷贝、`srSrcWidth/Height` 区分源与目标、`mv` 进 `pInMotionVectors` 且两会话各上传各的场、`multi=1` 纯超分补上 view 通路两侧 GPU copy | `vs-dlssg/docs/sr-integration-2026-12-01.md`、`vs-dlssg/docs/vdlssg-plugin.md` |
 | mpv-playkit 统一产物与共享缓存 | 子仓库共用 `repos/dist` 与 `repos/.cache` | `AGENT.md`「统一产物与共享缓存」 |
 | 本地多仓库 dashboard | `tools/repo.ps1`：status / fetch / pull / log / each，PS 5.1 与 7 都验过 | `docs/multi-repo-workspace.md` |
 

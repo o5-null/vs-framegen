@@ -137,9 +137,16 @@ NGX 的 CUDA 内核链按设备绑定，同进程第二个设备会让每次 `Ev
 - 零拷贝：`sr_order 0` 下 SR 的输出纹理就是补帧会话的 colour 纹理（`Gpu::borrowSrOutput`）。
   SR 先写自己的输出，随后该资源直接成为下一趟补帧的输入，中间没有回拷。共享设备之外的组合
   （SR 独建设备）会走一次显式纹理拷贝。
-- 输入进 SR 的是**成品帧**：`sr` 通路不向运行库提供运动矢量，运动平面保持零场（`camera>=2` 时
-  仍按 `mv` 拟合 `clipToPrevClip`），因此 `camera` 在 SR 里的作用仅限于 jitter 与相机矩阵，
-  没有"真实运动矢量"这一路。
+- 输入进 SR 的帧会带上运动矢量：给了 `mv` 时，平面通路把它和颜色一起交给 SR 会话
+  （`pInMotionVectors`），字段按目标纹理尺寸最近邻重采样；`sr_order 1` 用的是被放大那张源帧自己的
+  场（`kFeedAhead` 时是 `pair.mvB`，否则 `pair.mvA`）。没有 `mv` 时仍是零场。
+- 补帧会话自己也拿到了这份场：SR 打开时补帧的两趟 evaluate 原来读的是零场（`!upscaling` 条件把
+  上传跳过了），现在去掉该条件，让补帧会话用自己的 `uploadMotion` 把真实场上传进自己的运动纹理
+  （按片段尺寸最近邻重采样到目标纹理）。两个会话各持自己的纹理和 `Gpu` 状态跟踪、各在各自的队列上
+  工作，不能让 SR 会话去写补帧会话的纹理——那样会跨队列改另一份状态跟踪，`list_->Close()` 报
+  `HRESULT 0x80070057` 并伴随 `NvAPI_D3D12_LaunchCuKernelChain failed - nvapi status -1`。
+- `camera>=2` 时仍按 `mv` 拟合 `clipToPrevClip` 并做 Halton(2,3) jitter；相机拟合按场自己的尺寸
+  采样（`mvWidth/mvHeight`），不再误用引擎尺寸。
 - jitter：`camera=0` 时 `jitter=0`，不做亚像素抖动；`camera>=2` 时按 Halton(2,3) 序列在 [-0.5,0.5)
   像素内抖动，`InJitterOffsetX/Y` 随之变化。
 - 与纹理桥互斥：`generateTextures` / `generateTexturesMulti`（宿主直接共享纹理的零拷贝通路）在
@@ -153,8 +160,27 @@ NGX 的 CUDA 内核链按设备绑定，同进程第二个设备会让每次 `Ev
 - 只支持 RGBS 输入：SR 的输出回写成 RGBS 平面，YUV 反向转换尚未实现，`format.isYuv()` 会直接
   被拒。
 - 验证入口：`test\sr_smoke.py`（`python sr_smoke.py 640 360 1280 720 0`，节点应为
-  `1280x720`、16 帧、无退化帧）；`test\probe\tt8.cpp` 在 VapourSynth 之外复刻同一条通路
-  （补帧会话 + SR 会话 + 两趟 evaluate），用于把插件问题和框架问题分开。
+  `1280x720`、16 帧、退化帧 `[1,3,5,7,9,11,13]`——偶数帧是源帧零拷贝透传）；加
+  `SR_SMOKE_MV=1` 环境变量喂合成运动场，退化帧相同、无 `Close failed` 即为 mv 通路正常。
+  `test\probe\tt8.cpp` 在 VapourSynth 之外复刻 sr_order 0 同一条通路（补帧会话 + SR 会话 +
+  两趟 evaluate），`tt7.cpp` 用独立 SrSession 验证 SR 单会话（可选 `--no-fg` 不带补帧会话），
+  两者都用于把插件问题和框架问题分开。注意探针必须按 `fg_create` 的契约构造配置（源/目标尺寸
+  分开传、共享设备），否则会撞上 `0xbad00007` 之类的假失败。
+
+### 只超分 `multi=1`（不补帧）
+
+`core.vdlssg.FrameGen(clip, multi=1, sr="1920x1080", ...)`：只要 `sr`、不插值，输出每源帧放大一次，
+帧数和帧率都不变。`multi=1` 时不能再给 `sr_order`（会报错——没有插值就没有"顺序"可言）。
+实现上 srOnly 分支不建补帧会话（不打开引擎/代理/设备），SR 会话在第一次 `upscaleFrame` 时自建，
+并给它分配非零递增的 `streamId` 以便首帧/seek 能重置 SR 历史。
+
+- 这一路与 `sr_order 1` 的生成帧共用 `upscaleFrame` → `SrSession::evaluate(view, ...)` →
+  `readback` 的"平面视图"通路，和 sr_order 0 的零拷贝通路不同。平面视图通路上 SR 的输入颜色
+  只写进 staging heap，靠 `Gpu::recordSrInputsFromUploads()` 拷进 `srIn_`；输出靠
+  `Gpu::recordSrOutputProbe()` 把 `srOut_` 拷进 readback heap 再 unpack。两处 GPU copy 缺一不可，
+  否则 SR 在零图上评估 / 读到未初始化回读缓冲，输出全平（`degenerate` 列出所有帧）。
+- 验证入口：`test\sr_only.py`（`python sr_only.py 640 360 1280 720`，节点应为 `1280x720`、
+  8 帧、`degenerate []`）。
 
 ## 2026-11-16 修复与验证
 

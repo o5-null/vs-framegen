@@ -930,6 +930,10 @@ void Gpu::recordResample(ID3D12Resource* src, D3D12_RESOURCE_STATES& srcState, u
   ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
   ub.UAV.pResource = dst;
   list_->ResourceBarrier(1, &ub);
+
+  // Leave the destination readable rather than writable: every consumer reads it, and the frame
+  // generator's evaluate copies from it (or an engine pass samples it).
+  transition(dst, dstState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
 bool Gpu::enableSuperResolution(uint32_t inWidth, uint32_t inHeight, uint32_t outWidth,
@@ -1090,6 +1094,11 @@ void Gpu::unmapSrMotion() { srMotionUpload_->Unmap(0, nullptr); }
 
 void Gpu::recordSrInputsFromUploads() {
   if (!srIn_) return;
+  // The view path (upscale-only and sr_order 1 generated frames) uploads colour into srInUpload_ on
+  // the CPU. Unlike the shared-device path it has no compute pass that writes srIn_ directly, so the
+  // upload has to be copied onto the texture before the runtime samples it. Depth and motion ride
+  // along: depth still holds its constant 0.5 from init, motion holds this frame's field when given.
+  copyUploadToTexture(srInUpload_.Get(), srInFootprint_, srIn_.Get(), srInState_);
   copyUploadToTexture(srDepthUpload_.Get(), srDepthFootprint_, srDepth_.Get(), srDepthState_);
   copyUploadToTexture(srMotionUpload_.Get(), srMotionFootprint_, srMotion_.Get(), srMotionState_);
   srConstantInputsCopied_ = true;
@@ -1278,6 +1287,9 @@ void Gpu::recordSrOutputProbe() {
   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
   src.SubresourceIndex = 0;
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  // Return the output to a sampled state, as borrowSrOutput() leaves it on the zero-copy path, so the
+  // next evaluate() sees the same starting state on both paths.
+  transition(srOut_.Get(), srOutState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
 bool Gpu::enableSharedTextures(const fg::ColorFormat& format, std::string& error) {
@@ -2144,6 +2156,10 @@ void Gpu::copyUploadToTexture(ID3D12Resource* upload,
   src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   src.PlacedFootprint = fp;
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  // When the texture is already in UNORDERED_ACCESS (a resampled field), `transition` records
+  // nothing at all -- no barrier of any kind -- and the runtime's next kernel launch then reads a
+  // write that is not retired. Every direction out of UAV has to be fenced explicitly.
+  if (tracked == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) recordUavBarrier(texture);
   transition(texture, tracked, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
@@ -2188,6 +2204,15 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
 }
 
 void Gpu::recordEvaluated() { mark(2); }
+
+void Gpu::recordUavBarrier(ID3D12Resource* texture) {
+  if (!texture) return;
+  D3D12_RESOURCE_BARRIER ub{};
+  ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  ub.UAV.pResource = texture;
+  list_->ResourceBarrier(1, &ub);
+}
+
 void Gpu::recordUploadColor() {
   if (!colorUpload_) return;
   copyUploadToTexture(colorUpload_.Get(), colorFootprint_, color_.Get(), colorState_);

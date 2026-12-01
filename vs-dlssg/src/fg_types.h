@@ -50,11 +50,12 @@ inline int engineMaxMulti(Engine engine) {
     case Engine::Fsr4:
       return 2;  // the bridge generates one midpoint per frame pair (numGeneratedFrames is 1)
     case Engine::Anr:
-      // Only the 2x slot is time-accurate. The pack's own t table for index/count is offset by about
-      // half a pair (measured on a bar moving 8 px per frame: 2x lands at t 0.49 as it should, but
-      // counts 2/3/5 give t 0.69/1.22, 0.77/1.14/1.43 and 0.83/1.07/1.22/1.43/1.63 against evenly
-      // spaced slots), so 3x and above would keep real frames and generated ones out of order.
-      return 2;
+      // nr_fg.ini declares max_generated=5, i.e. five generated frames per pair (6x output). The
+      // earlier 2x-only cap came from zero-motion measurements made with a DLSS-style 1/w,1/h
+      // MvecScale; ANR expects pixel-unit motion and normalises internally, so that combination
+      // left the pack with almost no motion. The runtime still enforces MultiFrameCountMax from
+      // the provider (anr_session.cpp), so an older pack cannot be forced past its own limit.
+      return 6;
   }
   return 2;
 }
@@ -134,6 +135,13 @@ struct GenerateResult {
   // evaluateMs it would look like the frame generator itself got slower.
   double srMs = 0.0;        // SR evaluations in this call (one per upscaled source frame)
   double srGpuMs = 0.0;     // GPU span of those evaluations
+  // The pass produced a frame the caller can use. Empty results (a placeholder handed to an
+  // interface that wanted one) stay false.
+  bool valid = false;
+  // The runtime stopped the evaluation part way (it ran out of descriptors) and expects the same
+  // call again. The command list is left open, so the caller must re-run the evaluation rather
+  // than close it.
+  bool interrupted = false;
 };
 
 // Optional real motion source for DLSS-G. Off keeps the historical zero field; Nvof runs the

@@ -58,6 +58,29 @@ def put_source(n, f, _cache=None):
 base = core.std.BlankClip(width=W, height=H, format=fmt, length=FRAMES)
 clip = core.std.ModifyFrame(base, base, put_source)
 
+# The motion clip: when mv is on, the plugin hands real vectors to both the SR session and the frame
+# generator. Frames shift 5 px per frame horizontally and 0 vertically, so the field is a constant
+# (5, 0) -- enough to prove the upload path and the resample into the engine-sized texture run
+# without faulting, not enough to judge quality.
+#
+# The session is process-wide and bound to one size and pixel layout, so this has to be the only
+# node in the process: SR_SMOKE_MV=1 builds the mv variant instead of the plain one, and running
+# both would raise "only one frame size, pixel layout and engine per process is supported".
+MV = os.environ.get("SR_SMOKE_MV") == "1"
+extra = {}
+if MV:
+    mvfmt = core.query_video_format(vs.RGB, vs.FLOAT, 32, 0, 0)
+    mvbase = core.std.BlankClip(width=W, height=H, format=mvfmt, length=FRAMES)
+
+    def put_motion(n, f, _cache=None):
+        out_f = f.copy()
+        for p in range(3):
+            np.asarray(out_f[p])[...] = 0.0
+        np.asarray(out_f[0])[...] = 5.0
+        return out_f
+
+    extra["mv"] = core.std.ModifyFrame(mvbase, mvbase, put_motion)
+
 out = core.vdlssg.FrameGen(
     clip,
     multi=2,
@@ -66,6 +89,7 @@ out = core.vdlssg.FrameGen(
     camera=0,
     log=1,
     proxy_dir=os.path.join(plugin_dir, "dlss45"),
+    **extra,
 )
 
 assert (out.width, out.height) == (OW, OH), (out.width, out.height)
@@ -77,8 +101,9 @@ for i in range(out.num_frames):
     if max(float(np.ptp(np.asarray(frame[p]))) for p in range(frame.format.num_planes)) == 0.0:
         flat.append(i)
 
-print(f"format {out.format.name} size {out.width}x{out.height} frames {out.num_frames}")
-print(f"degenerate {flat}")
+tag = "mv " if MV else ""
+print(f"{tag}format {out.format.name} size {out.width}x{out.height} frames {out.num_frames}")
+print(f"{tag}degenerate {flat}")
 
 # The DLSS-G backend faults in its unload path on this driver (sm86_backend.dll, during process
 # detach), before and after super resolution landed, so a clean exit code proves nothing here.

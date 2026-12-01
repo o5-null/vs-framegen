@@ -54,21 +54,28 @@ int wmain(int argc, wchar_t** argv) {
   srConfig.camera = 0;
   srConfig.log = true;
 
+  // Keep the frame generator alive for the whole probe. It publishes its D3D12 device in init
+  // (ngx_session.cpp:1723), which the standalone SrSession borrows. Releasing it early drops the
+  // shared resources and the NGX context out from under the SR session -> crash in acquire.
+  // Do NOT set srWidth/srHeight on this config: NgxSession::init would then build its own SR
+  // feature (ngx_session.cpp:1724), colliding with the independent SrSession below (NGX 0xbad00007).
+  // The independent SrSession is the sole SR feature owner here, matching the sr_order 0 contract.
+  vdlssg::NgxSession* gen = nullptr;
   if (withFg) {
-    srConfig.srWidth = outW;
-    srConfig.srHeight = outH;
     fg::Config config = srConfig;
-    config.srWidth = outW;
-    config.srHeight = outH;
-    vdlssg::NgxSession* gen = vdlssg::NgxSession::acquire(config, error);
+    config.srWidth = 0;
+    config.srHeight = 0;
+    gen = vdlssg::NgxSession::acquire(config, error);
     std::printf("frame generator %s (%s)\n", gen ? "up" : "failed", error.c_str());
     if (!gen) return 1;
-    vdlssg::NgxSession::release(gen, false);
   }
 
   vdlssg::SrSession* sr = vdlssg::SrSession::acquire(srConfig, error);
   std::printf("sr session %s (%s)\n", sr ? "up" : "failed", error.c_str());
-  if (!sr) return 1;
+  if (!sr) {
+    if (gen) vdlssg::NgxSession::release(gen, false);
+    return 1;
+  }
 
   std::vector<float> color(size_t(inW) * inH * 4);
   for (size_t i = 0; i < color.size(); ++i) color[i] = float((i / 4) % 53) / 53.0f;
@@ -77,10 +84,12 @@ int wmain(int argc, wchar_t** argv) {
   view.stride[0] = view.stride[1] = view.stride[2] = std::ptrdiff_t(inW) * 4;
   fg::GenerateResult srResult;
   const uint64_t stream = sr->newStream();
-  if (!sr->evaluate(view, nullptr, stream, true, fmt, srResult, error)) {
+  if (!sr->evaluate(view, nullptr, 0, 0, stream, true, fmt, srResult, error)) {
     std::printf("sr evaluate failed: %s\n", error.c_str());
     return 2;
   }
   std::printf("sr evaluate ok (%.1f ms)\n", srResult.evaluateMs);
+  vdlssg::SrSession::release(sr);
+  if (gen) vdlssg::NgxSession::release(gen, false);
   return 0;
 }

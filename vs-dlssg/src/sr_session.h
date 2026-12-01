@@ -59,8 +59,11 @@ class SrSession {
   // picture is left in the session's output texture, which is what the frame generator hands to NGX
   // as the next pass's input. `reset` drops the temporal history -- a seek or a scene cut -- and a
   // new streamId implies it.
-  bool evaluate(const PlaneView& src, const PlaneView* mv, uint64_t streamId, bool reset,
-                const ColorFormat& format, fg::GenerateResult& result, std::string& error);
+  // `mvWidth`/`mvHeight` are the field's own geometry when it is coarser than the colour plane (the
+  // half-size estimator output); 0 means "the size the colour planes were uploaded at".
+  bool evaluate(const PlaneView& src, const PlaneView* mv, uint32_t mvWidth, uint32_t mvHeight,
+                uint64_t streamId, bool reset, const ColorFormat& format, fg::GenerateResult& result,
+                std::string& error);
 
   // CPU side of evaluate(): the last evaluated output into `out`. Kept separate because the frame
   // generator only pulls pixels when the host reads the frame, not while it interpolates.
@@ -75,8 +78,8 @@ class SrSession {
   // Host-side upload into this session's own input textures. Offered so a caller that already holds
   // a batch of frames (the frame generator's zero-copy bridge) can stage them while another pass is
   // in flight; evaluate() then runs with an empty `src`.
-  bool upload(const PlaneView& src, const PlaneView* mv, const ColorFormat& format,
-              std::string& error);
+  bool upload(const PlaneView& src, const PlaneView* mv, uint32_t mvWidth, uint32_t mvHeight,
+              const ColorFormat& format, std::string& error);
 
   uint64_t newStream();
   uint32_t inWidth() const;

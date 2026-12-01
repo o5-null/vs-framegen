@@ -1125,7 +1125,14 @@ uint32_t VfgSession::height() const { return impl_->config.height; }
 bool VfgSession::generate(const PlaneView& prev, const PlaneView& cur, const PlaneView*, const PlaneView*,
                           uint64_t, int64_t pairIndex, uint32_t multiFrameCount, uint32_t multiFrameIndex,
                           const fg::ColorFormat& format, const PlaneSink& out, GenerateResult& result,
-                          std::string& error) {
+                          std::string& error, uint32_t srcWidth, uint32_t srcHeight, bool superResolveOnly) {
+  // Under super resolution with sr_order 0 the frame generator runs this session at the target size
+  // while the clip hands in clip-sized planes: the packing below walks config.width/height, so it can
+  // only read planes of that size. sr rejects every engine but vdlssg before a frame is requested,
+  // so no caller reaches here that way.
+  (void)srcWidth;
+  (void)srcHeight;
+  (void)superResolveOnly;
   Impl& s = *impl_;
   std::lock_guard<std::mutex> guard(s.lock);
   const double t0 = nowMs();

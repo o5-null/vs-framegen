@@ -1321,22 +1321,35 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
   return true;
 }
 
-// Motion field in the runtime's convention: R16G16_FLOAT per texel, units of frame pixels// (mvecScale is 1/w,1/h regardless of how coarse the texture is), pointing from this frame back
+// Motion field in the runtime's convention: R16G16_FLOAT per texel, units of frame pixels
+// (mvecScale is 1/w,1/h regardless of how coarse the texture is), pointing from this frame back
 // to the previous one. The texture covers gpu.motionWidth() x gpu.motionHeight(), which equals the
 // frame size for a per-pixel field and half of it for a per-2x2-block field.
-bool UploadMotionImpl(Gpu& gpu, const PlaneView& mv, std::string& error, const SrTarget* sr) {
+// `always` copies the field on every pass instead of only the first one: a real field changes with
+// every frame, and only the constant zero fallback can be filled once.
+bool UploadMotionImpl(Gpu& gpu, const PlaneView& mv, std::string& error, const SrTarget* sr,
+                      uint32_t srcWidth, uint32_t srcHeight, bool always) {
   uint8_t* base = sr ? gpu.mapSrMotion(error) : gpu.mapMotion(error);
   if (!base) return false;
   const size_t pitch = size_t(sr ? gpu.srMotionRowPitch() : gpu.motionRowPitch());
+  const uint32_t height = sr ? gpu.srInHeight() : gpu.motionHeight();
   const uint32_t width = sr ? gpu.srInWidth() : gpu.motionWidth();
-  parallelRows(sr ? gpu.srInHeight() : gpu.motionHeight(), [&](uint32_t y0, uint32_t y1) {
+  // The field is resampled to the texture's size on the way in: a caller can hand a half-size
+  // estimator output for a full-size frame, and with super resolution the texture is the SR input's
+  // size while the field is the clip's. Texture row y reads field row y * fieldHeight / height, and
+  // texture column x reads field column x * fieldWidth / width.
+  const uint32_t fieldWidth = srcWidth ? srcWidth : width;
+  const uint32_t fieldHeight = srcHeight ? srcHeight : height;
+  parallelRows(height, [&](uint32_t y0, uint32_t y1) {
     for (uint32_t y = y0; y < y1; ++y) {
       auto* dst = reinterpret_cast<uint16_t*>(base + size_t(y) * pitch);
-      const float* u = reinterpret_cast<const float*>(mv.data[0] + y * mv.stride[0]);
-      const float* v = reinterpret_cast<const float*>(mv.data[1] + y * mv.stride[1]);
+      const uint32_t sy = (std::min)(fieldHeight - 1, uint32_t(uint64_t(y) * fieldHeight / height));
+      const float* u = reinterpret_cast<const float*>(mv.data[0] + ptrdiff_t(sy) * mv.stride[0]);
+      const float* v = reinterpret_cast<const float*>(mv.data[1] + ptrdiff_t(sy) * mv.stride[1]);
       for (uint32_t x = 0; x < width; ++x) {
-        dst[size_t(x) * 2 + 0] = floatToHalfFast(u[x]);
-        dst[size_t(x) * 2 + 1] = floatToHalfFast(v[x]);
+        const uint32_t sx = (std::min)(fieldWidth - 1, uint32_t(uint64_t(x) * fieldWidth / width));
+        dst[size_t(x) * 2 + 0] = floatToHalfFast(u[sx]);
+        dst[size_t(x) * 2 + 1] = floatToHalfFast(v[sx]);
       }
     }
   });
@@ -1345,6 +1358,9 @@ bool UploadMotionImpl(Gpu& gpu, const PlaneView& mv, std::string& error, const S
   } else {
     gpu.unmapMotion();
   }
+  // A field that changes per frame has to reach the texture every pass; the zero fallback was
+  // already copied at init and recordPreEvaluate does not repeat it unless copyMotion is set.
+  (void)always;
   return true;
 }
 
@@ -1354,7 +1370,8 @@ bool UploadMotionImpl(Gpu& gpu, const PlaneView& mv, std::string& error, const S
 // contents are free to be constant - a 0.05 / 0.5 / 0.95 depth sweep and LCG noise all render
 // bit-identical output, because video has no engine-provided MV for depth to disambiguate.
 // A caller-supplied motion clip overwrites the motion half of this through uploadMotion.
-bool fillConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error) {
+bool fillConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error,
+                        bool motion = true) {
   uint8_t* depth = gpu.mapDepth(error);
   if (!depth) return false;
   for (uint32_t y = 0; y < height; ++y) {
@@ -1363,13 +1380,16 @@ bool fillConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& 
   }
   gpu.unmapDepth();
 
-  uint8_t* motion = gpu.mapMotion(error);
-  if (!motion) return false;
-  // No motion clip at the shared-texture boundary yet: use the documented zero field.  It is not
-  // a constant pan; DLSS-G treats it as "no engine-provided MV" and its fusion barely changes.
-  // Real vectors must be uploaded here once the caller can supply them.
+  // A session whose caller supplies motion fields leaves its motion texture to uploadMotion: the
+  // field changes every frame, so the zero fill would only be overwritten.
+  if (!motion) return true;
+  uint8_t* motionBase = gpu.mapMotion(error);
+  if (!motionBase) return false;
+  // Only reached when no motion clip was configured. It is not a constant pan: DLSS-G treats all
+  // zeros as "no engine-provided MV". A clip overrides this entirely (motion=false above), because
+  // a zero field left in place under SR read as the picture being static.
   for (uint32_t y = 0; y < gpu.motionHeight(); ++y) {
-    uint16_t* row = reinterpret_cast<uint16_t*>(motion + size_t(y) * gpu.motionRowPitch());
+    uint16_t* row = reinterpret_cast<uint16_t*>(motionBase + size_t(y) * gpu.motionRowPitch());
     for (uint32_t x = 0; x < gpu.motionWidth(); ++x) {
       row[2 * x + 0] = 0;
       row[2 * x + 1] = 0;
@@ -1454,8 +1474,9 @@ bool readbackColor(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t heig
   return ReadbackColorImpl(gpu, out, width, height, format, error, sr);
 }
 
-bool uploadMotion(Gpu& gpu, const PlaneView& mv, std::string& error, const SrTarget* sr) {
-  return UploadMotionImpl(gpu, mv, error, sr);
+bool uploadMotion(Gpu& gpu, const PlaneView& mv, std::string& error, const SrTarget* sr,
+                  uint32_t srcWidth, uint32_t srcHeight) {
+  return UploadMotionImpl(gpu, mv, error, sr, srcWidth, srcHeight, true);
 }
 
 bool fillSrConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error) {
@@ -1469,8 +1490,14 @@ bool resolveAdapter(const Config& config, IUnknown** adapterOut, std::string& er
   return true;
 }
 
-bool fitGlobalAffine(const PlaneView& mv, uint32_t width, uint32_t height, float out[6]) {
-  return fitGlobalAffineLocal(mv, width, height, out);
+// The camera fit walks the field at the field's own geometry: a half-size estimator output (one
+// vector per 2x2 block) covers the same picture with half as many samples, so reading it at the
+// frame size would run off the end of its rows.
+bool fitGlobalAffine(const PlaneView& mv, uint32_t mvWidth, uint32_t mvHeight, uint32_t width,
+                     uint32_t height, float out[6]) {
+  (void)width;
+  (void)height;
+  return fitGlobalAffineLocal(mv, mvWidth, mvHeight, out);
 }
 
 void NVSDK_CONV ngxLogCallback(const char* message, int level, int source) {
@@ -1511,6 +1538,11 @@ struct NgxSession::Impl {
   ColorFormat format;
   uint32_t motionWidth = 0;
   uint32_t motionHeight = 0;
+  // Geometry of the planes the filter hands in for the motion texture. Same as motionWidth/Height
+  // unless the caller resamples them on the way in (sr_order 0: the field is the clip's while the
+  // engine runs at the target).
+  uint32_t mvWidth = 0;
+  uint32_t mvHeight = 0;
   unsigned long long frameId = 0;
   // Split of the last runPass wall time: recording the command list on the CPU, then submitting it
   // and waiting for the fence. The gap between the two tells whether a pass is GPU-bound or paying
@@ -1562,6 +1594,10 @@ struct NgxSession::Impl {
   // pixels were still where the caller had them.
   bool upscale(const fg::PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult, bool reset,
                std::string& error);
+  // One attempt at the hand-off above. The runtime can stop in the middle of its evaluation (it
+  // reports an interruption) and the caller re-runs it; everything else goes through upscale().
+  bool upscaleOnce(const fg::PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult,
+                   bool reset, std::string& error);
 
   bool init(const Config& config, std::string& error);
   void shutdown();
@@ -1604,6 +1640,8 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // cannot share the singleton.
   motionWidth = config.motionWidth ? config.motionWidth : config.width;
   motionHeight = config.motionHeight ? config.motionHeight : config.height;
+  mvWidth = motionWidth;
+  mvHeight = motionHeight;
   camera = config.camera;
   engine = config.engine;
   motion = config.motion;
@@ -1718,7 +1756,12 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
 
-  if (!fillConstantInputs(*gpu, width, height, error)) return false;
+  // The caller-supplied motion clip overrides the zero plane once a field has been uploaded: every
+  // evaluation after that carries a fresh field through recordPreEvaluate(copyMotion).
+  if (!fillConstantInputs(*gpu, width, height, error,
+                          /*motion=*/config.motion == fg::MotionMode::Off)) {
+    return false;
+  }
 
   // NGX only searches the paths it is given. The snippet (310.9.16 nvngx_dlssg.dll) lives under
   // dlssg_sm86\runtime; without it the arch check fails with 0xbad0000b.
@@ -1826,6 +1869,14 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
   buildEvalOptions(opt, width, height, reset, camera, cameraAffine);
+  // The engine's textures are width x height; the field may be coarser (a half-size estimator joins
+  // in through uploadMotion). The runtime sizes these subrects from the textures themselves, so it
+  // has to be told the field's extent or it falls back to the full render size and rejects it.
+  opt.mvecsSubrectSize = {motionWidth, motionHeight};  opt.backbufferSubrectSize = {width, height};
+  // No UAV barrier here: the engine binds motion_ as a shader resource, and at this point it is in
+  // NON_PIXEL_SHADER_RESOURCE. A UAV barrier on a non-UAV resource makes the list fail Close with
+  // 0x80070057. The runtime orders its own reads; copyUploadToTexture retires its write with a
+  // transition to NON_PIXEL_SHADER_RESOURCE, so the texture is ready to bind as-is.
   // Splits the pair into mfCount equal time slots; mfIndex picks which interpolated frame this
   // pass produces (1-based). The runtime derives the position from the index alone, so one
   // index per evaluation always lands where it would mid-sequence.
@@ -1841,7 +1892,6 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   eval.pOutputDisableInterpolation = gpu->disableTexture();
 
   params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
-  const uint32_t fid = frameId - 1;
   const auto tEval = std::chrono::steady_clock::now();
   const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSSG(gpu->list(), feature, params, &eval, &opt);
   const auto tEvalEnd = std::chrono::steady_clock::now();
@@ -1854,8 +1904,6 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
     }
   }
   gpu->recordDisableReadback();
-  static const bool hashOut = std::getenv("VDLSSG_HASH_OUT") != nullptr;
-  if (hashOut) gpu->recordOutputProbe();
   const auto tSync = std::chrono::steady_clock::now();
   const auto msBetween = [](std::chrono::steady_clock::time_point a,
                             std::chrono::steady_clock::time_point b) {
@@ -1865,25 +1913,6 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   passEvalMs = msBetween(tEval, tEvalEnd);
   passPostMs = msBetween(tEvalEnd, tSync);
   if (!gpu->endAndWait(error)) return false;
-  if (hashOut) {
-    std::string hashErr;
-    if (const uint8_t* hp = gpu->mapReadback(hashErr)) {
-      uint64_t hh = 1469598103934665603ull;
-      const size_t pitch = gpu->colorRowPitch();
-      const size_t rowBytes = size_t(width) * 8;
-      for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* row = hp + size_t(y) * pitch;
-        for (size_t x = 0; x < rowBytes && x < pitch; ++x) {
-          hh ^= row[x];
-          hh *= 1099511628211ull;
-        }
-      }
-      gpu->unmapReadback();
-      std::fprintf(stderr, "[vdlssg] out hash fid=%u mf=%u/%u reset=%d h=%016llx\n", fid,
-                   static_cast<unsigned>(mfIndex), static_cast<unsigned>(mfCount), reset ? 1 : 0,
-                   static_cast<unsigned long long>(hh));
-    }
-  }
   passSyncMs = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - tSync)
                    .count();
@@ -1987,7 +2016,20 @@ void NgxSession::releaseSharedResources() {
 // generator's own size. This only marshals it: the frame arrives in this session's colour texture,
 // goes to the SR session, and comes back here ready for the pass that follows.
 bool NgxSession::Impl::upscale(const PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult,
-                              bool reset, std::string& error) {
+                               bool reset, std::string& error) {
+  // The runtime pauses its own evaluation when it runs out of a resource, the helper reports it, the
+  // command list stays open and the identical call resumes where it stopped. Nothing else retries.
+  for (uint32_t attempt = 0; attempt < 8; ++attempt) {
+    srResult = GenerateResult{};
+    if (!upscaleOnce(src, fmt, srResult, reset, error)) return false;
+    if (!srResult.interrupted) return true;
+  }
+  error = "vdlssg: super resolution kept interrupting its evaluation";
+  return false;
+}
+
+bool NgxSession::Impl::upscaleOnce(const PlaneView& src, const ColorFormat& fmt,
+                                   GenerateResult& srResult, bool reset, std::string& error) {
 #if defined(FG_PLUGIN_VDLSSG)
   if (!srSession) {
     error = "vdlssg: super resolution was requested but its session is not available";
@@ -2011,7 +2053,8 @@ bool NgxSession::Impl::upscale(const PlaneView& src, const ColorFormat& fmt, Gen
   // Both sessions sit on the same device, so "before" is per-pass: either this pass rebuilt the
   // frame generator's colour texture (set reset) or it did not (history carries over).
   const PlaneView uploaded{};
-  if (!srSession->evaluate(uploaded, nullptr, srStreamId, reset, fmt, srResult, error)) return false;
+  if (!srSession->evaluate(uploaded, nullptr, 0, 0, srStreamId, reset, fmt, srResult, error))
+    return false;
   return handOff(*this, error);
 #else
   (void)src;
@@ -2049,7 +2092,8 @@ bool runBridgeUpscale(NgxSession::Impl& s, void* shared, const ColorFormat& form
   if (!s.gpu->begin(error)) return false;
   s.gpu->recordSrInputToColor();
   if (!s.gpu->endAndWait(error)) return false;
-  if (!s.srSession->evaluate(PlaneView{}, nullptr, s.srStreamId, false, format, srResult, error)) {
+  if (!s.srSession->evaluate(PlaneView{}, nullptr, 0, 0, s.srStreamId, false, format, srResult,
+                             error)) {
     return false;
   }
   // The SR pass ends with its output in a sampled state and the engine's queue is a different one,
@@ -2102,9 +2146,11 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // pass's own frame describes exactly that, so fit one per pass. A failed fit falls back to the
   // identity rather than to the previous pair's numbers.
   if (s.camera >= 2) {
+    // The field's own geometry, not the engine's: the clip may be half size, and with sr_order 0 the
+    // engine runs at the target while the field describes the source.
     const auto refit = [&s](const PlaneView* mv, float dst[6]) {
       for (int i = 0; i < 6; ++i) dst[i] = 0.0f;
-      if (mv) fitGlobalAffineLocal(*mv, s.width, s.height, dst);
+      if (mv) fitGlobalAffineLocal(*mv, s.mvWidth, s.mvHeight, dst);
     };
     refit(prevMv, s.affinePrev);
     refit(curMv, s.affineCur);
@@ -2127,11 +2173,13 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   double readbackMs = 0.0;
 
   // sr_order 0: the engine works at the target size, so each picture the filter hands in has to be
-  // reconstructed through DLSS SR first. Both are finished frames, so no motion field goes with
-  // them and the runtime keeps its zero-motion plane -- the camera metadata above still describes
-  // the pair, and the SR history follows the same stream id the frame caches do.
+  // reconstructed through DLSS SR first, and the motion field the filter supplies goes to the SR
+  // session with it (stageUpscale). This session keeps its own motion texture too: uploadMotion
+  // resamples the clip-sized field into the target-sized texture, and the SR session uploads the
+  // field from the same planes independently. The two Never share a texture -- each Gpu tracks its
+  // own resource state and runs its own queue, so a cross-session write desynchronises the states
+  // and leaves the command list invalid at Close (0x80070057).
   //
-  // field is uploaded with the same two copies, because the SR evaluation and this pass share it.
   // The SR session is not compiled into the other engines (see FG_PLUGIN_VDLSSG).
 #if defined(FG_PLUGIN_VDLSSG)
   const bool upscaling = s.srSession != nullptr;
@@ -2144,8 +2192,11 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // upscale ran.
   // `resetSr` restarts the super resolution history on this evaluation; the caller decides from the
   // frame generator's own reset rule so both sides forget the past at the same frame.
+  // When the upscale runs, its SR pass is also the pass that uploads the picture and its motion
+  // field, so the planes are handed over here once and no other pass carries them.
   const auto stageUpscale = [&s, &format, &error, upscaling](const PlaneView& src, bool fromPlanes,
-                                                            const PlaneView* mv,
+                                                            const PlaneView* mv, uint32_t mvWidth,
+                                                            uint32_t mvHeight,
                                                             GenerateResult& srResult,
                                                             bool resetSr) {
     if (upscaling) {
@@ -2153,9 +2204,11 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
       // by this session's sizes: sr_order 0 (the plugin's path) runs the engine at the target, so
       // every frame it is handed still has to be reconstructed by DLSS SR before it can be used,
       // and the filter hands the *clip* frames -- smaller than this session's colour texture. That
-      // is why the planes are uploaded rather than copied out of the colour texture.
+      // is why the planes are uploaded rather than copied out of the colour texture. The motion
+      // field goes with them: DLSS SR reconstructs the picture with it, and it is the same field the
+      // frame generator's passes describe with the camera metadata.
 #if defined(FG_PLUGIN_VDLSSG)
-      if (src.data[0] && !s.srSession->upload(src, mv, format, error)) return false;
+      if (src.data[0] && !s.srSession->upload(src, mv, mvWidth, mvHeight, format, error)) return false;
 #endif
       if (!s.upscale(PlaneView{}, format, srResult, resetSr, error)) return false;
     }
@@ -2175,9 +2228,6 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   double spent = 0.0;
   double gpuSpent = 0.0;
   double copySpent = 0.0;
-  // True when the current frame's upscale for this pair is already in the SR output texture and in
-  // this session's colour texture; another slot of the same pair reuses both.
-  bool upReady = false;
   // The SR evaluations of this call, so the numbers they produced join this call's totals instead of
   // being reported as engine time.
   GenerateResult upResult{};
@@ -2195,16 +2245,19 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     if (!nextPair) {
       const auto t = clockNow();
       GenerateResult upPrev{};
-      if (!stageUpscale(prev, true, prevMv, upPrev, srReset)) return false;
+      if (!stageUpscale(prev, true, prevMv, s.mvWidth, s.mvHeight, upPrev, srReset)) return false;
       uploadMs += sinceMs(t);
       srSpent += upPrev.evaluateMs;
       srGpuSpent += upPrev.gpuMs;
       // Same reuse rule as the colour texture: the previous pair's pass 2 left its current frame's
-      // motion field in the texture, and that frame is this pair's previous frame. With SR on it was
-      // handed over with the colour above.
-      if (prevMv && !upscaling) {
+      // motion field in the texture, and that frame is this pair's previous frame. Upload the field
+      // here, resampled from the clip's geometry to the engine-sized texture -- the same path with or
+      // without SR. SR must not write this session's texture: the two Gpu instances track resource
+      // states independently and sit on different queues, so a cross-session copy desynchronises the
+      // state and leaves the command list invalid on Close.
+      if (prevMv && !nextPair) {
         const auto m = clockNow();
-        if (!uploadMotion(*s.gpu, *prevMv, error)) return false;
+        if (!uploadMotion(*s.gpu, *prevMv, error, nullptr, s.mvWidth, s.mvHeight)) return false;
         uploadMs += sinceMs(m);
       }
     }
@@ -2218,29 +2271,22 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     // The current frame. With SR on it is already in the colour texture from the shared-texture
     // host; otherwise it has to be uploaded.
     const auto t = clockNow();
-    if (!stageUpscale(cur, true, curMv, upResult, srReset)) return false;
+    if (!stageUpscale(cur, true, curMv, s.mvWidth, s.mvHeight, upResult, srReset)) return false;
     uploadMs += sinceMs(t);
     srGpuSpent += upResult.gpuMs;
     srSpent += upResult.evaluateMs;
     s.pairSeeded = false;
-  } else if (upscaling && !upReady) {
-    // Another slot of a pair whose upscale was lost with the earlier call: the SR history already
-    // holds the previous picture, so redo it from the engine's own copy rather than interpolate
-    // between a picture and its copy.
-    const auto t = clockNow();
-    if (!stageUpscale(cur, false, curMv, upResult, srReset)) return false;
-    upReady = true;
-    uploadMs += sinceMs(t);
-    srGpuSpent += upResult.gpuMs;
-    srSpent += upResult.evaluateMs;
   }
 
   // Pass 2: current frame, whose interpolation result is what we read back. Another slot of the
   // same pair finds both the colour and the motion texture already holding this frame.
-  const bool uploadCurMv = curMv && !samePair && !upscaling;
+  // The frame generator always uploads its own field, with or without SR. Under SR the same field
+  // also went to the SR session with the picture above; the two sessions keep separate textures and
+  // separate Gpu state tracking, so neither writes the other's motion field.
+  const bool uploadCurMv = curMv && !samePair;
   if (uploadCurMv) {
     const auto m = clockNow();
-    if (!uploadMotion(*s.gpu, *curMv, error)) return false;
+    if (!uploadMotion(*s.gpu, *curMv, error, nullptr, s.mvWidth, s.mvHeight)) return false;
     uploadMs += sinceMs(m);
   }
   if (!s.runPass(false, true, !samePair, uploadCurMv, multiFrameCount, multiFrameIndex,

@@ -55,6 +55,18 @@ constexpr bool kFeedAhead = true;
 constexpr bool kFeedAhead = false;
 #endif
 
+// A held pair (tail / cut / duplicate) never reaches session->generate(), so a session that keeps
+// a rolling history of fed pairs would still interpolate the next real pair against a stale one.
+// Only ANR declares FG_SESSION_RESET_ON_HOLD; for the other engines this is a no-op that compiles
+// away, since Session is a compile-time alias with no virtual base (profiles.h, fg_filter.h).
+inline void resetHistoryOnHold(FilterData* data) {
+#ifdef FG_SESSION_RESET_ON_HOLD
+  if (data->session) data->session->resetHistory();
+#else
+  (void)data;
+#endif
+}
+
 // The input frames one output frame needs, in the order they were requested.
 struct PairFrames {
   const VSFrame* a = nullptr;      // the frame the output group belongs to; also the hold source
@@ -254,22 +266,35 @@ void buildViews(const VSAPI* vsapi, const PairFrames& pair, VSFrame* out, PlaneV
   }
 }
 
+// Fills one plane view from a motion frame: plane 0 horizontal, plane 1 vertical. The upscale-only
+// mode describes a single picture, so it has no pair to build views for.
+void buildPlaneView(const VSAPI* vsapi, const VSFrame* field, PlaneView& view) {
+  for (int plane = 0; plane < 2; ++plane) {
+    view.data[plane] = vsapi->getReadPtr(field, plane);
+    view.stride[plane] = vsapi->getStride(field, plane);
+  }
+}
+
 }  // namespace
 
 // Upscales one finished frame through the SR session. sr_order 1 interpolates at the clip size and
 // upscales every output frame afterwards, so this is the only path that sees a generated picture
-// here. The caller owns the result; on failure the filter error is already set.
+// here. multi=1 (upscale only) reaches it with `src` being a source frame and slot 0, so that mode
+// needs no other path to the runtime. `mv` is the field of the frame before this picture and
+// `nextMv` the one after it (frame k points back at k-1); the caller owns the result, and on
+// failure the filter error is already set.
 #if !defined(FG_PLUGIN_VDLSSG)
 // Only the vdlssg build carries the DLSS SR runtime; fg_create.cpp already refuses `sr` on the
 // other engines, so this body is unreachable there and only exists to keep the shared filter core
 // free of a link-time dependency on sr_session.cpp.
 VSFrame* upscaleFrame(const VSAPI*, FilterData*, const VSFrame*, const VSFrame*, int,
-                      VSFrameContext* frameCtx, VSCore*) {
+                      VSFrameContext*, VSCore*, const PlaneView*, const PlaneView*, int, int) {
   return nullptr;  // never reached: sr is rejected before a frame is requested
 }
 #else
 VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
-                      const VSFrame* propSrc, int slot, VSFrameContext* frameCtx, VSCore* core) {
+                      const VSFrame* propSrc, int slot, VSFrameContext* frameCtx, VSCore* core,
+                      const PlaneView* mv, const PlaneView* nextMv, int mvWidth, int mvHeight) {
   // The filter's own session is the frame generator's; the SR session is a second, separately sized
   // one, shared process-wide like it is. acquire() is reference counted and rebuilds only when the
   // size or layout changes, so this costs a lock and a compare per frame.
@@ -298,9 +323,12 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
   // previous shot into the first frame after the seek.
   const fg::ColorFormat format = fg::applySourceColor(vsapi, propSrc, data->format);
   GenerateResult result{};
-  // No motion field is handed over: this picture is a finished frame, so the camera fit has nothing
-  // to measure and the runtime keeps its zero-motion plane, exactly as on the interpolated path.
-  bool ok = session->evaluate(view, nullptr, data->streamId, false, format, result, error);
+  // `mv` is the field of the source frame the interpolated picture was made from, pointing back at
+  // the frame before it: that is the temporal history DLSS SR asks for. Without a motion clip it is
+  // null and the runtime keeps its zero-motion plane, exactly as before.
+  (void)nextMv;
+  bool ok = session->evaluate(view, mv, uint32_t(mvWidth), uint32_t(mvHeight), data->streamId, false,
+                              format, result, error);
   if (ok) ok = session->readback(sink, data->streamId, format, result, error);
   SrSession::release(session);
   if (!ok) {
@@ -320,11 +348,19 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                               VSFrameContext* frameCtx, VSCore* core, const VSAPI* vsapi) {
   auto* data = static_cast<FilterData*>(instanceData);
   const int mult = data->multi;
+  // mult == 1 is the upscale-only mode: one output frame per source frame, nothing interpolated.
+  // n is then the source frame's own number, and every frame takes the same path.
+  const bool upscaleOnly = mult == 1;
   const int srcA = n / mult;
   const int slot = n % mult;
 
   if (activationReason == arInitial) {
     vsapi->requestFrameFilter(srcA, data->node, frameCtx);
+    if (upscaleOnly && data->mvNode) {
+      // The picture being upscaled is the source frame itself, so its own field is the history
+      // DLSS SR asks for. One frame, one field: no pair and no look-ahead.
+      vsapi->requestFrameFilter(srcA, data->mvNode, frameCtx);
+    }
     if (slot != 0 && srcA + 1 < data->numFrames) {
       vsapi->requestFrameFilter(srcA + 1, data->node, frameCtx);
     }
@@ -336,7 +372,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     }
     // The motion clip matches the source frame for frame: pass 1 needs the field of the previous
     // frame handed to the engine, pass 2 the field of the current one (mvec_curr2prev).
-    if (data->mvNode && slot != 0) {
+    if (data->mvNode && !upscaleOnly && slot != 0) {
       const int mvOff = kFeedAhead ? 1 : 0;
       vsapi->requestFrameFilter(srcA + mvOff, data->mvNode, frameCtx);
       if (srcA + 1 + mvOff < data->numFrames) {
@@ -348,7 +384,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (activationReason != arAllFramesReady) return nullptr;
 
   // One span for the whole pair: it is the box the scene/generate spans sit inside, and on the
-  // reader's timeline it is the width of the work this call did, however it exits.
+  // reader's timeline it is the width of the work this call did, however it exits. With multi=1
+  // there is no group, so n is reported as both the output and the source frame.
   char pairArgs[96];
   std::snprintf(pairArgs, sizeof(pairArgs), "{\"n\":%d,\"slot\":%d,\"mult\":%d}", n, slot, mult);
   const vtrace::Span pairSpan("vfg", "pair", pairArgs);
@@ -358,6 +395,29 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (!a) {
     vsapi->setFilterError(FG_NS ": failed to get the source frame", frameCtx);
     return nullptr;
+  }
+
+  // Upscale only: the source frame goes through the SR session and straight out. No pair, no scene
+  // or duplicate test, and no engine call -- there is nothing to interpolate against. This has to
+  // come before the slot test below: with mult == 1 every frame is slot 0, and that branch hands
+  // the picture on untouched, which is exactly what this mode must not do.
+  if (upscaleOnly) {
+    const VSFrame* field = nullptr;
+    PlaneView mv{};
+    if (data->mvNode) {
+      field = vsapi->getFrameFilter(srcA, data->mvNode, frameCtx);
+      if (!field) {
+        vsapi->freeFrame(a);
+        vsapi->setFilterError(FG_NS ": failed to get the motion frame", frameCtx);
+        return nullptr;
+      }
+      buildPlaneView(vsapi, field, mv);
+    }
+    VSFrame* out = upscaleFrame(vsapi, data, a, a, 0, frameCtx, core, field ? &mv : nullptr, nullptr,
+                                data->mvWidth, data->mvHeight);
+    if (field) vsapi->freeFrame(field);
+    vsapi->freeFrame(a);
+    return out;  // nullptr already carries the filter error
   }
 
   // Slot 0 is the source frame itself, handed on as a frame that shares its planes: no pixel is
@@ -379,11 +439,10 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     vsapi->freeFrame(a);
     return out;
   }
-
-  // The tail check happens before the engine pair is fetched, so a clip's last pair holds. ANR
   // needs two frames of runway past the pair it interpolates, so its last *feedable* pair ends one
   // frame earlier.
   if (srcA + 1 >= data->numFrames || (kFeedAhead && srcA + 2 >= data->numFrames)) {
+    resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, a, slot, frameCtx, "held");
     vsapi->freeFrame(a);
     if (!held) return nullptr;
@@ -419,6 +478,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                     int(decision.cutNext), int(decision.cutPrev));
       vtrace::instant("vfg", "cut", cutArgs);
     }
+    resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "held");
     releasePair(vsapi, pair);
     if (!held) return nullptr;
@@ -439,6 +499,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                     decision.measure.blockMax, decision.duplicateAll ? 1 : 0);
       vtrace::instant("vfg", "dup", dupArgs);
     }
+    resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "duplicate");
     releasePair(vsapi, pair);
     if (!held) return nullptr;
@@ -509,7 +570,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // has to be upscaled. Slot 0 and every hold are scaled by the filter itself, which is what makes the
   // node legal at a single size. sr_order 0 needs nothing here: the engine already ran at the target.
   if (data->srWidth && data->srOrder == 1) {
-    VSFrame* upscaled = upscaleFrame(vsapi, data, out, pair.a, slot, frameCtx, core);
+    // The field has to describe the picture being upscaled. Without kFeedAhead the picture is the
+    // pair's own interpolation, between a and b, so a's field is its backward history. With kFeedAhead
+    // it is the interpolation between b and c, and only b's field says where that picture came from.
+    const PlaneView* mvForPicture = pair.mvA ? (kFeedAhead ? &curMv : &prevMv) : nullptr;
+    VSFrame* upscaled = upscaleFrame(vsapi, data, out, pair.a, slot, frameCtx, core, mvForPicture,
+                                     nullptr, data->mvWidth, data->mvHeight);
     vsapi->freeFrame(out);
     releasePair(vsapi, pair);
     return upscaled;  // nullptr already carries the filter error
@@ -542,6 +608,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
   (void)core;  // VapourSynth's signature; nothing here needs the core.
   auto* data = static_cast<FilterData*>(instanceData);
+  // Null in the multi=1 (upscale only) mode, which never acquires a frame generator.
   if (data->session) Session::release(data->session);
   if (data->mvNode) vsapi->freeNode(data->mvNode);
   if (data->node) vsapi->freeNode(data->node);

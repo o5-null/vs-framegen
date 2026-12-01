@@ -215,7 +215,7 @@ bool parseSize(const std::string& text, uint32_t& width, uint32_t& height) {
 // Only vdlssg carries the DLSS super resolution runtime, so naming sr on another engine is an error
 // rather than a value that is silently ignored.
 bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int width, int height,
-                         Config& config, std::string& error) {
+                         int multi, Config& config, std::string& error) {
   int err = 0;
   const char* srArg = vsapi->mapGetData(in, "sr", 0, &err);
   uint32_t outWidth = 0;
@@ -251,6 +251,12 @@ bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int
     error = "sr_order only applies together with sr";
     return false;
   }
+  if (err == 0 && multi == 1) {
+    // There is no interpolation left for the order to describe.
+    error = "sr_order describes where the upscale sits relative to interpolation, and multi=1 "
+            "interpolates nothing; drop one of the two";
+    return false;
+  }
   if (err == 0 && order != 0 && order != 1) {
     error = "sr_order must be 0 (upscale each source frame, then interpolate) or 1 (interpolate "
             "first, then upscale every output frame), got " + std::to_string(order);
@@ -263,11 +269,18 @@ bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int
   // the engine at the target, so the sessions that walk those planes need their real geometry.
   config.srSrcWidth = uint32_t(width);
   config.srSrcHeight = uint32_t(height);
+  // With multi=1 nothing is interpolated, so the upscale is the whole job and the order has no
+  // meaning: 0 is kept because that is the mode whose session machinery this path reuses.
   config.srOrder = err == 0 ? int(order) : 0;
   return true;
 }
 
 // Applies the multi bound for this engine. Reports the error text when the value does not fit.
+//
+// multi = 1 is the one value outside [2, engineMaxMulti]: it asks for no interpolation at all, which
+// is only meaningful when super resolution is on, because then the node still does something (it
+// upscales). `sr` is read here, before readSuperResolution, so this is the only place that knows
+// whether a bare multi=1 has anything to do.
 bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& multi,
                    std::string& error) {
   const int maxMulti = engineMaxMulti(engine);
@@ -278,10 +291,25 @@ bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& mult
     multi = 2;
     return true;
   }
+  if (value == 1) {
+    // Upscale only. The frame generator is never asked to interpolate, so the engine's own limit
+    // does not apply; what does is that there is an upscale to do.
+    int srErr = 0;
+    const char* srArg = vsapi->mapGetData(in, "sr", 0, &srErr);
+    if (srErr != 0 || !srArg || !*srArg) {
+      error = std::string("multi=1 means \"upscale, do not interpolate\", so it only applies "
+                          "together with sr; this ") + engineName(engine) +
+              " call has no sr target";
+      return false;
+    }
+    multi = 1;
+    return true;
+  }
   if (value < 2 || value > maxMulti) {
     // Upper bound comes from the engine. DLSS-G reaches 6 with MaxGeneratedFrames=5, XeSS-FG stops
     // at 3 (four output frames per pair). The video frame generation model only fills the middle of
-    // a pair and passes any repeat of it through, so it stays at 2x, and so does ANR (fg_types.h).
+    // a pair and passes any repeat of it through, so it stays at 2x. ANR follows nr_fg.ini's
+    // max_generated (fg_types.h), with the provider's own capability as the runtime authority.
     error = maxMulti == 2 ? std::string("the ") + engineName(engine) +
                                 " engine interpolates one frame per pair, so multi must be 2"
                           : "multi must be between 2 and " + std::to_string(maxMulti) +
@@ -346,15 +374,20 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   data->vsapi = vsapi;
   data->node = node;
   data->mvNode = mvNode;
+  data->mvWidth = mvWidth;
+  data->mvHeight = mvHeight;
   data->vi = *vi;
   data->format = format;
   data->multi = multi;
+  // multi=1 (super resolution only) leaves the frame count alone: one output frame per source
+  // frame, no group and no rate change. Every other value is a group of multi frames.
   data->vi.numFrames = vi->numFrames >= 0 ? vi->numFrames * data->multi : vi->numFrames;
   data->numFrames = vi->numFrames;
   // The same length of video now covers multi times as many frames, so the rate is the source's
-  // times multi and each frame lasts a fraction of what it did. A source that declares no rate
-  // keeps none: there is no honest rate to invent, and the per-frame duration props are left as
-  // they were.
+  // times multi and each frame lasts a fraction of what it did. multi=1 changes neither, and the
+  // props then go on describing the source frames, which is right: nothing was inserted between
+  // them. A source that declares no rate keeps none: there is no honest rate to invent, and the
+  // per-frame duration props are left as they were.
   if (vi->fpsNum > 0 && vi->fpsDen > 0) {
     const int64_t num = vi->fpsNum * int64_t(data->multi);
     const int64_t den = vi->fpsDen;
@@ -416,7 +449,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     std::string error;
     if (!readPreset(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
-        !readSuperResolution(vsapi, in, engine, vi->width, vi->height, config, error)) {
+        !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {
       vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
       delete data;
@@ -428,7 +461,10 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   // Super resolution changes the size the filter node reports: every frame it returns is already at
   // the target, whichever order is used. sr_order 0 upscales first and lets the engine interpolate
   // between two upscaled frames, so its sessions run at the target too; sr_order 1 interpolates at the
-  // source size and upscales the result, so only the SR session sees the target.
+  // source size and upscales the result, so only the SR session sees the target. multi=1 is the
+  // upscale-only variant: there is no engine session to build, and config.srWidth stays 0 so the
+  // call below acquires nothing.
+  const bool srOnly = data->multi == 1;
   data->srWidth = config.srWidth;
   data->srHeight = config.srHeight;
   data->srOrder = config.srOrder;
@@ -436,7 +472,14 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   if (config.srWidth) {
     data->vi.width = int(config.srWidth);
     data->vi.height = int(config.srHeight);
-    if (config.srOrder == 1) {
+    if (srOnly) {
+      // Nothing is interpolated, so no session ever runs at either size: only the SR session exists,
+      // and it builds itself on first use (upscaleFrame). Leaving srWidth here would make
+      // Session::acquire open the engine, its proxy and its device for a clip that never asks it
+      // for a picture, and on a machine where that fails it would fail the whole filter.
+      config.srWidth = 0;
+      config.srHeight = 0;
+    } else if (config.srOrder == 1) {
       // The frame generator interpolates at the clip's own size; only the SR session uses the target.
       config.srWidth = 0;
       config.srHeight = 0;
@@ -448,15 +491,28 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   }
 
   std::string error;
-  data->session = Session::acquire(config, error);
-  if (!data->session) {
-    vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
-    if (data->mvNode) vsapi->freeNode(data->mvNode);
-    delete data;
-    vsapi->freeNode(node);
-    return;
+  if (srOnly) {
+    // Nothing to interpolate: the SR session stands alone and builds itself on first use, the way
+    // upscaleFrame acquires it. Building a frame generator here would open the engine, its proxy
+    // and its device for a clip that never asks it for a picture.
+    data->session = nullptr;
+    // The SR session is a process-wide singleton whose cacheStreamId starts at 0, so the default
+    // stream 0 would never trip touchStream's reset and the first frame (and every seek that
+    // rebuilds this filter) would reuse stale history. Hand each upscale-only instance a fresh
+    // nonzero stream, matching what newStream() gives the interpolated paths.
+    static uint64_t nextSrOnlyStream = 0;
+    data->streamId = ++nextSrOnlyStream;
+  } else {
+    data->session = Session::acquire(config, error);
+    if (!data->session) {
+      vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+    data->streamId = data->session->newStream();
   }
-  data->streamId = data->session->newStream();
 
   // The filter pulls its source frames itself, but the graph edge still has to exist: API 4 wants
   // every node a filter requests to be one of its declared dependencies, and 4.1's node inspection

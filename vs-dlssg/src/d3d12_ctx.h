@@ -182,6 +182,10 @@ class Gpu {
   // Call right after EvaluateFeature so the GPU work it queued is bracketed even on passes that
   // do not read the result back.
   void recordEvaluated();
+  // Orders a compute writer of `texture` (an upload copy, a resample dispatch) before the runtime's
+  // own dispatches: the runtime binds it as an input right after, and the engine's queues are not
+  // ordered against the host's recording.
+  void recordUavBarrier(ID3D12Resource* texture);
   void recordPostEvaluate();
   bool endAndWait(std::string& error);
 
