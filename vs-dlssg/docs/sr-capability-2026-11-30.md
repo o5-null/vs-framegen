@@ -81,3 +81,41 @@ python srcheck.py M-FP16        :: 会临时改 ini 的 [SuperResolution] Mode�
 
 `srcheck.py` 每跑一个 mode 都看日志的 `sr_*` 记录；`srprobe.exe` 自己会找 `<pack>\runtime\nvngx_dlss.dll`，
 没有就直接 `CREATE_DLSS` 失败（`0xbad0000b`），这一点本身就是「包缺件」的判定。
+
+## 2026-12-02 更新：sm86 INT8 SR 内核已接入插件
+
+上面「LDR 被设计拒绝」的结论只在 **NGX create flags = 0**（默认，运行库按 LDR 处理）时成立。
+实测发现 family 路由由 create flags 决定，不靠 backend 开关就能切到 INT8 内核：
+
+| `InFeatureCreateFlags` | `sr_family` 结果 | 去向 |
+|---|---|---|
+| `0`（LDR） | `family: "mvhi_ldr"`、`by_design: true`、`chosen: false` | NVIDIA 自己的内核（LDR 族被设计拒绝） |
+| `IsHDR \| MVLowRes` | `family: "mvlo_hdr"`、`chosen: true`、`entry: "rrlite_enc0_4x4_mvlo_hdr_folded"` | 本项目 `int8_mvlo_hdr_res_hdr_sm_86` cubin 集 |
+
+`IsHDR`(1<<0) + `MVLowRes`(1<<1) 组成的 `mvlo_hdr` 族正好是这套 INT8 cubin 覆盖的族
+（见 `ngxsdk\include\nvsdk_ngx_defs.h`）。`IsHDR` 让运行库按 **linear** 处理颜色，调用方须按此呈现；
+`MVLowRes` 须与实际运动纹理的分辨率喂法一致。
+
+### 插件接入（commit 09453f2）
+1. `sr_session.cpp:40` `kSrIniMode` 改 `Mode=M-INT8`（原 `M-FP16`），让 backend 在 proxy 加载时按 INT8 配置。
+2. `sr_session.cpp` `srCreateFeature` 的 `InFeatureCreateFlags` 设 `IsHDR | MVLowRes`（原 `None`）。
+3. `sr_session.cpp:211-238` `srLoadProxy`：原 `if (GetModuleHandleW(L"version.dll")) return;` 会命中
+   VapourSynth/Python **预加载的系统 `version.dll`**（按 basename 匹配），从而跳过 pack 的 backend proxy，
+   INT8 内核根本无从介入。改为用 pack 全路径 `proxyDir + "\\version.dll"` 检查——Windows 允许同 basename
+   不同路径并存，全路径才只认本包的代理。`srprobe.exe` 一直能跑 INT8 只因它是干净独立进程，没预装 version.dll。
+
+### 验证（`test\sr_only.py`，multi=1，640x360→1280x720，pid=python.exe）
+- stderr：`[vdlssg sr] proxy ...\bin\dlss45\version.dll loaded (ini mode was Mode=Off)`；
+- backend 日志：`sr_gate allowed`、`sr_runtime_redirect snippet=...\sr\nvngx_dlss.dll`、
+  `sr_install installed family=mvlo_hdr`、`sr_family chosen=true set=int8_mvlo_hdr_res_hdr_sm_86 sm=86`、
+  `sr_evaluate cubin=14 images=12 image_bytes=2401728`（本项目 cubin 真跑）；
+- `degenerate []`，颜色 per-plane mean/min/max 与输入基本一致（连续 SDR 值在 HDR 路径偏移很小，
+  不同于 probe 的二值 chess 0.243 vs 0.5）。
+
+### 前提与注意
+- `bin\dlss45\dlssg_sm86\sr\` 需要 0.4.2 发布包的 `nvngx_dlss.dll`(74.2MB) + `sr_kernels.dll`(106.6MB)，
+  成对存在；`.gitignore` 忽略 `vs-dlssg\bin\`，这两个二进制不进仓库，需手动放。
+- INT8 SR 仅 RTX 30 / 20；需驱动 R580+ / CUDA13。
+- `IsHDR` 强制按 linear 解释颜色。合成连续值实测无明显偏移，但**真实 SDR 视频**的颜色/gamma 仍需单独验证。
+- 旧结论第 2 条（LDR 族被设计拒绝）依旧成立——本更新只是用 `IsHDR` 把输入"当作" HDR 路由进那个族，
+  不是内核支持了 LDR。
