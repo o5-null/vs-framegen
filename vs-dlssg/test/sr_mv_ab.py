@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 import numpy as np
 import vapoursynth as vs
@@ -139,12 +140,14 @@ def main():
 
     rows = []
     for n in range(N):
+        t0 = time.perf_counter()
         f = out.get_frame(n)
+        ms = (time.perf_counter() - t0) * 1000.0
         got = [np.asarray(f[p], dtype=np.float32) for p in range(3)]
         # 逐帧对 GT 算 PSNR/SSIM（三平面平均）
         ps = float(np.mean([psnr(gt[n][p], got[p], data_range=1.0) for p in range(3)]))
         ss = float(np.mean([ssim(gt[n][p], got[p], data_range=1.0) for p in range(3)]))
-        rows.append({"n": n, "psnr": round(ps, 3), "ssim": round(ss, 5)})
+        rows.append({"n": n, "psnr": round(ps, 3), "ssim": round(ss, 5), "ms": round(ms, 3)})
 
     warm = rows[WARMUP:]
     result = {
@@ -153,6 +156,7 @@ def main():
         "warmup": WARMUP,
         "psnr_mean": round(float(np.mean([r["psnr"] for r in warm])), 3),
         "ssim_mean": round(float(np.mean([r["ssim"] for r in warm])), 5),
+        "ms_mean": round(float(np.mean([r["ms"] for r in warm])), 3),
         "per_frame": rows,
     }
     print("SR_MV_AB " + json.dumps(result))

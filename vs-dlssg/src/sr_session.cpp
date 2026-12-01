@@ -37,7 +37,24 @@ int g_ngxRefCount = 0;
 
 constexpr unsigned kNgxProjectId = 102100511;
 // The `[SuperResolution] Mode` the session needs while the proxy loads; see srRaiseIniMode.
-constexpr const char* kSrIniMode = "Mode=M-INT8";
+// Default is M-INT8 (this project's sm86 INT8 kernels). VDLSSG_SR_MODE=M-FP16 selects
+// NVIDIA's own FP16 kernels instead -- used only for A/B timing/quality comparison.
+std::string srIniMode() {
+  static const std::string mode = []() -> std::string {
+    const char* env = std::getenv("VDLSSG_SR_MODE");
+    if (env && (env[0] == 'M' || env[0] == 'L')) return std::string("Mode=") + env;
+    return std::string("Mode=M-INT8");
+  }();
+  return mode;
+}
+
+// The backend reads [SuperResolution] Mode on the first SR evaluation, not while the proxy loads:
+// restoring the ini right after LoadLibraryW made every run fall back to NVIDIA's kernels (measured
+// with VDLSSG_SR_MODE unset: no sr_family/sr_kernel_set in the log and the output matched the FP16
+// path bit for bit). The raised value therefore stays in the file until the first successful
+// evaluation, and srRestoreIniMode() runs there.
+std::wstring g_srIniPendingPath;
+std::wstring g_srIniPendingPrevious;
 
 std::string describe(const char* stage, NVSDK_NGX_Result result) {
   char buf[256];
@@ -83,13 +100,13 @@ std::wstring srRaiseIniMode(const std::wstring& iniPath) {
   const size_t modeEnd = text.find('\n', valueAt);
   const std::string previous = text.substr(
       valueAt, modeEnd == std::string::npos ? std::string::npos : modeEnd - valueAt);
-  if (previous == kSrIniMode) return {};
+  if (previous == srIniMode()) return {};
   if (FILE* backup = nullptr; _wfopen_s(&backup, srIniBackupPath(iniPath).c_str(), L"wb") == 0 &&
                              backup) {
     std::fwrite(text.data(), 1, text.size(), backup);
     std::fclose(backup);
   }
-  text.replace(valueAt, previous.size(), kSrIniMode);
+  text.replace(valueAt, previous.size(), srIniMode());
   if (_wfopen_s(&f, iniPath.c_str(), L"wb") != 0 || !f) return {};
   std::fwrite(text.data(), 1, text.size(), f);
   std::fclose(f);
@@ -107,9 +124,9 @@ void srRestoreIniMode(const std::wstring& iniPath, const std::wstring& previous)
   std::fclose(f);
   const size_t header = text.find("[SuperResolution]");
   if (header == std::string::npos) return;
-  const size_t at = text.find(kSrIniMode, header);
+  const size_t at = text.find(srIniMode(), header);
   if (at == std::string::npos) return;
-  text.replace(at, sizeof(kSrIniMode) - 1, std::string(previous.begin(), previous.end()));
+  text.replace(at, srIniMode().size(), std::string(previous.begin(), previous.end()));
   if (_wfopen_s(&f, iniPath.c_str(), L"wb") != 0 || !f) return;
   std::fwrite(text.data(), 1, text.size(), f);
   std::fclose(f);
@@ -231,7 +248,12 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
   srRecoverIniMode(ini, log);
   const std::wstring previous = srRaiseIniMode(ini);
   const HMODULE proxy = LoadLibraryW(path.c_str());
-  srRestoreIniMode(ini, previous);
+  // Keep the raised mode until the first evaluation: the backend reads the ini there, not here, so
+  // restoring now would hand SR back to NVIDIA's kernels. srRestoreIniMode() runs in evaluateUploaded.
+  if (!previous.empty()) {
+    g_srIniPendingPath = ini;
+    g_srIniPendingPrevious = previous;
+  }
   if (log) {
     std::fprintf(stderr, "[vdlssg sr] proxy %ls %s (ini mode was %ls)\n", path.c_str(),
                  proxy ? "loaded" : "failed", previous.empty() ? L"unchanged" : previous.c_str());
@@ -545,6 +567,13 @@ bool SrSession::Impl::evaluateUploaded(bool reset, GenerateResult& result, std::
   }
   gpu->recordEvaluated();
 
+  // The first successful evaluation is when the backend read [SuperResolution] Mode; now put the
+  // pack's own value back (see g_srIniPendingPath), so INT8 routing is not left behind in the file.
+  if (!g_srIniPendingPath.empty()) {
+    srRestoreIniMode(g_srIniPendingPath, g_srIniPendingPrevious);
+    g_srIniPendingPath.clear();
+    g_srIniPendingPrevious.clear();
+  }
   result = GenerateResult{};
   // Set here, not by the caller: this result only ever means "the SR pass produced a frame in
   // srOut_", and the frame generator reads that as its cue to hand this session's motion field down.
