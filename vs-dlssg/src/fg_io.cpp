@@ -643,10 +643,11 @@ bool fgReadbackColor(Gpu& gpu, const fg::PlaneSink& out, uint32_t width, uint32_
   return true;
 }
 
-// Motion field in the runtime's convention: R16G16_FLOAT per texel, units of frame pixels
-// (mvecScale is 1/w,1/h regardless of how coarse the texture is), pointing from this frame back
-// to the previous one. The texture covers gpu.motionWidth() x gpu.motionHeight(), which equals the
-// frame size for a per-pixel field and half of it for a per-2x2-block field.
+// Motion field handed to the runtime: R16G16_FLOAT per texel, in frame pixel units, pointing from
+// this frame back to the previous one. ANR keeps MvecScale at (1,1) and normalises inside the
+// provider (see fgBuildEvalOptions), unlike DLSS-G's 1/w,1/h. The texture covers
+// gpu.motionWidth() x gpu.motionHeight(), which equals the frame size for a per-pixel field and
+// half of it for a per-2x2-block field.
 bool fgUploadMotion(Gpu& gpu, const fg::PlaneView& mv, std::string& error) {
   uint8_t* base = gpu.mapMotion(error);
   if (!base) return false;
@@ -793,8 +794,11 @@ void fgBuildEvalOptions(NVSDK_NGX_DLSSG_Opt_Eval_Params& o, uint32_t width, uint
     o.clipToPrevClip[i][i] = 1.0f;
     o.prevClipToClip[i][i] = 1.0f;
   }
-  o.mvecScale[0] = 1.0f / float(width);
-  o.mvecScale[1] = 1.0f / float(height);
+  // ANR consumes pixel-unit motion and normalises it inside the provider, so its MvecScale must
+  // stay at (1,1). Scaling by 1/w,1/h here (the DLSS-G convention kept in ngx_session.cpp) shrinks
+  // every vector a second time and leaves the pack with almost no motion to work from.
+  o.mvecScale[0] = 1.0f;
+  o.mvecScale[1] = 1.0f;
   o.cameraUp[1] = 1.0f;
   o.cameraRight[0] = 1.0f;
   o.cameraFwd[2] = 1.0f;

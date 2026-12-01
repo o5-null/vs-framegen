@@ -63,6 +63,11 @@
 #define FG_SESSION_HEADER "anr_session.h"
 #define FG_SESSION_NS anr
 #define FG_SESSION_CLASS AnrSession
+// ANR keeps a rolling history of fed pairs inside the provider. A held pair never reaches
+// session->generate(), so the next real evaluate would still interpolate against a stale pair.
+// This switch makes the filter reset that history on every hold; the other engines have nothing
+// equivalent and compile the call away.
+#define FG_SESSION_RESET_ON_HOLD 1
 // The Apex Neural Rendering FG package: dlssg\ (nvngx_dlssg.dll, nr_fg.ini, kernels, programs,
 // path_table.json, size_table.json). The provider resolves everything relative to itself, so the
 // whole "Apex Neural Rendering FG" folder lives under this directory.
