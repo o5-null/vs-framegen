@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "fg_types.h"
 #include "ngx_session.h"  // SrTarget + the shared upload/readback helpers
@@ -149,6 +150,11 @@ class Gpu {
 
   ID3D12Resource* colorTexture() const { return color_.Get(); }
   ID3D12Resource* outputTexture() const { return output_.Get(); }
+  // Official multi-frame batch: output UAV for generated frame `index` (0-based). Null when index
+  // is past the currently allocated array; ensureMultiOutput() must be called first.
+  ID3D12Resource* multiOutputTexture(uint32_t index) const {
+    return index < multiOutputs_.size() ? multiOutputs_[index].Get() : nullptr;
+  }
   // A second colour-sized UAV target. DLSS-G wants pOutputRealFrame every evaluation: the runtime
   // writes the real frame it just took in there, and the ANR pack uses that slot to advance its real
   // frame queue. Leaving it null made the pack return the previous pair's interpolation.
@@ -198,6 +204,27 @@ class Gpu {
 
   const uint8_t* mapReadback(std::string& error);
   void unmapReadback();
+
+  // ---- Official multi-frame host shape -------------------------------------------------------
+  // ANR's own replay host drives one EvaluateFeature per generated frame, back-to-back in a SINGLE
+  // command list, each writing a DIFFERENT output UAV, then copies all outputs into one segmented
+  // readback and submits once. Our legacy path evaluates once per slot in its own submit+wait,
+  // which breaks the pack's state machine for count>1 (see docs/anr-multi-frame-diagnosis-2026-12-01.md).
+  // These helpers implement that batch shape. Only the RGB (non-YUV) path uses it for now.
+  // Ensure `count` colour-sized output textures and one readback buffer segmented into `count`
+  // slots exist. Idempotent: grows capacity, never shrinks. Returns the segment stride in bytes.
+  uint32_t ensureMultiOutput(uint32_t count, std::string& error);
+  uint32_t multiReadbackStride() const { return multiReadbackStride_; }
+  // Start-of-batch: global UAV barrier + constant field upload + transition all output UAVs and
+  // the real-frame UAV into UAV usage, mirroring recordPreEvaluate but for the whole array.
+  // `copyMotion` re-copies a caller-supplied motion field (changed every pair) like the legacy path.
+  void recordMultiPreEvaluate(uint32_t count, bool copyMotion = false);
+  // End-of-batch: copy each output UAV into segment i of the segmented readback buffer, then
+  // transition them back to NON_PIXEL_SHADER_RESOURCE. One submit follows in endAndWait.
+  void recordMultiPostEvaluate(uint32_t count);
+  const uint8_t* mapMultiReadback(std::string& error);
+  void unmapMultiReadback();
+
   // Diagnostic: copy the runtime's colour output into the readback buffer so the host can hash it
   // and tell "the runtime returns the same frame" apart from "our conversion loses it".
   void recordOutputProbe();
@@ -375,6 +402,12 @@ class Gpu {
   ComPtr<ID3D12Resource> color_, output_, real_, depth_, motion_;
   ComPtr<ID3D12Resource> colorUpload_, depthUpload_, motionUpload_, readback_;
   ComPtr<ID3D12Resource> disable_, disableUpload_, disableReadback_;
+  // Official multi-frame batch shape: one output UAV per generated frame and one segmented
+  // readback buffer. Grown lazily by ensureMultiOutput(); unused on the legacy single-slot path.
+  std::vector<ComPtr<ID3D12Resource>> multiOutputs_;
+  std::vector<D3D12_RESOURCE_STATES> multiOutputStates_;
+  ComPtr<ID3D12Resource> multiReadback_;
+  uint32_t multiReadbackStride_ = 0;
   // Fused YUV readback path (see enableYuv420).
   ComPtr<ID3D12Resource> yuv_, yuvReadback_;
   ComPtr<ID3D12DescriptorHeap> yuvHeap_;

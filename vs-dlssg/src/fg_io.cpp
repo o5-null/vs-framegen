@@ -348,6 +348,38 @@ inline uint16_t expand10To(uint32_t v, int bits) {
   }
 }
 
+// Unpack one colour readback plane (RGBA16F or R10G10B10A2) into three float planes.
+// Factored out of fgReadbackColor so the official multi-frame batch readback decodes with identical
+// arithmetic: `raw` is the segment base and `pitch` its row pitch.
+void unpackRgbReadback(const uint8_t* raw, size_t pitch, bool tenBit, uint32_t width,
+                       uint32_t height, const fg::PlaneSink& out) {
+  fgParallelRows(height, [&](uint32_t y0, uint32_t y1) {
+    for (uint32_t y = y0; y < y1; ++y) {
+      float* r = reinterpret_cast<float*>(out.data[0] + size_t(y) * out.stride[0]);
+      float* g = reinterpret_cast<float*>(out.data[1] + size_t(y) * out.stride[1]);
+      float* b = reinterpret_cast<float*>(out.data[2] + size_t(y) * out.stride[2]);
+      if (tenBit) {
+        const auto* src = reinterpret_cast<const uint32_t*>(raw + size_t(y) * pitch);
+        for (uint32_t x = 0; x < width; ++x) {
+          const uint32_t v = src[x];
+          r[x] = from10(v);
+          g[x] = from10(v >> 10);
+          b[x] = from10(v >> 20);
+        }
+        continue;
+      }
+      const auto* src = reinterpret_cast<const uint16_t*>(raw + size_t(y) * pitch);
+      uint32_t x = 0;
+      for (; x + 4 <= width; x += 4) unpackRgba4(src + size_t(x) * 4, r + x, g + x, b + x);
+      for (; x < width; ++x) {
+        r[x] = halfToFloatFast(src[size_t(x) * 4 + 0]);
+        g[x] = halfToFloatFast(src[size_t(x) * 4 + 1]);
+        b[x] = halfToFloatFast(src[size_t(x) * 4 + 2]);
+      }
+    }
+  });
+}
+
 }  // namespace
 
 DXGI_FORMAT fgColorFormatFor(fg::Engine engine) { return colorFormatFor(engine); }
@@ -641,6 +673,23 @@ bool fgReadbackColor(Gpu& gpu, const fg::PlaneSink& out, uint32_t width, uint32_
   });
   gpu.unmapReadback();
   return true;
+}
+
+bool fgReadbackColorSlot(Gpu& gpu, uint32_t slot, const fg::PlaneSink& out, uint32_t width,
+                         uint32_t height, std::string& error) {
+  // RGB only: the batch path is used by the geometry/quality tests, whose sinks are planar RGBS.
+  const uint8_t* base = gpu.mapMultiReadback(error);
+  if (!base) return false;
+  const uint8_t* raw = base + size_t(slot) * gpu.multiReadbackStride();
+  const bool tenBit = gpu.colorFormat() == DXGI_FORMAT_R10G10B10A2_UNORM;
+  unpackRgbReadback(raw, size_t(gpu.colorRowPitch()), tenBit, width, height, out);
+  gpu.unmapMultiReadback();
+  return true;
+}
+
+void fgReadbackColorFromRaw(const uint8_t* raw, size_t pitch, bool tenBit, uint32_t width,
+                            uint32_t height, const fg::PlaneSink& out) {
+  unpackRgbReadback(raw, pitch, tenBit, width, height, out);
 }
 
 // Motion field handed to the runtime: R16G16_FLOAT per texel, in frame pixel units, pointing from

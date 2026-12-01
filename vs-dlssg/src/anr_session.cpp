@@ -666,6 +666,21 @@ struct AnrSession::Impl {
   int camera = 0;
   float affinePrev[6] = {0, 0, 0, 0, 0, 0};
   float affineCur[6] = {0, 0, 0, 0, 0, 0};
+
+  // Official-shape batch: one pair's `count` generated frames, decoded once and reused by every
+  // slot of that pair. A new pair (newFrame) runs `count` EvaluateFeature calls in a single command
+  // list, each into its own output UAV, then one submit and one segmented readback. `fg_filter`
+  // still calls generate() once per output slot; the later slots hit this cache instead of evaluating
+  // again, which is what keeps the pack's multi-frame state machine in the shape its host expects.
+  struct BatchCache {
+    bool valid = false;
+    int64_t pairIndex = -1;
+    uint64_t streamId = 0;
+    uint32_t count = 0;
+    uint32_t stride = 0;
+    std::vector<uint8_t> bytes;  // count * stride, copied once out of the mapped readback
+    double evalMs = 0.0, gpuMs = 0.0, copyMs = 0.0;  // timings of the one batch submit
+  } batch;
   // The pack needs two real frames of history before it can interpolate. An evaluate answers with
   // the interpolation of the two frames pushed before it, so the first two pushes of a stream have
   // nothing to answer and leave the output target untouched; the host holds the real frame there.
@@ -676,6 +691,10 @@ struct AnrSession::Impl {
   void shutdown();
   bool runPass(bool reset, bool copyColor, bool copyMotion, uint32_t multiFrameCount,
                uint32_t multiFrameIndex, const float* cameraAffine, std::string& error);
+  // Official multi-frame shape: `count` evaluates in one command list, each into its own output UAV,
+  // one submit, then copy all segments into `batch`. `color`/`motion` must already be uploaded.
+  bool runPassBatch(bool reset, bool copyColor, bool copyMotion, uint32_t count,
+                    const float* cameraAffine, std::string& error);
 };
 
 AnrSession::AnrSession() : impl_(std::make_unique<Impl>()) {}
@@ -873,6 +892,82 @@ bool AnrSession::Impl::runPass(bool reset, bool copyColor, bool copyMotion,
   return true;
 }
 
+bool AnrSession::Impl::runPassBatch(bool reset, bool copyColor, bool copyMotion, uint32_t count,
+                                    const float* cameraAffine, std::string& error) {
+  if (!initialized) {
+    error = "vanr: the session is not initialised";
+    return false;
+  }
+  const uint32_t stride = gpu->ensureMultiOutput(count, error);
+  if (stride == 0) {
+    return false;
+  }
+  if (!gpu->begin(error)) {
+    return false;
+  }
+  gpu->recordDisableReset();
+  if (copyColor) gpu->recordUploadColor();
+  gpu->recordMultiPreEvaluate(count, copyMotion);
+
+  // One EvaluateFeature per MultiFrameIndex, all in this single command list, each writing its own
+  // output UAV (the official replay host's shape). BackbufferFrameID is shared by the whole pair.
+  params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, pushFrameId);
+  for (uint32_t index = 1; index <= count; ++index) {
+    NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
+    // The official host passes the same reset flag to every index of a real frame (frame.reset is
+    // defined once per real frame, not per index), so do the same here.
+    vdlssg::fgBuildEvalOptions(opt, width, height, reset, camera, cameraAffine);
+    opt.multiFrameCount = count;
+    opt.multiFrameIndex = index;
+    opt.colorBuffersHDR =
+        (vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+    NVSDK_NGX_D3D12_DLSSG_Eval_Params eval{};
+    eval.pBackbuffer = gpu->colorTexture();
+    eval.pHudless = gpu->colorTexture();
+    eval.pDepth = gpu->depthTexture();
+    eval.pMVecs = gpu->motionTexture();
+    eval.pOutputInterpFrame = gpu->multiOutputTexture(index - 1);
+    eval.pOutputRealFrame = gpu->realTexture();
+    eval.pOutputDisableInterpolation = gpu->disableTexture();
+
+    const NVSDK_NGX_Result result =
+        evaluateDlssg(*params, provider, gpu->list(), feature, eval, opt);
+    if (NVSDK_NGX_FAILED(result)) {
+      error = describe("EvaluateFeature (batch)", result);
+      return false;
+    }
+    gpu->recordEvaluated();
+  }
+  gpu->recordMultiPostEvaluate(count);
+  gpu->recordDisableReadback();
+  if (!gpu->endAndWait(error)) {
+    return false;
+  }
+
+  const GpuTimings timings = gpu->timings();
+  if (timings.valid) {
+    passGpuEvalMs += timings.evaluateMs;
+    passGpuTotalMs += timings.totalMs;
+    passCopyMs += timings.copyMs;
+  }
+
+  // Copy the whole segmented readback to host memory in one map. The per-slot decode no longer needs
+  // the GPU, so the intermediate slots of this pair are pure memory reads.
+  const uint8_t* base = gpu->mapMultiReadback(error);
+  if (!base) {
+    return false;
+  }
+  batch.stride = stride;
+  batch.count = count;
+  batch.bytes.assign(base, base + size_t(stride) * count);
+  batch.evalMs = passGpuEvalMs;
+  batch.gpuMs = passGpuTotalMs;
+  batch.copyMs = passCopyMs;
+  gpu->unmapMultiReadback();
+  return true;
+}
+
 AnrSession::~AnrSession() = default;
 
 AnrSession* AnrSession::acquire(const Config& config, std::string& error) {
@@ -1028,6 +1123,12 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // midpoint slot came back exactly on prev instead of halfway between the two.
   const bool newFrame = !samePair;
   const bool firstPush = newFrame && impl.pushedFrames == 0;
+  // The official replay host evaluates all `count` indices of a real frame in one command list, each
+  // into its own output UAV, then submits once. Our legacy shape (one evaluate + submit per slot)
+  // breaks the pack's multi-frame state machine for count>1. Use the batch shape for RGB multi-frame;
+  // 2x (count==1) keeps the proven single-evaluate path, and YUV keeps the fused readback path.
+  const bool useBatch = multiFrameCount > 1 && !yuv420;
+
   if (newFrame) {
     const double begin = nowMs();
     if (!vdlssg::fgUploadColor(*impl.gpu, cur, impl.width, impl.height, format, error)) {
@@ -1052,9 +1153,29 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     uploadMs += nowMs() - begin;
   }
 
-  if (!impl.runPass(firstPush, !samePair, uploadCurMv, multiFrameCount, multiFrameIndex,
-                    impl.affineCur, error)) {
-    return false;
+  bool batchBuilt = false;
+  if (useBatch) {
+    if (newFrame || !impl.batch.valid || impl.batch.pairIndex != pairIndex ||
+        impl.batch.count != multiFrameCount || impl.batch.streamId != streamId) {
+      if (!impl.runPassBatch(firstPush, !samePair, uploadCurMv, multiFrameCount, impl.affineCur,
+                             error)) {
+        return false;
+      }
+      impl.batch.valid = true;
+      impl.batch.pairIndex = pairIndex;
+      impl.batch.streamId = streamId;
+      impl.batch.count = multiFrameCount;
+      batchBuilt = true;
+    }
+    impl.passGpuEvalMs = impl.batch.evalMs;
+    impl.passGpuTotalMs = impl.batch.gpuMs;
+    impl.passCopyMs = impl.batch.copyMs;
+    (void)batchBuilt;
+  } else {
+    if (!impl.runPass(firstPush, !samePair, uploadCurMv, multiFrameCount, multiFrameIndex,
+                      impl.affineCur, error)) {
+      return false;
+    }
   }
   impl.lastPairIndex = pairIndex;
   impl.lastPairValid = true;
@@ -1085,7 +1206,18 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   }
 
   const double readbackStart = nowMs();
-  if (!vdlssg::fgReadbackColor(*impl.gpu, out, impl.width, impl.height, format, error)) {
+  if (useBatch) {
+    // `count` generated frames sit in the cache as `count` segments; multiFrameIndex is 1-based.
+    if (multiFrameIndex == 0 || multiFrameIndex > impl.batch.count) {
+      error = "vanr: batch slot out of range";
+      return false;
+    }
+    const uint8_t* raw = impl.batch.bytes.data() + size_t(multiFrameIndex - 1) * impl.batch.stride;
+    const bool tenBit =
+        vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R10G10B10A2_UNORM;
+    vdlssg::fgReadbackColorFromRaw(raw, size_t(impl.gpu->colorRowPitch()), tenBit, impl.width,
+                                   impl.height, out);
+  } else if (!vdlssg::fgReadbackColor(*impl.gpu, out, impl.width, impl.height, format, error)) {
     return false;
   }
   result.readbackMs = nowMs() - readbackStart;

@@ -2330,4 +2330,139 @@ void Gpu::unmapReadback() {
   readback_->Unmap(0, &none);
 }
 
+// ---- Official multi-frame host shape ---------------------------------------------------------
+// ANR's own replay host (record/replay/ngx_generator.cpp) drives one EvaluateFeature per generated
+// frame, back-to-back in a single command list, each writing a DIFFERENT output UAV, then copies
+// every UAV into one segmented readback and submits once. The legacy path evaluates once per slot
+// in its own submit+wait, which breaks the pack's state machine for count>1.
+uint32_t Gpu::ensureMultiOutput(uint32_t count, std::string& error) {
+  if (count == 0) {
+    error = "ensureMultiOutput: count must be positive";
+    return 0;
+  }
+  // One footprint-sized, 512-aligned segment per generated frame. colorUploadBytes_ already covers
+  // the full placed footprint (rows padded to the copy pitch); align the segment to the D3D12
+  // texture-placement requirement so each CopyTextureRegion starts on a legal boundary.
+  const uint64_t stride = (colorUploadBytes_ + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
+                          ~(uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) - 1);
+
+  // Grow the output UAV array only; never shrink, so a smaller multiplier reuses the allocation.
+  if (count > multiOutputs_.size()) {
+    D3D12_RESOURCE_DESC tex{};
+    tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    tex.Width = width_;
+    tex.Height = height_;
+    tex.DepthOrArraySize = 1;
+    tex.MipLevels = 1;
+    tex.Format = colorFormat_;
+    tex.SampleDesc.Count = 1;
+    tex.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto dh = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+    for (uint32_t i = uint32_t(multiOutputs_.size()); i < count; ++i) {
+      ComPtr<ID3D12Resource> texRes;
+      HRESULT r = device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &tex,
+                                                   D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                   IID_PPV_ARGS(&texRes));
+      if (FAILED(r)) {
+        error = hr("CreateCommittedResource (multi output)", r);
+        return 0;
+      }
+      multiOutputs_.push_back(texRes);
+      multiOutputStates_.push_back(D3D12_RESOURCE_STATE_COMMON);
+    }
+  }
+
+  // The segmented readback buffer must cover `count` segments. Recreate it whenever the current
+  // buffer is too small (which happens when the UAV array grew, or the footprint changed).
+  const uint64_t needed = stride * count;
+  D3D12_RESOURCE_DESC rb{};
+  rb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rb.Width = needed;
+  rb.Height = 1;
+  rb.DepthOrArraySize = 1;
+  rb.MipLevels = 1;
+  rb.SampleDesc.Count = 1;
+  rb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  const auto rh = heapProps(D3D12_HEAP_TYPE_READBACK);
+  if (!multiReadback_ || multiReadbackStride_ != stride ||
+      multiReadback_->GetDesc().Width < needed) {
+    HRESULT r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &rb,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&multiReadback_));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (multi readback)", r);
+      return 0;
+    }
+  }
+  multiReadbackStride_ = uint32_t(stride);
+  return multiReadbackStride_;
+}
+
+void Gpu::recordMultiPreEvaluate(uint32_t count, bool copyMotion) {
+  mark(0);
+  // Mirror recordPreEvaluate: global UAV barrier (so the previous batch's writes are visible),
+  // one-time constant depth/motion upload, then transition every batch output plus the real-frame
+  // target into UNORDERED_ACCESS before the first EvaluateFeature.
+  D3D12_RESOURCE_BARRIER flush{};
+  flush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  flush.UAV.pResource = nullptr;
+  list_->ResourceBarrier(1, &flush);
+
+  if (!constantInputsCopied_) {
+    copyUploadToTexture(depthUpload_.Get(), depthFootprint_, depth_.Get(), depthState_);
+    copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
+    constantInputsCopied_ = true;
+  } else if (copyMotion) {
+    copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
+  }
+  for (uint32_t i = 0; i < count && i < multiOutputStates_.size(); ++i) {
+    transition(multiOutputs_[i].Get(), multiOutputStates_[i],
+               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
+  transition(real_.Get(), realState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  mark(1);
+}
+
+void Gpu::recordMultiPostEvaluate(uint32_t count) {
+  // Copy each generated frame's UAV into its own segment of the shared readback buffer, then put
+  // the texture back into NON_PIXEL_SHADER_RESOURCE like the single-slot path does.
+  for (uint32_t i = 0; i < count && i < multiOutputs_.size(); ++i) {
+    transition(multiOutputs_[i].Get(), multiOutputStates_[i],
+               D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = multiReadback_.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = colorFootprint_;
+    dst.PlacedFootprint.Offset = uint64_t(multiReadbackStride_) * i;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = multiOutputs_[i].Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    transition(multiOutputs_[i].Get(), multiOutputStates_[i],
+               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  }
+  mark(3);
+}
+
+const uint8_t* Gpu::mapMultiReadback(std::string& error) {
+  if (!multiReadback_) {
+    error = "multi readback buffer not allocated";
+    return nullptr;
+  }
+  void* p = nullptr;
+  D3D12_RANGE read{0, size_t(multiReadback_->GetDesc().Width)};
+  if (FAILED(multiReadback_->Map(0, &read, &p))) {
+    error = "Map multi readback failed";
+    return nullptr;
+  }
+  return static_cast<const uint8_t*>(p);
+}
+
+void Gpu::unmapMultiReadback() {
+  D3D12_RANGE none{0, 0};
+  multiReadback_->Unmap(0, &none);
+}
+
 }  // namespace vdlssg

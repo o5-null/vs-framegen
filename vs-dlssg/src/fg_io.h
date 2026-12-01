@@ -39,6 +39,16 @@ bool fgUploadColor(Gpu& gpu, const fg::PlaneView& frame, uint32_t width, uint32_
 bool fgReadbackColor(Gpu& gpu, const fg::PlaneSink& out, uint32_t width, uint32_t height,
                      const fg::ColorFormat& format, std::string& error);
 
+// Official multi-frame batch readback: decode generated frame `slot` from segment `slot` of the
+// segmented readback buffer (RGB path only; a YUV caller must use the single-slot fgReadbackColor).
+// The buffer is mapped/unmapped internally around the copy.
+bool fgReadbackColorSlot(Gpu& gpu, uint32_t slot, const fg::PlaneSink& out, uint32_t width,
+                         uint32_t height, std::string& error);
+// Decode one RGB readback plane already resident in host memory (used by the batch cache, which
+// copies all segments out of the mapped buffer in one go and decodes each slot on demand).
+void fgReadbackColorFromRaw(const uint8_t* raw, size_t pitch, bool tenBit, uint32_t width,
+                            uint32_t height, const fg::PlaneSink& out);
+
 // Motion field: R16G16_FLOAT per texel, units of frame pixels.
 bool fgUploadMotion(Gpu& gpu, const fg::PlaneView& mv, std::string& error);
 
