@@ -37,7 +37,7 @@ int g_ngxRefCount = 0;
 
 constexpr unsigned kNgxProjectId = 102100511;
 // The `[SuperResolution] Mode` the session needs while the proxy loads; see srRaiseIniMode.
-constexpr const char* kSrIniMode = "Mode=M-FP16";
+constexpr const char* kSrIniMode = "Mode=M-INT8";
 
 std::string describe(const char* stage, NVSDK_NGX_Result result) {
   char buf[256];
@@ -213,8 +213,12 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
   // version.dll). Without it NGX only finds the driver's own snippets -- and the DLSS SR one is
   // typically not published there, so SuperSampling.Available comes back 0. Load it before the SR
   // Init; if it is absent, Init still runs against whatever the driver offers.
-  if (GetModuleHandleW(L"version.dll")) return;
+  // Only skip when this pack's proxy is already loaded. GetModuleHandleW(L"version.dll") matches
+  // the system version.dll that VapourSynth/Python preload by basename, so it skipped the backend
+  // proxy entirely -- and with it the sm86 INT8 SR kernels. Same-basename DLLs from different
+  // paths load as separate modules, so the full path is the correct check.
   const std::wstring path = proxyDir + L"\\version.dll";
+  if (GetModuleHandleW(path.c_str())) return;
   if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
     if (log) std::fprintf(stderr, "[vdlssg sr] %ls not found, using the driver's snippets\n", path.c_str());
     return;
@@ -453,7 +457,13 @@ bool SrSession::Impl::srCreateFeature(NVSDK_NGX_Handle*& created, NVSDK_NGX_Para
   create.Feature.InTargetWidth = outWidth;
   create.Feature.InTargetHeight = outHeight;
   create.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_MaxPerf;
-  create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_None;
+  // The pack's INT8 cubins cover only the HDR + low-resolution-motion family
+  // (int8_mvlo_hdr_res_hdr_sm_86); the LDR family is refused by design. Declaring both flags is what
+  // routes the frame to that cubin set instead of the runtime's own kernels (see
+  // docs/sr-capability-2026-11-30.md and the srprobe experiment). IsHDR also tells the runtime the
+  // colour is linear, which the caller must present; MVLowRes must match how the motion texture is fed.
+  create.InFeatureCreateFlags =
+      NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
   create.InEnableOutputSubrects = false;
 
   if (!gpu->begin(error)) return false;

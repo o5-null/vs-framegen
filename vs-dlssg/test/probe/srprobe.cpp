@@ -445,7 +445,10 @@ int wmain(int argc, wchar_t** argv) {
   create.Feature.InTargetWidth = outW;
   create.Feature.InTargetHeight = outH;
   create.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_MaxPerf;
-  create.InFeatureCreateFlags = 0;  // LDR input: sRGB-encoded, 0..1
+  // The int8 kernel set covers family mvlo_hdr (low-res MV + HDR). Setting both flags makes the
+  // backend route to it instead of the LDR (mvhi_ldr) family it refuses by design.
+  create.InFeatureCreateFlags =
+      NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
   create.InEnableOutputSubrects = false;
 
   NVSDK_NGX_Handle* feature = nullptr;
