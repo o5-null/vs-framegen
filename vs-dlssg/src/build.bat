@@ -62,7 +62,7 @@ if not "%EXTRA_INC%"=="" set INC_ARG=/I"%EXTRA_INC%"
 if not "%EXTRA_LIBDIR%"=="" set LIB_ARG=/LIBPATH:"%EXTRA_LIBDIR%" vulkan-1.lib
 echo [build] %NAME%
 if not exist "..\obj\%NAME%" mkdir "..\obj\%NAME%"
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D%PROFILE% %EXTRA_DEF% /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" /I"%ROOT%..\third_party\nvof" %INC_ARG% ^
+cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /D%PROFILE% %EXTRA_DEF% /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" /I"%ROOT%..\third_party\nvof" %INC_ARG% ^
    /Fo:..\obj\%NAME%\ /Fe:..\bin\%NAME%.dll ^
    %SOURCES% ^
    /link /DLL /SUBSYSTEM:WINDOWS ^

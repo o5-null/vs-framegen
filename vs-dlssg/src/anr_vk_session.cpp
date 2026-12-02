@@ -1302,9 +1302,10 @@ bool AnrVkSession::generate(const PlaneView& /*prev*/, const PlaneView& cur, con
   const bool primed = d.pushedFrames > 2;
   result.suppressed = !primed || (suppressed && multiFrameCount <= 1);
   if (d.config.log) {
-    std::fprintf(stderr, "[vanrvk] pair=%lld pack=%.2f batch=%.2f suppressed=%d primed=%d pushed=%u ms\n",
+    std::fprintf(stderr, "[vanrvk] pair=%lld pack=%.2f batch=%.2f suppressed=%d primed=%d pushed=%llu ms\n",
                  static_cast<long long>(pairIndex), ms(tPack0, tPack1), ms(tPack1, tBatch1),
-                 result.suppressed ? 1 : 0, primed ? 1 : 0, d.pushedFrames);
+                 result.suppressed ? 1 : 0, primed ? 1 : 0,
+                 static_cast<unsigned long long>(d.pushedFrames));
   }
   if (result.suppressed) {
     result.wallMs = msSince(t0);
