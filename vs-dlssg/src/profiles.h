@@ -73,8 +73,23 @@
 // whole "Apex Neural Rendering FG" folder lives under this directory.
 #define FG_PROXY_DIR L"anr"
 
+#elif defined(FG_PLUGIN_VANRVK)
+
+// The same ANR package, driven through its Vulkan exports on a device this plugin creates itself:
+// one command buffer evaluates every multi-frame slot and a single staging copy brings the RGB
+// planes back, instead of the D3D12 session's bridge and per-slot readback. Output is still a
+// plain CPU VapourSynth frame, so no VS Vulkan API is involved.
+#define FG_NS "vanrvk"
+#define FG_DESC "Apex Neural Rendering frame interpolation (Vulkan)"
+#define FG_ENGINE fg::Engine::Anr
+#define FG_SESSION_HEADER "anr_vk_session.h"
+#define FG_SESSION_NS anrvk
+#define FG_SESSION_CLASS AnrVkSession
+#define FG_SESSION_RESET_ON_HOLD 1
+#define FG_PROXY_DIR L"anr"
+
 #else
-#error "select a plugin profile: FG_PLUGIN_VDLSSG, FG_PLUGIN_VXESSFG, FG_PLUGIN_VVFG, FG_PLUGIN_VFSR4 or FG_PLUGIN_VANR"
+#error "select a plugin profile: FG_PLUGIN_VDLSSG, FG_PLUGIN_VXESSFG, FG_PLUGIN_VVFG, FG_PLUGIN_VFSR4, FG_PLUGIN_VANR or FG_PLUGIN_VANRVK"
 #endif
 
 // Control build for the supersampling repro: the DLSS super resolution session without a frame

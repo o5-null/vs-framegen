@@ -34,6 +34,10 @@ rem ANR is an OptiScaler-style custom provider: the host loads its nvngx_dlssg.d
 rem the D3D12 exports with its own NVSDK_NGX_Parameter, so no _nvngx.dll is involved. It shares the
 rem D3D12 GPU helper and the pixel IO with the NGX engines.
 call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp" || goto build_failed
+rem vanrvk drives the same ANR package through its Vulkan exports on a device it creates itself:
+rem one command buffer for all multi-frame slots and one staging readback. Output is still a CPU
+rem frame, so it needs the Vulkan loader but not the VS Vulkan API.
+call :build_one vanrvk FG_PLUGIN_VANRVK "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp anr_vk_session.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
 rem sront: the DLSS super resolution session alone (sr_session.cpp needs d3d12_ctx and the plane
 rem helpers in ngx_session.cpp), with no frame generation feature in the process. It is the control
 rem for the supersampling repro: same source, same plugin code, only without DLSS-G in the same

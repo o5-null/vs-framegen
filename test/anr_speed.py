@@ -52,11 +52,13 @@ p.add_argument("--frames", type=int, default=40)
 p.add_argument("--no-mv", action="store_true", help="omit motion clip (zero-motion control)")
 p.add_argument("--out", default=None,
                help="override output json path (used by the per-combination driver)")
+p.add_argument("--plugin", default="vanr", help="VapourSynth plugin namespace (vanr or vanrvk)")
+p.add_argument("--dll", default=None, help="override DLL filename under vs-dlssg/bin")
 a = p.parse_args()
 
 RES_MAP = {name: (w, h) for w, h, name in RESOLUTIONS}
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", "vanr.dll"))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", a.dll or (a.plugin + ".dll")))
 
 
 def stage_source(w, h, frames):
@@ -64,6 +66,11 @@ def stage_source(w, h, frames):
     literal prefix before %0Nd) at the target resolution. Returns the pattern."""
     src_dir = os.path.join(ROOT, "测试数据", "results", "anr_speed_frames")
     os.makedirs(src_dir, exist_ok=True)
+    # Clear any sequence left by an earlier, longer run; imwri reads every file matching the
+    # pattern, so a stale tail would make the source longer than the motion clip.
+    for old in os.listdir(src_dir):
+        if old.startswith("src_") and old.lower().endswith(".png"):
+            os.remove(os.path.join(src_dir, old))
     names = sorted(n for n in os.listdir(SRC_PNG) if n.lower().endswith(".png"))
     names = names[:frames]
     for i, n in enumerate(names):
@@ -93,9 +100,11 @@ def measure(src, mv, multi):
     pair_ms = []
     for i in range(a.passes + 1):
         kwargs = dict(multi=multi, scene_threshold=0.0, duplicate_threshold=0.0)
+        if os.environ.get("ANR_LOG"):
+            kwargs["log"] = 1
         if not a.no_mv:
             kwargs["mv"] = mv
-        out = core.vanr.FrameGen(src, **kwargs)  # fresh session each pass
+        out = getattr(core, a.plugin).FrameGen(src, **kwargs)  # fresh session each pass
         if nout is None:
             nout = out.num_frames
         t0 = time.perf_counter()
@@ -129,7 +138,7 @@ outdir = os.path.join(ROOT, "测试数据", "results")
 os.makedirs(outdir, exist_ok=True)
 outpath = a.out or os.path.join(outdir, "anr_speed.json")
 with open(outpath, "w", encoding="utf-8") as fh:
-    json.dump({"source_frames": a.frames, "no_mv": a.no_mv,
+    json.dump({"plugin": a.plugin, "source_frames": a.frames, "no_mv": a.no_mv,
                "passes": a.passes, "reports": reports}, fh,
               indent=2, ensure_ascii=False)
 print("wrote", outpath)

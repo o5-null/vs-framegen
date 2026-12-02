@@ -41,6 +41,7 @@ p.add_argument("--motion", type=float, default=None,
 p.add_argument("--frames", type=int, default=int(os.environ.get("ANR_FRAMES", "41")))
 p.add_argument("--width", type=int, default=int(os.environ.get("ANR_WIDTH", "960")))
 p.add_argument("--height", type=int, default=int(os.environ.get("ANR_HEIGHT", "540")))
+p.add_argument("--plugin", default="vanr", help="FrameGen plugin name (vanr or vanrvk)")
 a = p.parse_args()
 
 BAR_W = 40
@@ -50,7 +51,7 @@ W = a.width
 H = a.height
 
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", "vanr.dll"))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", a.plugin + ".dll"))
 
 # A hard-edged bar shifting STEP px to the right on every frame. std.Expr has no frame-number or
 # coordinate variable (its `x` is the pixel value of the input clip), so the bar sequence is drawn
@@ -95,7 +96,7 @@ def run(multi):
     kwargs = dict(multi=multi, scene_threshold=0.0, duplicate_threshold=0.0)
     if not a.no_mv:
         kwargs["mv"] = mv
-    out = core.vanr.FrameGen(src, **kwargs)
+    out = getattr(core, a.plugin).FrameGen(src, **kwargs)
     nout = out.num_frames
     report = {"multi": multi, "mv": not a.no_mv, "frames": FRAMES, "output_frames": nout,
               "step": STEP, "slots": {}}
