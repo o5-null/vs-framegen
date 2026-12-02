@@ -1874,6 +1874,13 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   const auto tRec = std::chrono::steady_clock::now();
   if (!gpu->begin(error)) return false;
   gpu->recordDisableReset();
+  // recordPreEvaluate no longer refreshes the colour texture by itself (the super resolution pass
+  // writes that texture directly), so a pass whose picture came in through uploadColor has to put it
+  // on the texture here. Without this the engine keeps interpolating whatever the texture held --
+  // an untouched (black) colour texture, which is what made every generated frame flat black.
+  // Callers that fill the colour texture themselves (recordConvertInput on the shared-texture
+  // bridge, borrowSrOutput for sr_order 0) leave copyColor false.
+  if (copyColor) gpu->recordUploadColor();
   gpu->recordPreEvaluate(copyColor, copyMotion);
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
@@ -2275,7 +2282,8 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
         uploadMs += sinceMs(m);
       }
     }
-    if (!s.runPass(true, false, !nextPair, prevMv && !nextPair, 1, 1, s.affinePrev, error)) {
+    if (!s.runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, s.affinePrev,
+                  error)) {
       return false;
     }
     spent += s.gpu->timings().evaluateMs;
@@ -2303,7 +2311,9 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     if (!uploadMotion(*s.gpu, *curMv, error, nullptr, s.mvWidth, s.mvHeight)) return false;
     uploadMs += sinceMs(m);
   }
-  if (!s.runPass(false, true, !samePair, uploadCurMv, multiFrameCount, multiFrameIndex,
+  // With SR the picture reached the colour texture through borrowSrOutput, so there is no upload to
+  // put on it; only the plain path (uploadColor above) has to copy its staging buffer in.
+  if (!s.runPass(false, true, !samePair && !upscaling, uploadCurMv, multiFrameCount, multiFrameIndex,
                  s.affineCur, error)) {
     return false;
   }
