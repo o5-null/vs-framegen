@@ -4,6 +4,7 @@
 // LUID 选卡、格式校验、输出/fence 句柄校验、共享 fence 缓存、dispatch 执行体、open 流程。
 
 #include "bridge_internal.h"
+#include "profiles.h"
 
 #include <dxgi1_6.h>
 
@@ -92,6 +93,9 @@ uint32_t debugMask() {
 }
 
 void set_error(char* out, size_t cap, const std::string& msg) {
+  // The bridge layer has no VapourSynth error channel: this line is the only console report.
+  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  std::fflush(stderr);
   if (!out || cap == 0) return;
   const size_t n = msg.size() < cap - 1 ? msg.size() : cap - 1;
   std::memcpy(out, msg.data(), n);
@@ -100,7 +104,10 @@ void set_error(char* out, size_t cap, const std::string& msg) {
 
 void set_last_error(Bridge* bridge, const std::string& msg) {
   std::lock_guard<std::mutex> guard(bridge->error_lock);
-  set_error(bridge->last_error, sizeof(bridge->last_error), msg);
+  const size_t cap = sizeof(bridge->last_error);
+  const size_t n = msg.size() < cap - 1 ? msg.size() : cap - 1;
+  std::memcpy(bridge->last_error, msg.data(), n);
+  bridge->last_error[n] = '\0';
 }
 
 // The filter's D3D11 LUID -> DXGI enumerator index. Opening an NT shared handle on a D3D12 device

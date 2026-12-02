@@ -110,7 +110,7 @@ bool readMotionClip(const VSAPI* vsapi, const VSMap* in, VSMap* out, const VSVid
   const VSVideoInfo* mvi = vsapi->getVideoInfo(found);
   if (!mvi || mvi->format.colorFamily != cfRGB || mvi->format.sampleType != stFloat ||
       mvi->format.bitsPerSample != 32 || mvi->format.numPlanes != 3) {
-    vsapi->mapSetError(out, FG_NS ": mv must be RGBS (float32 RGB)");
+    fgError(vsapi, out, FG_NS ": mv must be RGBS (float32 RGB)");
     vsapi->freeNode(found);
     return false;
   }
@@ -121,9 +121,8 @@ bool readMotionClip(const VSAPI* vsapi, const VSMap* in, VSMap* out, const VSVid
   const bool halfSize = mvi->width == (vi->width + 1) / 2 && mvi->height == (vi->height + 1) / 2;
   if ((!fullSize && !halfSize) || mvi->numFrames != vi->numFrames || mvi->fpsNum != vi->fpsNum ||
       mvi->fpsDen != vi->fpsDen) {
-    vsapi->mapSetError(out,
-                       FG_NS ": mv must be the frame size or half of it, one frame per source "
-                              "frame, and the same frame rate");
+    fgError(vsapi, out, FG_NS ": mv must be the frame size or half of it, one frame per source "
+                           "frame, and the same frame rate");
     vsapi->freeNode(found);
     return false;
   }
@@ -334,7 +333,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   {
     std::string error;
     if (!validateMulti(vsapi, in, engine, multi, error)) {
-      vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+      fgError(vsapi, out, (FG_NS ": " + error).c_str());
       return;
     }
   }
@@ -342,7 +341,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   err = 0;
   VSNode* node = vsapi->mapGetNode(in, "clip", 0, &err);
   if (err || !node) {
-    vsapi->mapSetError(out, FG_NS ": clip is required");
+    fgError(vsapi, out, FG_NS ": clip is required");
     return;
   }
   const VSVideoInfo* vi = vsapi->getVideoInfo(node);
@@ -351,12 +350,12 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   // while it packs pixels, so the filter itself only ever moves bytes.
   ColorFormat format;
   if (!detectFormat(vi, format)) {
-    vsapi->mapSetError(out, FG_NS ": clip must be RGBS (float32 RGB) or planar 8..16-bit YUV");
+    fgError(vsapi, out, FG_NS ": clip must be RGBS (float32 RGB) or planar 8..16-bit YUV");
     vsapi->freeNode(node);
     return;
   }
   if (vi->width <= 0 || vi->height <= 0) {
-    vsapi->mapSetError(out, FG_NS ": clip has no fixed size");
+    fgError(vsapi, out, FG_NS ": clip has no fixed size");
     vsapi->freeNode(node);
     return;
   }
@@ -455,7 +454,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     if (!readPreset(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
         !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {
-      vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+      fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
       delete data;
       vsapi->freeNode(node);
@@ -510,7 +509,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   } else {
     data->session = Session::acquire(config, error);
     if (!data->session) {
-      vsapi->mapSetError(out, (FG_NS ": " + error).c_str());
+      fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
       delete data;
       vsapi->freeNode(node);
@@ -534,7 +533,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   VSNode* output = vsapi->createVideoFilter2("FrameGen", &data->vi, getFrame, freeFilter,
                                              fmUnordered, deps, numDeps, data, core);
   if (!output) {
-    vsapi->mapSetError(out, FG_NS ": createVideoFilter2 failed");
+    fgError(vsapi, out, FG_NS ": createVideoFilter2 failed");
     freeFilter(data, core, vsapi);
     return;
   }

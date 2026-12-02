@@ -26,12 +26,26 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 // The one backend this DLL was built with; same four calls whichever engine it is. The header it
 // lives in is named by the profile (FG_SESSION_HEADER, included above), so the qualified name can be
 // spelled directly: FG_SESSION_NS is the namespace, FG_SESSION_CLASS the class inside it.
 using Session = FG_SESSION_NS::FG_SESSION_CLASS;
+// A filter failure must reach the console, not only the OSD: VapourSynth passes mapSetError /
+// setFilterError text to mpv at a log level most users never open, so mirror it to stderr.
+inline void fgError(const VSAPI* vsapi, VSMap* out, const std::string& msg) {
+  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  std::fflush(stderr);
+  vsapi->mapSetError(out, msg.c_str());
+}
+inline void fgFrameError(const VSAPI* vsapi, VSFrameContext* frameCtx, const std::string& msg) {
+  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  std::fflush(stderr);
+  vsapi->setFilterError(msg.c_str(), frameCtx);
+}
+
 // The filter instance behind one vs.FrameGen() call. Owned by the filter the core creates and freed
 // by freeFilter() (fg_filter.cpp), which is also the only place the session is handed back.
 struct FilterData {

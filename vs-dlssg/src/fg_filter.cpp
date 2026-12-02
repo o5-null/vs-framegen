@@ -105,7 +105,7 @@ VSFrame* makeSourceFrame(const VSAPI* vsapi, VSCore* core, const FilterData* dat
     out = fg::copyScaled(vsapi, a, data->srWidth, data->srHeight, core);
   }
   if (!out) {
-    vsapi->setFilterError(FG_NS ": failed to allocate the source frame", frameCtx);
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the source frame");
     return nullptr;
   }
   fg::Timeline timeline = data->timeline;
@@ -132,8 +132,8 @@ VSFrame* makeHold(const VSAPI* vsapi, VSCore* frameCtxCore, const FilterData* da
     fg::applyTimelineProps(vsapi, held, src, timeline);
     return held;
   }
-  vsapi->setFilterError((FG_NS ": failed to allocate the " + std::string(what) + " frame").c_str(),
-                        frameCtx);
+  fgFrameError(vsapi, frameCtx,
+               (FG_NS ": failed to allocate the " + std::string(what) + " frame").c_str());
   return nullptr;
 }
 
@@ -143,20 +143,20 @@ bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameCont
                PairFrames& pair) {
   pair.a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
   if (!pair.a) {
-    vsapi->setFilterError(FG_NS ": failed to get the source frame", frameCtx);
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
     return false;
   }
   pair.b = vsapi->getFrameFilter(srcA + 1, data->node, frameCtx);
   if (!pair.b) {
     releasePair(vsapi, pair);
-    vsapi->setFilterError(FG_NS ": failed to get the next source frame", frameCtx);
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the next source frame");
     return false;
   }
   if (kFeedAhead && srcA + 2 < data->numFrames) {
     pair.c = vsapi->getFrameFilter(srcA + 2, data->node, frameCtx);
     if (!pair.c) {
       releasePair(vsapi, pair);
-      vsapi->setFilterError(FG_NS ": failed to get the second next source frame", frameCtx);
+      fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the second next source frame");
       return false;
     }
   }
@@ -167,7 +167,7 @@ bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameCont
     pair.mvB = vsapi->getFrameFilter(srcA + 1 + mvOff, data->mvNode, frameCtx);
     if (!pair.mvA || !pair.mvB) {
       releasePair(vsapi, pair);
-      vsapi->setFilterError(FG_NS ": failed to get the motion frame", frameCtx);
+      fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the motion frame");
       return false;
     }
   }
@@ -302,13 +302,13 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
   auto config = data->srConfig;
   auto* session = SrSession::acquire(config, error);
   if (!session) {
-    vsapi->setFilterError((FG_NS ": " + error).c_str(), frameCtx);
+    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
   VSFrame* out = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(src), data->srWidth,
                                       data->srHeight, propSrc, core);
   if (!out) {
-    vsapi->setFilterError(FG_NS ": failed to allocate the upscaled frame", frameCtx);
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the upscaled frame");
     return nullptr;
   }
   PlaneView view{};
@@ -333,7 +333,7 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
   SrSession::release(session);
   if (!ok) {
     vsapi->freeFrame(out);
-    vsapi->setFilterError((FG_NS ": " + error).c_str(), frameCtx);
+    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
   fg::Timeline timeline = data->timeline;
@@ -393,7 +393,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const auto tFetch0 = std::chrono::steady_clock::now();
   const VSFrame* a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
   if (!a) {
-    vsapi->setFilterError(FG_NS ": failed to get the source frame", frameCtx);
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
     return nullptr;
   }
 
@@ -408,7 +408,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       field = vsapi->getFrameFilter(srcA, data->mvNode, frameCtx);
       if (!field) {
         vsapi->freeFrame(a);
-        vsapi->setFilterError(FG_NS ": failed to get the motion frame", frameCtx);
+        fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the motion frame");
         return nullptr;
       }
       buildPlaneView(vsapi, field, mv);
@@ -513,7 +513,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       vsapi->newVideoFrame(vsapi->getVideoFrameFormat(pair.a), outWidth, outHeight, pair.a, core);
   if (!out) {
     releasePair(vsapi, pair);
-    vsapi->setFilterError(FG_NS ": failed to allocate the output frame", frameCtx);
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the output frame");
     return nullptr;
   }
 
@@ -539,7 +539,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                                uint32_t(mult - 1), uint32_t(slot), format, sink, result, error)) {
     vsapi->freeFrame(out);
     releasePair(vsapi, pair);
-    vsapi->setFilterError((FG_NS ": " + error).c_str(), frameCtx);
+    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
   const auto tGen1 = std::chrono::steady_clock::now();
