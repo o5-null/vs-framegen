@@ -1535,6 +1535,24 @@ bool Gpu::openSharedOutput(void* handle, std::string& error) {
   return true;
 }
 
+bool Gpu::copySharedInputToOutputs(void* in, const std::vector<void*>& outs,
+                                   std::string& error) {
+  if (!list_ || outs.empty()) {
+    error = "duplicate copy needs a recording list and at least one output";
+    return false;
+  }
+  if (!openSharedInput(in, 0, error)) return false;
+  transition(shareIn_[0].Get(), shareInState_[0], D3D12_RESOURCE_STATE_COPY_SOURCE);
+  for (void* handle : outs) {
+    if (!openSharedOutput(handle, error)) return false;
+    transition(shareOut_.Get(), shareOutState_, D3D12_RESOURCE_STATE_COPY_DEST);
+    list_->CopyResource(shareOut_.Get(), shareIn_[0].Get());
+    transition(shareOut_.Get(), shareOutState_, D3D12_RESOURCE_STATE_COMMON);
+  }
+  transition(shareIn_[0].Get(), shareInState_[0], D3D12_RESOURCE_STATE_COMMON);
+  return true;
+}
+
 void Gpu::recordConvertInput(int slot) {
   if (!shareInPso_ || slot < 0 || slot > 1 || !shareIn_[slot]) return;
   // SR mode: the shared frame is converted into this pass's super resolution input, so for an SR
@@ -1956,8 +1974,9 @@ void Gpu::recordLumaDiff() {
   transition(shareIn_[1].Get(), shareInState_[1], D3D12_RESOURCE_STATE_COMMON);
 }
 
-bool Gpu::readCut(double& mean, std::string& error) {
+bool Gpu::readCut(double& mean, std::string& error, double* maxTile) {
   mean = 0.0;
+  if (maxTile) *maxTile = 0.0;
   if (!diffReadback_) return false;
   const D3D12_RANGE range{0, 16 * 256};
   void* p = nullptr;
@@ -1968,11 +1987,17 @@ bool Gpu::readCut(double& mean, std::string& error) {
   }
   const float* row = static_cast<const float*>(p);
   double sum = 0.0;
+  double maxv = 0.0;
   for (int y = 0; y < 16; ++y) {
-    for (int x = 0; x < 16; ++x) sum += row[size_t(y) * 64 + size_t(x)];
+    for (int x = 0; x < 16; ++x) {
+      const double v = row[size_t(y) * 64 + size_t(x)];
+      sum += v;
+      if (v > maxv) maxv = v;
+    }
   }
   diffReadback_->Unmap(0, nullptr);
   mean = sum / 256.0;
+  if (maxTile) *maxTile = maxv;
   return true;
 }
 

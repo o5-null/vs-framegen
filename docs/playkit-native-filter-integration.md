@@ -1,4 +1,4 @@
-# 原生滤镜接入指南：把帧生成引擎接进 mpv（PlayKit ABI 4）
+# 原生滤镜接入指南：把帧生成引擎接进 mpv（PlayKit ABI 5）
 
 2026-12-02 · 适用代码：
 `mpv-src/video/filter/vf_playkit.c`、`mpv-src/video/filter/pk_*.c`、
@@ -7,18 +7,18 @@
 
 本文回答两个问题：**新引擎要满足什么才能被 `playkit` 滤镜调用**；**VFG 这种只吃 CPU 平面的引擎具体怎么接**。
 现状是：滤镜已经能跑 DLSS-G / XeSS-FG（`vdlssg.dll`、`vxessfg.dll` 走同一份 bridge 代码），VFG 也已经接入——
-`vvfg.dll` 现在导出 ABI 4，桥走 D3D11 + VideoProcessor + CUDA/D3D11 互操作，**没有 CPU 像素中转**（见 §5.10）。
+`vvfg.dll` 现在导出 ABI 5，桥走 D3D11 + VideoProcessor + CUDA/D3D11 互操作，**没有 CPU 像素中转**（见 §5.10）。
 
 ---
 
 ## 0. 一页结论
 
-1. 滤镜只认一个契约：`vdlssg_bridge_*`，ABI 4，x64 C ABI。**接引擎 = 让一个 DLL 导出这组符号**，滤镜侧不用改。
+1. 滤镜只认一个契约：`vdlssg_bridge_*`，ABI 5，x64 C ABI。**接引擎 = 让一个 DLL 导出这组符号**，滤镜侧不用改。
 2. 两条接入形态：
    - **A. 引擎能直接写 NV12/P010 共享纹理**（DLSS-G、XeSS-FG）：照 `bridge_pipeline.cpp` 抄，量最小。
    - **B. 引擎只吃 CPU 平面**（VFG）：桥把共享纹理经 VideoProcessor 转成 RGB10A2、用 CUDA 拷进线性缓冲，
      `VfgSession` 直接绑定这些缓冲，再把结果原路送回共享纹理。**不经过 CPU，也没有 staging 回读**。
-3. VFG 的桥**不需要改滤镜、不需要改 ABI**：ABI 4 导出层与执行体都新增在 vvfg 内，
+3. VFG 的桥**不需要改滤镜执行体**：ABI 5 导出层与执行体都新增在 vvfg 内，
    `vfg_session` 只加了一个 `generateDevice` 入口（直接绑定调用者的 `CUdeviceptr`）。
 4. 零拷贝的三条硬约束（本机实测，违反任意一条就失败）：**共享纹理不能注册给 CUDA**（必须桥自建非共享中转纹理）；
    **CUDA context 必须用 `cuD3D11CtxCreate_v2`**；**必须用 `cuMemcpy2DAsync_v2`**。
@@ -26,6 +26,9 @@
    滤镜端 `--untimed` 600 帧输出约 3.5 s（≈171 fps 输出），60 fps 输入在 2–6× 都有余量。
 6. 切镜/去重与 VS 同口径（0.12 / 0.005）：compute shader 算 HOG 与 32×32 块差，只回读 96 字节；
    BT.2020 通过 `ID3D11VideoContext1` 的 ColorSpace1 支持（旧 API 无 2020，且 709 也有偏差）。
+7. ABI 5 把阈值与 quality 放进 `desc`（`scene_threshold`/`duplicate_threshold`/`quality`），
+   滤镜新增 `cut=` / `dup=` / `quality=` 选项；PQ/HLG 通过 ColorSpace1 的 G2084/GHLG 变体直通。
+8. DLSS-G 与 VFG 共用同一套阈值语义：`cut` 判切镜（只发源帧），`dup` 判静止对（直接拷 prev，不调引擎）。
 
 ---
 
@@ -41,7 +44,7 @@ mpv filter graph（单线程 pull）
         │                                              │
         ▼                                              ▼
   vdlssg.dll / vxessfg.dll / (待做) vvfg.dll
-   ├ ABI 4 导出层：参数校验、ticket、错误文本
+   ├ ABI 5 导出层：参数校验、ticket、错误文本
    └ 引擎执行体（dispatch 单线程）：等输入 fence → 推理 → 写输出纹理
 ```
 
@@ -58,7 +61,7 @@ mpv filter graph（单线程 pull）
 
 ---
 
-## 2. 契约：ABI 4
+## 2. 契约：ABI 5
 
 ### 2.1 导出符号
 
@@ -99,8 +102,8 @@ caps.out_format_mask & （输入位深对应位：8bit→NV12，10bit→P010）
 | --- | --- | --- |
 | `caps` | 48 | `engine`（1 DLSS / 2 XeSS / 3 **VFG** / 4 FSR4）、`max_multi`（含源帧）、`max_outstanding`、`out_format_mask`、`flags` |
 | `format` | 56 | `width/height`、`dxgi_format`（NV12=103 / P010=104）、`bits`、`sub_w/sub_h`=2、`full_range`、`matrix`（1/5/6/7/9/10）、`primaries/transfer/chroma_location` |
-| `desc` | 168 | `abi`、`proxy_dir`、`luid_low/high`、`adapter_index`（0xFFFFFFFF=按 LUID）、`in`、`out`、`max_multi` |
-| `input` | 80 | `prev_handle`、`cur_handle`、`out_handles`、`out_count = multi-1`、`multi`、`pair_index`、`stream_id`、`flags`（ABI 4 必含 `VDLSSG_IN_FENCE`）、`fence_handle`、`fence_value` |
+| `desc` | 168 | `abi`、`proxy_dir`、`luid_low/high`、`adapter_index`（0xFFFFFFFF=按 LUID）、`in`、`out`、`max_multi`、`scene_threshold`@148、`duplicate_threshold`@152、`quality`@156 |
+| `input` | 80 | `prev_handle`、`cur_handle`、`out_handles`、`out_count = multi-1`、`multi`、`pair_index`、`stream_id`、`flags`（ABI 5 必含 `VDLSSG_IN_FENCE`）、`fence_handle`、`fence_value` |
 | `result` | 48 | `status`、`frames_written`、`scene_cut`、`cut_diff`、`wall_ms/gpu_ms/evaluate_ms` |
 
 所有结构体首字段是 `struct_size`，`reserved` 必须为 0；声明在 `pk_abi.h`，两侧各一份、**逐字节一致**
@@ -113,7 +116,7 @@ caps.out_format_mask & （输入位深对应位：8bit→NV12，10bit→P010）
 - 引擎必须在自己执行的队列/上下文里 **`Wait(fence, fence_value)`**，不能用 CPU 睡眠、轮询或「大概已经好了」。
   共享纹理在 D3D11 拷贝与引擎读取之间没有隐式排序。
 - `fence_value` 必须严格单调递增；重复值应判 `E_FORMAT`（`bridge_pipeline.cpp:240-243` 的做法）。
-- **反向没有 fence**：ABI 4 不给输出加完成信号。**`result` 返回时，输出纹理必须已经写完且对滤镜可见**——
+- **反向没有 fence**：ABI 5 不给输出加完成信号。**`result` 返回时，输出纹理必须已经写完且对滤镜可见**——
   滤镜紧接着用 D3D11 `CopySubresourceRegion` 把它们拷进池帧，中间没有任何等待。
   DLSS-G 靠 `runPass(..., sync)` 同步；CPU 引擎必须在 `result` 之前把上传也同步完（见 §5.4）。
 
@@ -175,7 +178,7 @@ exec:       queue->Wait(fence, value)
 
 | 缺口 | 证据 |
 | --- | --- |
-| `vvfg.dll` 没有 ABI 4 导出 | `vs-dlssg/src/build.bat:28` 的 vvfg 只编 `frame_gen fg_create fg_filter fg_props fg_scene vfg_session`，不含 `bridge*.cpp` / `dispatch.cpp` |
+| `vvfg.dll` 没有 ABI 5 导出 | vvfg 目标须编入 `bridge*.cpp` / `vfg_bridge*.cpp` / `dispatch.cpp`；`build.bat` 分别对应 `FG_PLUGIN_VDLSSG` 与 `FG_PLUGIN_VVFG` |
 | bridge 的会话字段写死 `NgxSession*` | `vs-dlssg/src/bridge_internal.h` 的 `struct Bridge { vdlssg::NgxSession* session; ... }` |
 | 执行体假定 D3D12 直写 | `bridge_pipeline.cpp:330-332` 调 `generateTexturesMulti(...)`；VFG 只有 `VfgSession::generate(PlaneView, PlaneSink)` |
 | VFG 不产出 scene cut | `vfg_session.cpp:1171-1172` 只填 `suppressed/evaluateMs`，`sceneCut/valid` 留空 |
@@ -237,7 +240,7 @@ D3D11: D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
 完成:  自建 ID3D11Fence：context4->Signal → fence->SetEventOnCompletion → WaitForSingleObject
 ```
 
-零 LUID 只可能来自旧 ABI 3 调用方；ABI 4 必须按 LUID 选卡，跨卡打开共享句柄正是双卡机 device removed 的根因
+零 LUID 只可能来自旧 ABI 3 调用方；ABI 5 必须按 LUID 选卡，跨卡打开共享句柄正是双卡机 device removed 的根因
 （`bridge_pipeline.cpp:373-386` 的注释）。
 
 ### 5.4 每对的数据路径
@@ -336,7 +339,7 @@ execute(work):
 
 | 步骤 | 内容 | 验证 |
 | --- | --- | --- |
-| M0 | `bridge_base` 拆分 + vvfg 导出空壳（query 报 VFG 能力，open 成功、submit 返回 `E_UNSUPPORTED`） | `dumpbin /exports`；mpv 日志出现 `bridge ABI 4 engine=3` 后旁路 |
+| M0 | `bridge_base` 拆分 + vvfg 导出空壳（query 报 VFG 能力，open 成功、submit 返回 `E_UNSUPPORTED`） | `dumpbin /exports`；mpv 日志出现 `bridge ABI 5 engine=3` 后旁路 |
 | M1 | D3D11 打开 prev/cur，读回并正确 deinterleave；输出填纯色 | 与 VS 预设逐帧对比（同参数） |
 | M2 | 接 `VfgSession::generate`，multi=2 全链路 | 帧数 = 2×，pts 单调，无花屏 |
 | M3 | multi 3–6、P010、matrix 5/6/9、seek/reset、切镜 | 验收清单（§8） |
@@ -348,12 +351,12 @@ execute(work):
 
 | 文件 | 角色 |
 | --- | --- |
-| `vs-dlssg/src/vfg_bridge.cpp` | ABI 4 导出层（13 个导出）、desc/format 校验、ticket/dispatch、last_error |
+| `vs-dlssg/src/vfg_bridge.cpp` | ABI 5 导出层（13 个导出）、desc/format 校验、ticket/dispatch、last_error |
 | `vs-dlssg/src/vfg_bridge_gpu.cpp` | 桥自有 D3D11 设备、VideoProcessor、CUDA 互操作、每对执行 |
 | `vs-dlssg/src/vfg_bridge.h` | `vfgb::create/attach/configure/check_output/execute/destroy/device` |
 | `vs-dlssg/src/dispatch.cpp` | 复用，单线程 FIFO，capacity=2 |
 | `vs-dlssg/src/vfg_session.{h,cpp}` | 新增 `acquire(..., void* d3d11Device)`、`prepare`、`generateDevice`、`cudaContext/cudaStream/eightBit`、`deviceSrcSlot/deviceDstSlot` |
-| `vs-dlssg/test/probe/vfgbridge.cpp` | 直接驱动 ABI 4 的端到端探针（假 mpv 设备 + 共享 NV12 + 共享 fence） |
+| `vs-dlssg/test/probe/vfgbridge.cpp` | 直接驱动 ABI 5 的端到端探针（假 mpv 设备 + 共享 NV12 + 共享 fence） |
 
 每对的数据路径：
 
@@ -401,21 +404,24 @@ execute(work):
 **切镜与去重（GPU 度量，2026-12-02）**：桥用 compute shader 复刻 VS 的 `fg_scene.cpp` 口径——
 4 px 采样、9 方向 HOG、`minMag=0.02`、覆盖率 5%、`hog = 0.5*Σ|histA/ΣA − histB/ΣB|`，
 重复判定是 8×8 采样块（32×32 px）内的最大绝对差。阈值与 VS 默认一致：切镜 0.12、重复 0.005，
-可用 `VDLSSG_CUT` / `VDLSSG_DUP` 覆盖，`VDLSSG_MEASURE=0` 关闭度量。整帧不上 CPU，
-只回读 96 字节的直方图/计数缓冲。
+由 ABI 5 的 `cut=` / `dup=` 选项传入（0 关闭），`VDLSSG_CUT` / `VDLSSG_DUP` 仍可覆盖，
+`VDLSSG_MEASURE=0` 关闭度量。整帧不上 CPU，只回读 96 字节的直方图/计数缓冲。
 
 - 切镜：`frames_written = count`、`scene_cut = 1`，滤镜按既有逻辑只发源帧（`pk_ring.c:155-165`、`pk_out.c:50`）。
 - 重复：桥直接把 prev 拷进各输出（`CopyResource`），不调引擎；`frames_written` 仍等于 `count`。
 - 实测（1080p P010）：切镜 0.31–0.62 ms/对、重复 0.31–1.6 ms/对、正常生成 3.1–3.5 ms/对。
 - 端到端：`testsrc2`→`mandelbrot` 的 10-bit 片段在第 60 帧硬切，mpv 日志
   `source=67 generated=65`（66 对里 hold 了 1 对），cut 对 `hog=0.377`。
+- DLSS-G 走同一套阈值：`ngx_session.cpp` 先算 16×16 tile 的 |luma 差|，切镜用 256 tile 的均值，
+  去重用 256 tile 的**最大值**（运动画面的均值会落在 0.005 附近，用均值会误冻结）。
+  同片段实测 `thr pair=59 mean=0.1862 max=0.5223` → 只 hold 第 59 对；静态片段每对 `dup=1`。
 - 口径边界：与 VS 一样，低梯度覆盖率（纯色、渐隐）的画面不算切镜；重复判定会把完全静止的
   镜头每个间隔都记为重复并拷 prev，画面等价。
 
 caps 与开关：
 
 - `engine=VDLSSG_ENGINE_VFG`、`max_multi = min(6, desc.max_multi)`、`max_outstanding=2`、
-  `out_format_mask = NV12|P010`、`flags = ASYNC|YUV_OUT|SCENE_CUT|RECONFIGURE|MULTI_OUTSTANDING|LUID|RESET|FENCE`（0xff）。
+  `out_format_mask = NV12|P010`、`flags = ASYNC|YUV_OUT|SCENE_CUT|RECONFIGURE|MULTI_OUTSTANDING|LUID|RESET|FENCE|SETTINGS`（0x1ff）。
 - `proxy_dir` 对 VFG 只用于找引擎运行时（NVCVImage / NVVideoEffects / nvVFXVideoFrameGeneration / cudart），
   不要指向 `dlss45`；滤镜只在引擎是 DLSS-G 且目录缺 `version.dll`/`dlssg_sm86` 时告警，
   VFG 目录不会触发该提示（`pk_bridge.c`）。
@@ -424,7 +430,7 @@ caps 与开关：
 
 ## 6. 形态 C：独立桥 DLL
 
-只在不方便改引擎构建时选：新 DLL 导出 ABI 4，内部 `LoadLibrary` 引擎并调它的入口，自己实现 D3D11 侧。
+只在不方便改引擎构建时选：新 DLL 导出 ABI 5，内部 `LoadLibrary` 引擎并调它的入口，自己实现 D3D11 侧。
 代价：多一层进程内加载、参数/日志/生命周期全自己管；如果引擎只有 VapourSynth 入口，还会丢掉
 `VfgSession` 的会话复用与 sm86 IAT 补丁（需要复制其加载逻辑）。**不推荐**，除非引擎是第三方二进制。
 
@@ -462,7 +468,7 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
    注意 `vfg_session` 还会从同一目录加载 **NVCVImage.dll**（`vfg_session.cpp:341-343`），
    接入前确认引擎 zip 里带它，否则 `open` 直接失败、滤镜旁路。
 5. **mpv 二进制必须一起更新**：打包版 `dev\mpv`（2026-11-28）的 `vf_playkit` 还没有
-   「proxy 可选」和 ABI 4 的完整日志，`multi=2` 会直接报 `cannot load ...version.dll` 后旁路。
+   「proxy 可选」和 ABI 5 的完整日志，`multi=2` 会直接报 `cannot load ...version.dll` 后旁路。
    用 `build-mpv.sh`（MSYS2 CLANG64）重建，产物覆盖发布目录的 `mpv.exe` / `mpv.com` / `libmpv-2.dll`。
 6. 回归：`python -m build regress --gpu`（不带 `--gpu` 只起进程，不真渲染）；`verify --stage` 会检查
    配置标记区与 `file` 存在。
@@ -473,14 +479,14 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 ## 8. 验收清单
 
 - [ ] `dumpbin /exports vs-plugins/vvfg.dll` 有 12 个必需符号；`query` 报 `engine=3`、
-       `max_multi=6`、`out_format_mask=NV12|P010`、`flags=0xff`（含 `ASYNC|FENCE|SCENE_CUT`）。
+       `max_multi=6`、`out_format_mask=NV12|P010`、`flags=0x1ff`（含 `ASYNC|FENCE|SCENE_CUT|SETTINGS`）。
 - [x] 1080p NV12（`sintel_trailer_1080p.mp4`）与 P010（`test_60fps.mp4`），`hwdec=d3d11va`、multi=2/6：
-      帧数 = 源×multi，无旁路，日志 `bridge ABI 4 engine=3`；`--untimed` 600 帧约 3.5 s。
+      帧数 = 源×multi，无旁路，日志 `bridge ABI 5 engine=3`；`--untimed` 600 帧约 3.5 s。
 - [x] 等值输入（prev=cur）输出 luma 与输入一致（64.0），颜色往返无系统偏移（探针）。
 - [x] 切镜/去重（探针 + 端到端）：条纹切镜 `hog=1.000` hold；静止帧 `blockMax=0` 拷 prev；
       `testsrc2`→`mandelbrot` 10-bit 硬切，mpv 66 对里 `generated=65`（hold 1 对）。
 - [ ] matrix 5 / 6 / 9 各跑一次并对比 VS 预设：5/6 → BT.601、9/10 → BT.2020（`ColorSpace1`），
-      2020 的矩阵已由 `vpc2020.cpp` 验证；HDR（PQ/HLG）transfer 仍按 G22，需单独验证。
+      2020 的矩阵已由 `vpc2020.cpp` 验证；HDR（PQ/HLG）的 transfer 由 ColorSpace1 直通（PQ 13↔12，HLG 18↔17）。
 - [ ] seek → reset → 继续播放：不残留旧对、不卡死、pts 从新位置重新起算。
 - [ ] 窗口/片源尺寸变化：同布局走 configure、跨布局走 close+open；两者都不崩。
 - [x] 切镜：开启检测时无跨镜头混帧（cut 对只发源帧）；`VDLSSG_CUT=0` 可关闭并记为已知限制。
@@ -514,19 +520,18 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 16. **BT.2020 必须走 `ID3D11VideoContext1`**：旧的 `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` 没有 2020，
     且本机实测 709 红通道也偏；`VideoProcessorSetStreamColorSpace1/SetOutputColorSpace1` 才给出正确的
     601/709/2020 矩阵。`vctx1` 不可用时回退旧 API（2020 退化为 709）。
-17. **HDR transfer 未处理**：ColorSpace1 目前只用各矩阵的 `G22` 变体；PQ/HLG 片源的传输函数仍按 G22，
-    色域也受 RGB10A2 限制。
+17. **HDR 已接通，但只做码值直通**：PQ/HLG 片源通过 ColorSpace1 的 `G2084`/`GHLG` 变体进出（PQ 13↔12、HLG 18↔17），
+    不再按 G22 误解释。HLG 在 RGB 侧只能用 `RGB_FULL_G22_NONE_P2020` 近似；VFG 在 PQ/HLG 码值上直接插值，
+    没有线性化，也没有色调映射，色域受 RGB10A2 限制。
 
 ---
 
 ## 10. 待定
 
-- **quality 如何暴露**：`vf_playkit` 没有 quality 选项，ABI 4 的 `desc` 也没有对应字段（`flags` 保留必须 0）。
-  临时方案是 `VFG_MODE` 环境变量（0/1/2）；要正式化需要新增 vf 选项 + ABI 5，或在 `proxy_dir` 约定子目录。
 - **multi 8×** 是否值得（同 §5.6）。
-- **HDR（PQ/HLG）**：矩阵已支持 2020，但 transfer 仍按 G22；要做真正的 HDR 直通需要让滤镜把
-  transfer 元数据带进 ABI（或在 `proxy_dir` 之外约定 profile），属于 ABI 扩展。
-- **切镜/去重的阈值暴露**：当前用 `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量，与 VS 默认一致（0.12/0.005）；
-  正式化同样需要 vf 选项 + ABI 扩展。
+- **HDR 的线性化/色调映射**：当前只保证颜色空间直通；VFG 在 PQ/HLG 码值上插值，严格来说应在
+  线性光空间做。要做需要给桥加 PQ/HLG 的 EOTF/OETF LUT 与 16-bit 中转格式。
+- **切镜/去重的阈值**：已由 ABI 5 的 `cut=` / `dup=` 选项提供（默认 0.12 / 0.005，与 VS 一致），
+  `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量仍可覆盖；`quality=` 同样走 desc，VFG 支持 0/1/2。
 - **原生滤镜与 VS vfg 预设互斥**：同一进程共用 `VfgSession` 单例，布局不同直接报错旁路；
   是否在 UI 层提示/自动重开属于既有行为，未改。

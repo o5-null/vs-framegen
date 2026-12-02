@@ -192,6 +192,11 @@ struct Config {
   // 0.4 dB PSNR-Y (softer, 0.41 vs 0.51 sharpness against ground truth on the 4K PV set). High is
   // ~1.7x faster than low yet half a dB better, so low is only worth it when VRAM is the limit.
   int quality = 1;
+  // Scene-cut and duplicate detection thresholds in 0..1. sceneThreshold 0 disables the cut check;
+  // duplicateThreshold 0 disables the duplicate shortcut. The VS plugin keeps its own values in
+  // fg_filter.cpp, so these only matter for the bridge (native filter) path.
+  float sceneThreshold = 0.10f;
+  float duplicateThreshold = 0.0f;
   // Super resolution (DLSS SR through the same sm86 proxy that serves DLSS-G). The output frame
   // is srWidth x srHeight instead of width x height; the engine upscales width x height to it.
   // Both stay 0 when the script did not ask for SR, which keeps every existing path untouched.

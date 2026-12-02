@@ -73,6 +73,8 @@ void configure_cfg(vdlssg::Config& cfg, const vdlssg_bridge_desc& desc, int adap
   cfg.engine = fg::Engine::Dlss;
   cfg.proxyDir = desc.proxy_dir ? desc.proxy_dir : L"";
   cfg.log = (debugMask() & 0x40u) != 0;
+  cfg.sceneThreshold = desc.scene_threshold;
+  cfg.duplicateThreshold = desc.duplicate_threshold;
   // Test switch kept from the ABI 3 shell: 1 = require NVOF, 2 = auto/fail back to zero motion.
   if (const char* env = std::getenv("VDLSSG_NVOF")) {
     const int mode = std::atoi(env);
@@ -393,13 +395,20 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
     return nullptr;
   }
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] open: luid=%08x:%08x adapter=%d(auto=%d) %ux%u %s flags=0x%x\n",
+    std::fprintf(stderr,
+                 "[vdlssg] open: luid=%08x:%08x adapter=%d(auto=%d) %ux%u %s flags=0x%x "
+                 "desc(cut=%.3f dup=%.3f q=%u)\n",
                  desc->luid_low, desc->luid_high, adapter, adapter_auto ? 1 : 0, desc->in.width,
-                 desc->in.height, desc->in.bits == 10 ? "P010" : "NV12", kCapFlags);
+                 desc->in.height, desc->in.bits == 10 ? "P010" : "NV12", kCapFlags,
+                 desc->scene_threshold, desc->duplicate_threshold, desc->quality);
   }
 
   vdlssg::Config cfg;
   configure_cfg(cfg, *desc, adapter, adapter_auto);
+  if ((debugMask() & 0x40u) != 0) {
+    std::fprintf(stderr, "[vdlssg] cfg: cut=%.3f dup=%.3f quality=%d\n", cfg.sceneThreshold,
+                 cfg.duplicateThreshold, cfg.quality);
+  }
   vdlssg::NgxSession* session = vdlssg::NgxSession::acquire(cfg, error);
   if (!session) return nullptr;
 

@@ -252,6 +252,8 @@ class Gpu {
   void setSharedColor(const fg::ColorFormat& format);
   bool openSharedInput(void* handle, int slot, std::string& error);
   bool openSharedOutput(void* handle, std::string& error);
+  // Copy the shared input into every shared output (duplicate pair), recorded on the open list.
+  bool copySharedInputToOutputs(void* in, const std::vector<void*>& outs, std::string& error);
   void recordConvertInput(int slot);
   void recordConvertOutput();
   // P010/NV12 luma -> R8_UNORM for NVOF. dst is left in COMMON, which is what NVOF expects.
@@ -259,7 +261,7 @@ class Gpu {
   // Mean |luma difference| between the two shared inputs, reduced into a 16x16 tile texture.
   // Must be recorded before the passes and read with readCut() after endAndWait().
   void recordLumaDiff();
-  bool readCut(double& mean, std::string& error);
+  bool readCut(double& mean, std::string& error, double* maxTile = nullptr);
   bool sharedTexturesEnabled() const { return shareInPso_ != nullptr; }
   // 释放所有从宿主 D3D11 共享句柄打开的 D3D12 资源（输入/输出缓存与包装纹理）。
   // 宿主销毁 D3D11 设备后再让这些引用存活，proxy 后端在卸载时会访问已释放的共享资源而崩溃，

@@ -1,4 +1,4 @@
-// vfg_bridge.cpp - ABI 4 export layer of vvfg.dll.
+// vfg_bridge.cpp - ABI 5 export layer of vvfg.dll.
 //
 // The filter (vf_playkit) loads vvfg.dll exactly like vdlssg.dll: it queries the caps, opens with the
 // D3D11 LUID, configures NV12/P010, then submits pairs of shared NT handles plus a shared fence and
@@ -12,7 +12,7 @@
 //     plugin on the GPU and holds the previous frame on a cut or a duplicate pair;
 //   - max_multi is capped at 6 because the filter has five output textures per pair (PK_MAX_OUT).
 //
-// There is no ABI 3 shell here: only the ABI 4 playkit filter loads this DLL.
+// There is no ABI 3 shell here: only the ABI 4/5 playkit filter loads this DLL.
 
 #include "pk_abi.h"
 
@@ -35,7 +35,8 @@ constexpr uint32_t kMaxMulti = 6;  // PK_MAX_OUT = 5 output textures per pair
 constexpr uint32_t kOutFormats = VDLSSG_OUT_NV12 | VDLSSG_OUT_P010;
 constexpr uint32_t kCapFlags = VDLSSG_CAP_ASYNC | VDLSSG_CAP_YUV_OUT | VDLSSG_CAP_SCENE_CUT |
                                VDLSSG_CAP_RECONFIGURE | VDLSSG_CAP_MULTI_OUTSTANDING |
-                               VDLSSG_CAP_LUID | VDLSSG_CAP_RESET | VDLSSG_CAP_FENCE;
+                               VDLSSG_CAP_LUID | VDLSSG_CAP_RESET | VDLSSG_CAP_FENCE |
+                               VDLSSG_CAP_SETTINGS;
 
 struct Bridge {
   vfgb::Gpu* gpu = nullptr;
@@ -176,7 +177,7 @@ int validate_inputs(Bridge* bridge, const vdlssg_bridge_input* in, vdlssg::WorkI
     return VDLSSG_E_INVALID_ARG;
   }
   if ((in->flags & VDLSSG_IN_FENCE) == 0 || !in->fence_handle) {
-    error = "ABI 4 requires VDLSSG_IN_FENCE with a shared fence handle";
+    error = "ABI 5 requires VDLSSG_IN_FENCE with a shared fence handle";
     return VDLSSG_E_INVALID_ARG;
   }
 
@@ -238,7 +239,7 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
     return nullptr;
   }
   if (desc->struct_size < sizeof(*desc) || desc->abi != VDLSSG_BRIDGE_ABI) {
-    set_error(error, error_cap, "desc does not describe ABI 4");
+    set_error(error, error_cap, "desc does not describe ABI 5");
     return nullptr;
   }
   if (!format_ok(desc->in, false, err) || !format_ok(desc->out, true, err) ||
@@ -270,7 +271,8 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
   cfg.engine = fg::Engine::Vfg;
   cfg.proxyDir = desc->proxy_dir ? desc->proxy_dir : L"";
   cfg.log = (debugMask() & 0x40u) != 0;
-  cfg.quality = 1;  // VFG_MODE overrides; the ABI has no quality field yet
+  cfg.quality = desc->quality <= 2 ? desc->quality : 1;  // 0 low / 1 medium / 2 high; VFG_MODE overrides
+  vfgb::settings(gpu, desc->scene_threshold, desc->duplicate_threshold);
 
   vfg::VfgSession* session = vfg::VfgSession::acquire(cfg, err, vfgb::device(gpu));
   if (!session) {

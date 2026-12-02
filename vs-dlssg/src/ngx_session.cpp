@@ -1562,6 +1562,9 @@ struct NgxSession::Impl {
   // remaining slots of that pair only need their own pass 2.
   int64_t seededPairIndex = -1;
   bool pairSeeded = false;
+  // ABI 5 settings from the bridge desc; 0 disables the corresponding check.
+  float sceneThreshold = 0.10f;
+  float duplicateThreshold = 0.0f;
   // Which filter instance's frames the two caches above belong to. The session is process-wide,
   // so a second clip would otherwise inherit the first clip's "pair 0 already seeded" state and
   // skip its own reset pass.
@@ -1645,6 +1648,8 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   camera = config.camera;
   engine = config.engine;
   motion = config.motion;
+  sceneThreshold = config.sceneThreshold;
+  duplicateThreshold = config.duplicateThreshold;
   g_logEnabled.store(config.log, std::memory_order_relaxed);
   if (!claimNgxSlot(engine, &ngxSlot, error)) return false;
 
@@ -1951,6 +1956,10 @@ NgxSession* NgxSession::acquire(const Config& config, std::string& error) {
       // follows the script it is now serving (they are read on every generate, under this lock).
       g_session->impl_->camera = config.camera;
       g_session->impl_->motion = config.motion;
+      // ABI 5 thresholds: mpv keeps the session across a filter reconfiguration, so a new desc must
+      // reach the kept session as well, not just the one that created it.
+      g_session->impl_->sceneThreshold = config.sceneThreshold;
+      g_session->impl_->duplicateThreshold = config.duplicateThreshold;
       ++g_refCount;
       return g_session;
     }
@@ -2580,10 +2589,55 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   // has to know how far apart they are. A cut pair must not be interpolated, or every generated
   // frame blends two different shots.
   double cutMean = 0.0;
+  double cutMax = 0.0;
+  bool measured = false;
   if (s.gpu->begin(error)) {
     s.gpu->recordLumaDiff();
     if (!s.gpu->endAndWait(error)) return false;
-    if (!s.gpu->readCut(cutMean, error)) cutMean = 0.0;
+    if (!s.gpu->readCut(cutMean, error, &cutMax)) {
+      cutMean = 0.0;
+      cutMax = 0.0;
+    } else {
+      measured = true;
+    }
+  }
+  // ABI 5: the filter passes the thresholds in the desc; the env vars stay as a debug override.
+  double cutThreshold = s.sceneThreshold;
+  if (const char* env = std::getenv("VDLSSG_CUT")) cutThreshold = std::atof(env);
+  double dupThreshold = s.duplicateThreshold;
+  if (const char* env = std::getenv("VDLSSG_DUP")) dupThreshold = std::atof(env);
+  if (std::getenv("VDLSSG_HASH_OUT")) {
+    std::fprintf(stderr, "[vdlssg] thr pair=%lld cut=%.3f dup=%.3f mean=%.4f max=%.4f\n",
+                 static_cast<long long>(pairIndex), cutThreshold, dupThreshold, cutMean, cutMax);
+  }
+  const bool cut = measured && cutThreshold > 0.0 && cutMean > cutThreshold;
+  // Duplicate uses the max tile mean, not the frame mean: moving content sits around 0.005 on the
+  // frame mean (compression noise), so a mean test at the VS blockMax threshold would freeze motion.
+  const bool duplicate = measured && !cut && dupThreshold > 0.0 && cutMax < dupThreshold;
+  if (cut || duplicate) {
+    const auto tSkip = clockNow();
+    if (duplicate) {
+      // Identical pair: copying prev is both cheaper and exact, the engine never runs.
+      std::vector<void*> copyOuts(outs, outs + outCount);
+      if (!s.gpu->begin(error)) return false;
+      if (!s.gpu->copySharedInputToOutputs(prev, copyOuts, error)) return false;
+      if (!s.gpu->endAndWait(error)) return false;
+    }
+    // The engine's history never saw cur, so the next pair has to seed again.
+    s.pairSeeded = false;
+    s.seededPairIndex = -1;
+    s.lastPairIndex = pairIndex;
+    s.lastPairValid = true;
+    result = GenerateResult{};
+    result.cutDiff = cutMean;
+    result.sceneCut = cut;
+    result.copyMs = duplicate ? sinceMs(tSkip) : 0.0;
+    result.wallMs = sinceMs(wallStart);
+    if (std::getenv("VDLSSG_HASH_OUT")) {
+      std::fprintf(stderr, "[vdlssg] skip pair=%lld diff=%.4f cut=%d dup=%d\n",
+                   static_cast<long long>(pairIndex), cutMean, cut ? 1 : 0, duplicate ? 1 : 0);
+    }
+    return true;
   }
   const auto tEval = clockNow();
   for (uint32_t i = 0; i < outCount; ++i) {
@@ -2621,16 +2675,11 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   s.seededPairIndex = pairIndex;
   s.pairSeeded = true;
   result = GenerateResult{};
-  static const double cutThreshold = [] {
-    if (const char* env = std::getenv("VDLSSG_CUT")) return std::atof(env);
-    return 0.10;  // mean |delta luma| over 0..1; a shot change is far above motion
-  }();
   result.cutDiff = cutMean;
-  result.sceneCut = cutMean > cutThreshold;
+  result.sceneCut = false;  // a cut pair returned above without running the engine
   if (std::getenv("VDLSSG_HASH_OUT")) {
-    std::fprintf(stderr, "[vdlssg] cut pair=%lld diff=%.4f thr=%.3f cut=%d\n",
-                 static_cast<long long>(pairIndex), cutMean, cutThreshold,
-                 result.sceneCut ? 1 : 0);
+    std::fprintf(stderr, "[vdlssg] cut pair=%lld diff=%.4f thr=%.3f cut=0\n",
+                 static_cast<long long>(pairIndex), cutMean, cutThreshold);
   }
   result.wallMs = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - wallStart)

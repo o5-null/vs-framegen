@@ -28,7 +28,8 @@ constexpr uint32_t kMaxOutstanding = 2;
 constexpr uint32_t kOutFormats = VDLSSG_OUT_NV12 | VDLSSG_OUT_P010;
 constexpr uint32_t kCapFlags = VDLSSG_CAP_ASYNC | VDLSSG_CAP_YUV_OUT | VDLSSG_CAP_SCENE_CUT |
                                VDLSSG_CAP_RECONFIGURE | VDLSSG_CAP_MULTI_OUTSTANDING |
-                               VDLSSG_CAP_LUID | VDLSSG_CAP_RESET | VDLSSG_CAP_FENCE;
+                               VDLSSG_CAP_LUID | VDLSSG_CAP_RESET | VDLSSG_CAP_FENCE |
+                               VDLSSG_CAP_SETTINGS;
 
 struct Bridge {
   vdlssg::NgxSession* session = nullptr;

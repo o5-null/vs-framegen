@@ -1,7 +1,7 @@
 ﻿/*
- * pk_abi.h - ABI 4 的 canonical 契约（mpv 滤镜 playkit <-> vdlssg.dll）
+ * pk_abi.h - ABI 5 的 canonical 契约（mpv 滤镜 playkit <-> vdlssg.dll / vvfg.dll）
  *
- * 本文件是 ABI 4 的唯一定义来源。存在两份逐字节完全相同的副本：
+ * 本文件是 ABI 5 的唯一定义来源。存在两份逐字节完全相同的副本：
  *   canonical: E:\code\dlssg-vfi\vs-dlssg\src\pk_abi.h
  *   copy     : E:\code\dlssg-vfi\mpv-src\video\filter\pk_abi.h
  * 两份内容必须逐字节一致（含本注释、空行与换行风格）。修改流程：两侧同时改，
@@ -40,7 +40,7 @@ extern "C" {
 #  define VDLSSG_ALIGNOF(type) _Alignof(type)
 #endif
 
-#define VDLSSG_BRIDGE_ABI 4
+#define VDLSSG_BRIDGE_ABI 5
 
 /* caps.flags 能力位 */
 #define VDLSSG_CAP_ASYNC             0x0001u  /* submit/wait/poll/result 可用（bridge dispatch 线程） */
@@ -50,7 +50,8 @@ extern "C" {
 #define VDLSSG_CAP_MULTI_OUTSTANDING 0x0010u  /* bridge 队列可容纳 >1 个未完成 ticket（引擎仍串行） */
 #define VDLSSG_CAP_LUID              0x0020u  /* 按 LUID 选卡 */
 #define VDLSSG_CAP_RESET             0x0040u  /* reset 会清历史 */
-#define VDLSSG_CAP_FENCE             0x0080u  /* 接受 VDLSSG_IN_FENCE（共享 fence 排序）；ABI 4 必置 */
+#define VDLSSG_CAP_FENCE             0x0080u  /* 接受 VDLSSG_IN_FENCE（共享 fence 排序）；ABI 5 必置 */
+#define VDLSSG_CAP_SETTINGS          0x0100u  /* desc 的 scene/duplicate/quality 会生效（ABI 5 起） */
 
 /* input.flags 位 */
 #define VDLSSG_IN_FENCE  0x0001u              /* input->fence_handle/fence_value 有效；ABI 4 必置 */
@@ -125,7 +126,11 @@ struct vdlssg_bridge_desc {
     struct vdlssg_bridge_format in;   /*  32..87 */
     struct vdlssg_bridge_format out;  /*  88..143 */
     uint32_t max_multi;               /* 144 滤镜请求的上限，引擎按自身能力夹紧 */
-    uint32_t reserved[5];             /* 148..167 必须为 0 */
+    /* ABI 5 起 reserved[5] 的后半段改作设置；0 表示关闭该项判定。 */
+    float scene_threshold;            /* 148 切镜阈值 0..1，0 关闭；滤镜默认 0.12 */
+    float duplicate_threshold;        /* 152 去重阈值 0..1，0 关闭；滤镜默认 0.005 */
+    uint32_t quality;                 /* 156 0 low / 1 medium / 2 high；无档位的引擎忽略 */
+    uint32_t reserved[2];             /* 160..167 必须为 0 */
 };
 
 /* 80 bytes, align 8（x64） */
@@ -189,8 +194,14 @@ VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, out) == 88,
                      "desc.out must be at offset 88");
 VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, max_multi) == 144,
                      "desc.max_multi must be at offset 144");
-VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, reserved) == 148,
-                     "desc.reserved must be at offset 148");
+VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, scene_threshold) == 148,
+                     "desc.scene_threshold must be at offset 148");
+VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, duplicate_threshold) == 152,
+                     "desc.duplicate_threshold must be at offset 152");
+VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, quality) == 156,
+                     "desc.quality must be at offset 156");
+VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, reserved) == 160,
+                     "desc.reserved must be at offset 160");
 
 VDLSSG_STATIC_ASSERT(sizeof(struct vdlssg_bridge_input) == 80,
                      "vdlssg_bridge_input must be 80 bytes");

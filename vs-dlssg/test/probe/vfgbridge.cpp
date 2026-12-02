@@ -257,6 +257,10 @@ int wmain(int argc, wchar_t** argv) {
   desc.in = fmt;
   desc.out = fmt;
   desc.max_multi = static_cast<uint32_t>(multi);
+  // ABI 5 settings: the scene/duplicate probes rely on the same VS defaults as the filter.
+  desc.scene_threshold = 0.12f;
+  desc.duplicate_threshold = 0.005f;
+  desc.quality = 1;
 
   char error[512] = {};
   const double tOpen = nowMs();

@@ -326,16 +326,37 @@ D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuvSpace(const vdlssg_bridge_format& f) {
 }
 
 // BT.2020 (and BT.601/709) as DXGI colour spaces, for VideoProcessorSet*ColorSpace1.
+// The transfer function decides which variant: PQ (H.273 16) is only defined as G2084 studio,
+// HLG (18) has studio/full, everything else uses the G22 variants.
+bool p2020(const vdlssg_bridge_format& f) {
+  return f.matrix == 9 || f.matrix == 10 || f.primaries == 9;
+}
+
 DXGI_COLOR_SPACE_TYPE yuvSpace1(const vdlssg_bridge_format& f) {
   const bool full = f.full_range != 0;
-  if (f.matrix == 9 || f.matrix == 10)
+  if (p2020(f)) {
+    if (f.transfer == 16) return DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+    if (f.transfer == 18)
+      return full ? DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+                  : DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020;
     return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
                 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+  }
   if (f.matrix == 5 || f.matrix == 6)
     return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
                 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
   return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
               : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+}
+
+// RGB end of the same conversion. PQ keeps its transfer (G2084); HLG has no RGB GHLG enum, so it
+// stays in the G22 P2020 space as an approximation.
+DXGI_COLOR_SPACE_TYPE rgbSpace1(const vdlssg_bridge_format& f) {
+  if (p2020(f)) {
+    if (f.transfer == 16) return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020;
+  }
+  return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 }
 
 D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgbSpace() {
@@ -379,10 +400,19 @@ bool blit(Gpu& g, ID3D11Texture2D* src, ID3D11Texture2D* dst, bool srcIsYuv, std
   // The source's colour space follows what it holds: YUV for the input pass, the lane's RGB otherwise,
   // and the destination gets the opposite. Skipping this yields a wrong colour (probe: R=0/G=337/B=0).
   if (g.vctx1) {
-    const DXGI_COLOR_SPACE_TYPE stream =
-        srcIsYuv ? yuvSpace1(g.in) : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    const DXGI_COLOR_SPACE_TYPE target =
-        srcIsYuv ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : yuvSpace1(g.out);
+    // The lane texture holds whatever the input pass wrote, so the RGB side follows g.in in both
+    // directions; only the YUV target describes what the output handle expects.
+    const DXGI_COLOR_SPACE_TYPE stream = srcIsYuv ? yuvSpace1(g.in) : rgbSpace1(g.in);
+    const DXGI_COLOR_SPACE_TYPE target = srcIsYuv ? rgbSpace1(g.in) : yuvSpace1(g.out);
+    static bool logged[2] = {false, false};
+    const int slot = srcIsYuv ? 0 : 1;
+    if (g.debug && !logged[slot]) {
+      logged[slot] = true;
+      std::fprintf(stderr,
+                   "[vvfg] colorspace %s: prim=%u trc=%u matrix=%d full=%d stream=%d target=%d\n",
+                   srcIsYuv ? "in" : "out", g.in.primaries, g.in.transfer, g.in.matrix,
+                   g.in.full_range ? 1 : 0, static_cast<int>(stream), static_cast<int>(target));
+    }
     g.vctx1->VideoProcessorSetStreamColorSpace1(g.vp.Get(), 0, stream);
     g.vctx1->VideoProcessorSetOutputColorSpace1(g.vp.Get(), target);
   } else {
@@ -664,6 +694,13 @@ Gpu* create(const vdlssg_bridge_desc* desc, const vdlssg_bridge_format& in,
   return g;
 }
 
+void settings(Gpu* gpu, float cut, float duplicate) {
+  if (!gpu) return;
+  // 0 disables the check, matching the VS filter's scene_threshold semantics.
+  if (cut >= 0.0f && cut <= 1.0f) gpu->cutThreshold = cut;
+  if (duplicate >= 0.0f && duplicate <= 1.0f) gpu->dupThreshold = duplicate;
+}
+
 void* device(Gpu* gpu) { return gpu ? gpu->dev.Get() : nullptr; }
 
 bool attach(Gpu* gpu, vfg::VfgSession* session, std::string& error) {
@@ -714,8 +751,9 @@ bool attach(Gpu* gpu, vfg::VfgSession* session, std::string& error) {
   const char* cut = std::getenv("VDLSSG_CUT");
   const char* dup = std::getenv("VDLSSG_DUP");
   const char* measure = std::getenv("VDLSSG_MEASURE");
-  g.cutThreshold = cut ? std::atof(cut) : 0.12;
-  g.dupThreshold = dup ? std::atof(dup) : 0.005;
+  // Desc values arrived through vfgb::settings; the env vars stay as a debugging override.
+  if (cut) g.cutThreshold = std::atof(cut);
+  if (dup) g.dupThreshold = std::atof(dup);
   std::string measureError;
   g.measureAvailable = !(measure && std::atoi(measure) == 0) && initMeasure(g, measureError);
   if (!g.measureAvailable && (!measure || std::atoi(measure) != 0))

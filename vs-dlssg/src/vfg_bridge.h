@@ -28,6 +28,9 @@ struct Gpu;
 Gpu* create(const vdlssg_bridge_desc* desc, const vdlssg_bridge_format& in,
             const vdlssg_bridge_format& out, int& adapter_index, std::string& error);
 
+// ABI 5 desc settings; 0 disables the corresponding check. Env vars may still override later.
+void settings(Gpu* gpu, float cut, float duplicate);
+
 // The D3D11 device the session's CUDA context must be created from (cuD3D11CtxCreate).
 void* device(Gpu* gpu);
 
