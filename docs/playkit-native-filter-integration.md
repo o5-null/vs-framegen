@@ -541,5 +541,8 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
   被选中时会卡住渲染线程。设置 `VDLSSG_LOG_FILE=<path>` 可把引擎侧逐对/诊断行改写到 1 MiB 全缓冲
   文件（`fg_debug_log.h`），渲染线程只写用户态缓冲，约上万行才落一次盘；错误路径仍直写 stderr，
   `log=0` 仍然优先（两者都不输出）。
+- **设置界面入口**：右键菜单「原生滤镜 → 日志」提供 跟随默认 / 详细(`log=1`) / 静默(`log=0`)，
+  状态与倍数一起存在 `~~/_cache/k7f_multi.json`；改动只对当前/下次应用原生滤镜生效，
+  已在播放的滤镜会按新参数重建。
 - **原生滤镜与 VS vfg 预设互斥**：同一进程共用 `VfgSession` 单例，布局不同直接报错旁路；
   是否在 UI 层提示/自动重开属于既有行为，未改。
