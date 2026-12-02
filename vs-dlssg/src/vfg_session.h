@@ -26,8 +26,28 @@ class VfgSession {
  public:
   // Refcounted singleton: one context, one effect for the whole process. A second filter with a different
   // geometry is rejected (the effect is sized once at load).
-  static VfgSession* acquire(const Config& config, std::string& error);
-  static void release(VfgSession* session);
+  //
+  // d3d11Device is the native-filter bridge's device: when set, the lane's context is created with
+  // cuD3D11CtxCreate so D3D11 textures can be registered with CUDA. A session is either CPU (null) or
+  // interop; the two cannot be mixed in one process.
+  static VfgSession* acquire(const Config& config, std::string& error, void* d3d11Device = nullptr);
+  // keep=false destroys the session even when VSFG_KEEP would retain it (the bridge's close path: its
+  // D3D11 device goes away with the bridge).
+  static void release(VfgSession* session, bool keep = true);
+
+  // --- native-filter bridge (zero-copy: the frames stay on the GPU) ---
+  // The lane already owns two linear source surfaces and eight linear output surfaces. The bridge copies
+  // its RGB textures into them and back out; it needs the context to push for its texture copies and the
+  // addresses to copy into.
+  bool prepare(std::string& error);  // create the lane now (the bridge registers textures before frames)
+  void* cudaContext() const;         // CUcontext, for cuCtxPushCurrent in the bridge
+  void* cudaStream() const;          // CUstream of the lane
+  bool eightBit() const;             // RGBA8 instead of R10G10B10A2 (VFG_EIGHT_BIT)
+  unsigned long long deviceSrcSlot(int index) const;  // 0 = prev, 1 = cur; R10G10B10A2 (or RGBA8)
+  unsigned long long deviceDstSlot(int index) const;  // 0 .. count-1, same format
+  // Interpolate `count` in-betweens from the two source slots into output slots 0..count-1. Runs on the
+  // lane's stream and returns after the stream has finished, so the outputs are readable right away.
+  bool generateDevice(uint32_t count, std::string& error);
 
   // Interpolates between prev and cur. The effect is stateless between runs: multiFrameCount/multiFrameIndex
   // are turned into a time position t = index / (count + 1), so every index can be asked for on its own.

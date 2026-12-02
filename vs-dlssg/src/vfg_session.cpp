@@ -37,6 +37,7 @@ using CUdevice = int;
 using CUcontext = void*;
 using CUmodule = void*;
 using CUstream = void*;
+using CUevent = void*;
 using CUdeviceptr = unsigned long long;
 
 // The descriptor NVCVImage.dll fills in for one image (64 bytes, pixels at offset 32). Field for field what
@@ -89,6 +90,10 @@ struct CudaApi {
   int (*deviceGetName)(char*, int, CUdevice) = nullptr;
   int (*deviceGetLuid)(char*, unsigned*, CUdevice) = nullptr;
   int (*ctxCreate)(CUcontext*, unsigned, CUdevice) = nullptr;
+  // Interop lane (the native-filter bridge): a context bound to the bridge's D3D11 device, which is what
+  // cuGraphicsD3D11RegisterResource requires. Plain cuCtxCreate rejects every texture with
+  // CUDA_ERROR_INVALID_HANDLE (test/probe/vfgintexop.cpp).
+  int (*d3d11CtxCreate)(CUcontext*, CUdevice, unsigned, void*) = nullptr;
   int (*ctxDestroy)(CUcontext) = nullptr;
   int (*ctxPushCurrent)(CUcontext) = nullptr;
   int (*ctxPopCurrent)(CUcontext*) = nullptr;
@@ -101,6 +106,10 @@ struct CudaApi {
   int (*streamCreate)(CUstream*, unsigned) = nullptr;
   int (*streamDestroy)(CUstream) = nullptr;
   int (*streamSynchronize)(CUstream) = nullptr;
+  int (*eventCreate)(CUevent*, unsigned) = nullptr;
+  int (*eventRecord)(CUevent, CUstream) = nullptr;
+  int (*eventSynchronize)(CUevent) = nullptr;
+  int (*eventDestroy)(CUevent) = nullptr;
   int (*memGetInfo)(size_t*, size_t*) = nullptr;
   int (*getErrorName)(int, const char**) = nullptr;
   // Cross-context sharing of one device allocation (the two source surfaces every lane reads). CUDA IPC is not
@@ -124,6 +133,7 @@ struct CudaApi {
     ok &= get(deviceGetName, "cuDeviceGetName");
     ok &= get(deviceGetLuid, "cuDeviceGetLuid");
     ok &= get(ctxCreate, "cuCtxCreate_v2", "cuCtxCreate");
+    get(d3d11CtxCreate, "cuD3D11CtxCreate_v2", "cuD3D11CtxCreate");  // only the bridge lane needs it
     ok &= get(ctxDestroy, "cuCtxDestroy_v2", "cuCtxDestroy");
     ok &= get(ctxPushCurrent, "cuCtxPushCurrent_v2", "cuCtxPushCurrent");
     ok &= get(ctxPopCurrent, "cuCtxPopCurrent_v2", "cuCtxPopCurrent");
@@ -136,6 +146,10 @@ struct CudaApi {
     ok &= get(streamCreate, "cuStreamCreate");
     ok &= get(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
     ok &= get(streamSynchronize, "cuStreamSynchronize");
+    ok &= get(eventCreate, "cuEventCreate");
+    ok &= get(eventRecord, "cuEventRecord");
+    ok &= get(eventSynchronize, "cuEventSynchronize");
+    ok &= get(eventDestroy, "cuEventDestroy_v2", "cuEventDestroy");
     ok &= get(memGetInfo, "cuMemGetInfo_v2", "cuMemGetInfo");
     ok &= get(getErrorName, "cuGetErrorName");
     ok &= get(memAllocManaged, "cuMemAllocManaged");
@@ -514,23 +528,25 @@ struct VfgSession::Impl {
   CudaApi cuda;
   NvVfxApi nvf;
 
-  // The model remembers, in CUDA context state, the frame its last run took as SrcImage1, and only interpolates a
-  // pair whose SrcImage0 is that frame; any other run is passed through as the current frame. No parameter resets
-  // it, but a fresh context starts clean. So each in-between of a pair gets a context of its own (a lane) and runs
-  // once per pair: every lane then advances in step with the stream and never needs another reset.
+  // One context, one stream and one effect for the whole session. The SDK decides that a pair is new
+  // from the source images being re-bound, not from the context: bind SrcImage0/SrcImage1 once per pair,
+  // then pick each in-between with FrameIndex (FrameMultiplier = count+1). The old design re-bound the
+  // images on every run, which the SDK read as a new pair, so it needed one context per in-between.
+  // Measured with test/probe/vfgctxprobe.cpp: the two paths give bit-identical frames; see
+  // docs/benchmark/vfg-single-context-2026-12-02.md.
   struct Lane {
     CUcontext ctx = nullptr;
     CUstream stream = nullptr;
     void* effect = nullptr;
-    CUdeviceptr src[2] = {};   // the shared source surfaces (managed, so valid in this context too)
-    CUdeviceptr dst = 0;       // this in-between's output surface
+    CUdeviceptr src[2] = {};    // the shared source surfaces (managed, so one allocation serves all runs)
+    CUdeviceptr dst[8] = {};    // one output surface per in-between (count is at most 7)
+    CUevent done[8] = {};       // one event per in-between: serve i waits for frame i, not for the whole stream
+    VfgImage imgSrc[2], imgDst[8];  // descriptors stay alive for as long as the effect can read them
   };
 
-  std::vector<std::unique_ptr<Lane>> lanes;
-  // Every lane of a pair reads the same two frames, and a device pointer allocated with cuMemAlloc is only valid
-  // in the context that allocated it. Managed memory has no such owner: one allocation serves every lane, so the
-  // pair is uploaded once instead of once per lane. The model only reads SrcImage0/SrcImage1 (its own state lives
-  // in each lane's context), so sharing the bytes is safe; the packing pass is shared for the same reason.
+  std::unique_ptr<Lane> lane;
+  // Both sources are read by the same context now; managed memory is still convenient because it is
+  // allocated once and survives a context being recreated, but a plain device allocation would do as well.
   CUdeviceptr shared[2] = {};
   int64_t sharedIndex[2] = {-1, -1};  // frame currently held by shared[0] / shared[1]
   int sharedNext = 0;
@@ -539,18 +555,19 @@ struct VfgSession::Impl {
   int packedNext = 0;
   unsigned* hostOut = nullptr;
   size_t frameBytes = 0;
-  // The in-betweens of a pair are issued as a pipeline: the first call of a pair runs every in-between on
-  // its own lane right away, and every later call syncs its own first, issues the next one and then unpacks.
-  // That is the one shape where the host unpack of frame i overlaps the GPU work of the frame after it,
-  // which is otherwise strictly serial (see the stage ledger in docs/engines.md); it measured 26% on
-  // medium and 7% on high at 1080p. VFG_BATCH=0 turns it off for A/B runs.
+  // The in-betweens of a pair are issued as a pipeline: the first call of a pair binds it once and starts
+  // the first in-between; every later call waits for its own frame's event, issues the next one and then
+  // unpacks. That overlap measured 26% on medium and 7% on high at 1080p (docs/engines.md). VFG_BATCH=0
+  // turns it off for A/B runs.
   bool batch = true;
   int64_t batchPair = -1;
   unsigned batchCount = 0;
+  unsigned pairCount = 0;             // count of the pair currently bound to the effect
   std::vector<unsigned*> batchHost;  // one pinned frameBytes slot per in-between, allocated on first use
-  int batchA = -1;                   // shared source slots of the pair, taken by the first lane
+  int batchA = -1;                   // shared source slots of the pair
   int batchB = -1;
   CUdevice device = 0;
+  void* d3d11Device = nullptr;  // set for the native-filter bridge: the lane's context is a D3D11 interop one
 
   std::mutex lock;
   std::atomic<uint64_t> nextStream{1};
@@ -561,38 +578,34 @@ struct VfgSession::Impl {
   bool diag = false;             // also unpack twice, to separate the kernel from a cold frame buffer (VFG_DIAG)
 
   ~Impl() {
-    // The shared sources are managed, so the owner context (lane 0) can release them from any context; the lanes
-    // are still walked backwards so that the pinned staging dies with the context that pinned it.
-    for (size_t i = lanes.size(); i-- > 0;) {
-      Lane* lane = lanes[i].get();
-      if (!lane)
-        continue;
-      CUcontext prev = nullptr;
-      cuda.ctxPushCurrent(lane->ctx);
-      if (lane->effect && nvf.destroy)
-        nvf.destroy(lane->effect);
-      if (lane->stream)
-        cuda.streamDestroy(lane->stream);
-      if (lane->dst)
-        cuda.memFree(lane->dst);
-      if (i == 0) {  // the owner: the shared surfaces and the pinned staging live in this context
-        for (auto& s : shared)
-          if (s)
-            cuda.memFree(s);
-        if (packed)
-          cuda.memFreeHost(packed);
-        if (hostOut)
-          cuda.memFreeHost(hostOut);
-        for (auto& slot : batchHost)
-          if (slot)
-            cuda.memFreeHost(slot);
-        batchHost.clear();
-        packed = nullptr;
-        hostOut = nullptr;
-      }
-      cuda.ctxPopCurrent(&prev);
-      cuda.ctxDestroy(lane->ctx);
-    }
+    if (!lane)
+      return;
+    Lane& l = *lane;
+    CUcontext prev = nullptr;
+    cuda.ctxPushCurrent(l.ctx);
+    for (auto& ev : l.done)
+      if (ev)
+        cuda.eventDestroy(ev);
+    if (l.effect && nvf.destroy)
+      nvf.destroy(l.effect);
+    if (l.stream)
+      cuda.streamDestroy(l.stream);
+    for (auto d : l.dst)
+      if (d)
+        cuda.memFree(d);
+    // The shared surfaces and the pinned staging were allocated in this context.
+    for (auto& s : shared)
+      if (s)
+        cuda.memFree(s);
+    if (packed)
+      cuda.memFreeHost(packed);
+    if (hostOut)
+      cuda.memFreeHost(hostOut);
+    for (auto& slot : batchHost)
+      if (slot)
+        cuda.memFreeHost(slot);
+    cuda.ctxPopCurrent(&prev);
+    cuda.ctxDestroy(l.ctx);
   }
 
   // Pick the CUDA device behind the requested DXGI adapter; fall back to the first one.
@@ -632,93 +645,103 @@ struct VfgSession::Impl {
     return true;
   }
 
-  // One context, stream, effect and set of surfaces for one in-between of a pair.
-  bool createLane(Lane& lane, unsigned index, std::string& error) {
+  // The one context is created on first use and kept for the session's life. FrameMultiplier and
+  // FrameIndex are set per pair/frame by bindPair() and issue(), not here.
+  bool createLane(std::string& error) {
     const double t0 = nowMs();
-    // VFG_TIMING also breaks the load down: the medium and low tiers take three to four times as long
-    // to load as high, and this says which step pays for it (it is all inside NvVFX_Load).
     const auto lap = [&](const char* what) {
       if (timing)
         std::fprintf(stderr, "[vvfg] load %-11s %6.1f ms\n", what, nowMs() - t0);
     };
-    if (cuda.ctxCreate(&lane.ctx, 0, device) != 0) {
+    Lane& l = *lane;
+    if (d3d11Device) {
+      if (!cuda.d3d11CtxCreate) {
+        error = "NVIDIA Video Frame Generation: this driver has no CUDA/D3D11 interop";
+        return false;
+      }
+      if (cuda.d3d11CtxCreate(&l.ctx, device, 0, d3d11Device) != 0) {
+        error = "NVIDIA Video Frame Generation: could not create the CUDA/D3D11 interop context";
+        return false;
+      }
+    } else if (cuda.ctxCreate(&l.ctx, 0, device) != 0) {
       error = "NVIDIA Video Frame Generation: could not create a CUDA context";
       return false;
     }
     lap("context");
     // ctxCreate leaves the new context current, so everything below lands in it.
-    if (!packed &&
-        (cuda.memAllocHost(reinterpret_cast<void**>(&packed), frameBytes * 2) != 0 ||
-         cuda.memAllocHost(reinterpret_cast<void**>(&hostOut), frameBytes) != 0)) {
+    if (cuda.streamCreate(&l.stream, 0) != 0) {
+      error = "NVIDIA Video Frame Generation: a CUDA stream could not be created";
+      return false;
+    }
+    if (cuda.memAllocHost(reinterpret_cast<void**>(&packed), frameBytes * 2) != 0 ||
+        cuda.memAllocHost(reinterpret_cast<void**>(&hostOut), frameBytes) != 0) {
       error = "NVIDIA Video Frame Generation: could not pin host memory";
       return false;
     }
     lap("pinned");
     Effect eff{nvf};
-    if (!eff.step(nvf.create("VideoFrameGeneration", &lane.effect), "the effect's create", error)) {
-      lane.effect = nullptr;
+    if (!eff.step(nvf.create("VideoFrameGeneration", &l.effect), "the effect's create", error)) {
+      l.effect = nullptr;
       return false;
     }
     lap("create");
     const unsigned w = config.width, h = config.height;
-    if (cuda.streamCreate(&lane.stream, 0) != 0) {
-      error = "NVIDIA Video Frame Generation: a CUDA stream could not be created";
-      return false;
-    }
-    if (!eff.step(nvf.setStream(lane.effect, "CudaStream", lane.stream), "the stream", error) ||
-        !eff.step(nvf.setU32(lane.effect, "InputWidth", w), "the width", error) ||
-        !eff.step(nvf.setU32(lane.effect, "InputHeight", h), "the height", error) ||
-        !eff.step(nvf.setU32(lane.effect, "Mode", mode), "the quality mode", error) ||
-        !eff.step(nvf.setU32(lane.effect, "AutomaticShotChangeDetectionEnabled", 0), "the shot-change switch", error) ||
-        !eff.step(nvf.load(lane.effect), "the model's load", error) ||
-        !eff.step(nvf.setU32(lane.effect, "FrameMultiplier", 0), "the free-time mode", error))
+    if (!eff.step(nvf.setStream(l.effect, "CudaStream", l.stream), "the stream", error) ||
+        !eff.step(nvf.setU32(l.effect, "InputWidth", w), "the width", error) ||
+        !eff.step(nvf.setU32(l.effect, "InputHeight", h), "the height", error) ||
+        !eff.step(nvf.setU32(l.effect, "Mode", mode), "the quality mode", error) ||
+        !eff.step(nvf.setU32(l.effect, "AutomaticShotChangeDetectionEnabled", 0), "the shot-change switch", error) ||
+        !eff.step(nvf.load(l.effect), "the model's load", error))
       return false;
     lap("model load");
-    // The two source surfaces are allocated once, in this first lane's context, and every lane reads them: managed
-    // memory can be addressed from any context on the device.
-    if (!shared[0]) {
-      for (int i = 0; i < 2; i++) {
-        const int alloc = cuda.memAllocManaged(&shared[i], frameBytes, 1 /* CU_MEM_ATTACH_GLOBAL */);
-        if (alloc != 0) {
-          char why[160];
-          std::snprintf(why, sizeof why,
-                        "NVIDIA Video Frame Generation: could not allocate the shared source surfaces "
-                        "(cuMemAllocManaged %d)", alloc);
-          error = why;
-          return false;
-        }
+    for (int i = 0; i < 2; i++) {
+      const int alloc = cuda.memAllocManaged(&shared[i], frameBytes, 1 /* CU_MEM_ATTACH_GLOBAL */);
+      if (alloc != 0) {
+        char why[160];
+        std::snprintf(why, sizeof why,
+                      "NVIDIA Video Frame Generation: could not allocate the shared source surfaces "
+                      "(cuMemAllocManaged %d)", alloc);
+        error = why;
+        return false;
       }
     }
-    lane.src[0] = shared[0];
-    lane.src[1] = shared[1];
-    if (cuda.memAlloc(&lane.dst, frameBytes) != 0) {
-      error = "NVIDIA Video Frame Generation: out of device memory for the frame buffers";
-      return false;
+    l.src[0] = shared[0];
+    l.src[1] = shared[1];
+    const int pf = eightBit ? kVfgRgba : kVfgRgb10a2;
+    const int ct = eightBit ? kVfgU8 : kVfgP32;
+    const int pitch = static_cast<int>(w * 4);
+    for (int i = 0; i < 2; i++)
+      if (nvf.imageInit(&l.imgSrc[i], w, h, pitch, reinterpret_cast<void*>(l.src[i]), pf, ct,
+                        kVfgInterleaved, kVfgCuda) != 0)
+        return fail(error, "a source image descriptor was refused");
+    for (int i = 0; i < 8; i++) {
+      if (cuda.memAlloc(&l.dst[i], frameBytes) != 0)
+        return fail(error, "out of device memory for the frame buffers");
+      if (cuda.eventCreate(&l.done[i], 0) != 0)
+        return fail(error, "a CUDA event could not be created");
+      if (nvf.imageInit(&l.imgDst[i], w, h, pitch, reinterpret_cast<void*>(l.dst[i]), pf, ct,
+                        kVfgInterleaved, kVfgCuda) != 0)
+        return fail(error, "an output image descriptor was refused");
     }
     lap("surfaces");
     if (verbose) {
       size_t freeBytes = 0, totalBytes = 0;
       if (cuda.memGetInfo && cuda.memGetInfo(&freeBytes, &totalBytes) == 0)
-        std::fprintf(stderr, "[vvfg] lane %u, %ux%u, %s, loaded in %.0f ms, %.0f MiB free of %.0f MiB\n", index, w, h,
+        std::fprintf(stderr, "[vvfg] one context, %ux%u, %s, loaded in %.0f ms, %.0f MiB free of %.0f MiB\n", w, h,
                      eightBit ? "8-bit RGBA" : "10-bit RGBA", nowMs() - t0, freeBytes / 1048576.0,
                      totalBytes / 1048576.0);
       else
-        std::fprintf(stderr, "[vvfg] lane %u, %ux%u, %s, loaded in %.0f ms\n", index, w, h,
+        std::fprintf(stderr, "[vvfg] one context, %ux%u, %s, loaded in %.0f ms\n", w, h,
                      eightBit ? "8-bit RGBA" : "10-bit RGBA", nowMs() - t0);
     }
     return true;
   }
 
-  bool ensureLane(unsigned index, std::string& error) {
-    if (index < lanes.size() && lanes[index])
+  bool ensureLane(std::string& error) {
+    if (lane)
       return true;
-    if (index >= lanes.size())
-      lanes.resize(index + 1);
-    lanes[index] = std::make_unique<Lane>();
-    CUcontext prev = nullptr;
-    const bool ok = createLane(*lanes[index], index, error);
-    cuda.ctxPopCurrent(&prev);
-    return ok;
+    lane = std::make_unique<Lane>();
+    return createLane(error);
   }
 
   bool allocate(std::string& error) {
@@ -727,10 +750,63 @@ struct VfgSession::Impl {
     return true;
   }
 
+  // The native-filter bridge needs the lane (and its interop context) before it registers a texture, and
+  // then it copies into shared[2] / dst[8] directly. Those surfaces are plain linear device memory, which
+  // is exactly what NvCVImage_Init wants, so the bridge path shares them with the CPU path instead of
+  // allocating a second set of frames.
+  bool tweenDevice(unsigned count, std::string& error) {
+    if (count < 1 || count > 7)
+      return fail(error, "the number of in-betweens is out of range");
+    if (!ensureLane(error))
+      return false;
+    Lane& l = *lane;
+    CUcontext prevCtx = nullptr;
+    if (cuda.ctxPushCurrent(l.ctx) != 0)
+      return fail(error, "the CUDA context could not be bound");
+    bool ok = nvf.setU32(l.effect, "FrameMultiplier", count + 1) == 0;
+    if (!ok)
+      error = "NVIDIA Video Frame Generation: FrameMultiplier was refused";
+    if (ok && nvf.setImage(l.effect, "SrcImage0", &l.imgSrc[0]) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: SrcImage0 was refused";
+    }
+    if (ok && nvf.setImage(l.effect, "SrcImage1", &l.imgSrc[1]) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: SrcImage1 was refused";
+    }
+    if (ok && nvf.setU32(l.effect, "ShotChange", 0) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: ShotChange was refused";
+    }
+    for (unsigned i = 0; ok && i < count; i++) {
+      if (nvf.setImage(l.effect, "DstImage0", &l.imgDst[i]) != 0) {
+        ok = false;
+        error = "NVIDIA Video Frame Generation: DstImage0 was refused";
+      } else if (nvf.setU32(l.effect, "FrameIndex", i + 1) != 0) {
+        ok = false;
+        error = "NVIDIA Video Frame Generation: FrameIndex was refused";
+      } else if (nvf.run(l.effect, 0) != 0) {
+        ok = false;
+        error = "NVIDIA Video Frame Generation: the run failed";
+      }
+    }
+    // The bridge reads the output surfaces with its own copies right after this call, so the stream has
+    // to be drained here (NvVFX_Run only enqueues).
+    if (ok && cuda.streamSynchronize(l.stream) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: the in-betweens did not finish";
+    }
+    // The bridge wrote shared[0/1] itself; the CPU path's frame cache must not trust them any more.
+    sharedIndex[0] = sharedIndex[1] = -1;
+    batchPair = -1;
+    pairCount = 0;
+    cuda.ctxPopCurrent(&prevCtx);
+    return ok;
+  }
+
   // Pack one RGBS frame into R10G10B10A2 and send it to one of the shared source surfaces. The packed bytes are
-  // kept by frame number, so the packing loop runs once per frame; the copy itself then happens once for all
-  // lanes, which is where the per-lane uploads used to cost their bandwidth. A planar YUV frame is converted to
-  // RGB row by row on the way, which is where the separate RGBS round trip used to be.
+  // kept by frame number, so the packing loop runs once per frame. A planar YUV frame is converted to RGB row
+  // by row on the way, which is where the separate RGBS round trip used to be.
   bool upload(int slot, int64_t index, const PlaneView& frame, const fg::ColorFormat& format, CUstream stream) {
     const unsigned w = config.width, h = config.height;
     const size_t pixels = static_cast<size_t>(w) * h;
@@ -770,8 +846,7 @@ struct VfgSession::Impl {
         }
       });
     }
-    // The copy is joined right here: the other lanes of this pair read the surface from their own contexts, where
-    // this stream's ordering means nothing, so the bytes have to be in place before they run.
+    // The copy is joined right here: the bytes have to be in place before the run that reads them.
     if (cuda.memcpyHtoDAsync(shared[slot], host, frameBytes, stream) != 0)
       return false;
     return cuda.streamSynchronize(stream) == 0;
@@ -784,8 +859,8 @@ struct VfgSession::Impl {
       return 0;
     if (sharedIndex[1] == index)
       return 1;
-    // Both slots can only be full here, and the older one is the frame before this pair, which every lane has
-    // already finished with (requests are serial).
+    // Both slots can only be full here, and the older one is the frame before this pair, whose runs have
+    // already been waited for (requests are serial).
     const int slot = sharedIndex[0] < 0 ? 0 : (sharedIndex[1] < 0 ? 1 : sharedNext);
     sharedNext = slot ^ 1;
     if (!upload(slot, index, frame, format, stream)) {
@@ -801,11 +876,10 @@ struct VfgSession::Impl {
   bool reserveHost(unsigned count, std::string& error) {
     if (batchCount == count)
       return true;
-    // cuMemAllocHost wants a context bound.
-    if (!ensureLane(0, error))
+    if (!ensureLane(error))
       return false;
     CUcontext prevCtx = nullptr;
-    if (cuda.ctxPushCurrent(lanes[0]->ctx) != 0)
+    if (cuda.ctxPushCurrent(lane->ctx) != 0)
       return fail(error, "the CUDA context could not be bound");
     for (auto& slot : batchHost)
       if (slot)
@@ -825,118 +899,137 @@ struct VfgSession::Impl {
     return true;
   }
 
-  // One in-between at a time: start it on its own lane and copy it back asynchronously into its pinned slot.
-  // The lanes have separate contexts and streams, so the GPU works on this frame while the host still unpacks
-  // the previous one; the normal path runs the two strictly one after the other.
-  bool issue(unsigned index, unsigned count, std::string& error) {
-    if (!ensureLane(index, error))
-      return false;
-    Lane& lane = *lanes[index];
+  // Start one in-between on the single stream: switch only the output surface and FrameIndex, run, copy
+  // back into this frame's pinned slot, and record an event. The event is what used to be achieved by
+  // giving each in-between its own stream: serve i can wait for frame i while frame i+1 runs.
+  bool issue(unsigned index, std::string& error) {
+    if (index >= 8)
+      return fail(error, "too many in-betweens for one pair");
+    Lane& l = *lane;
     CUcontext prevCtx = nullptr;
-    if (cuda.ctxPushCurrent(lane.ctx) != 0)
+    if (cuda.ctxPushCurrent(l.ctx) != 0)
       return fail(error, "the CUDA context could not be bound");
-    const float t = static_cast<float>(index + 1) / static_cast<float>(count + 1);
-    bool ok = run(lane.effect, lane.src[batchA], lane.src[batchB], lane.dst, t, error);
-    if (ok && cuda.memcpyDtoHAsync(batchHost[index], lane.dst, frameBytes, lane.stream) != 0)
-      ok = fail(error, "copying an in-between back failed");
+    bool ok = nvf.setImage(l.effect, "DstImage0", &l.imgDst[index]) == 0;
+    if (!ok)
+      error = "NVIDIA Video Frame Generation: DstImage0 was refused";
+    if (ok && nvf.setU32(l.effect, "FrameIndex", index + 1) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: FrameIndex was refused";
+    }
+    if (ok && nvf.run(l.effect, 0) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: the run failed";
+    }
+    if (ok && cuda.memcpyDtoHAsync(batchHost[index], l.dst[index], frameBytes, l.stream) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: copying an in-between back failed";
+    }
+    if (ok && cuda.eventRecord(l.done[index], l.stream) != 0) {
+      ok = false;
+      error = "NVIDIA Video Frame Generation: recording an in-between event failed";
+    }
     cuda.ctxPopCurrent(&prevCtx);
     return ok;
   }
 
-  // One run on the lane that owns this in-between's context, then the frame read back into RGBS.
+  // A pair starts here: upload both sources and bind them ONCE. Setting FrameMultiplier starts a fresh
+  // pair at the SDK and resets FrameIndex; from then on only FrameIndex and DstImage0 change.
+  bool bindPair(int64_t pair, const PlaneView& prev, const PlaneView& cur, const fg::ColorFormat& format,
+                unsigned count, std::string& error) {
+    Lane& l = *lane;
+    CUcontext prevCtx = nullptr;
+    if (cuda.ctxPushCurrent(l.ctx) != 0)
+      return fail(error, "the CUDA context could not be bound");
+    const int a = source(pair, prev, format, l.stream, error);
+    const int b = a < 0 ? -1 : source(pair + 1, cur, format, l.stream, error);
+    bool ok = b >= 0;
+    if (ok && nvf.setU32(l.effect, "FrameMultiplier", count + 1) != 0)
+      ok = fail(error, "FrameMultiplier was refused");
+    if (ok && nvf.setImage(l.effect, "SrcImage0", &l.imgSrc[static_cast<size_t>(a)]) != 0)
+      ok = fail(error, "SrcImage0 was refused");
+    if (ok && nvf.setImage(l.effect, "SrcImage1", &l.imgSrc[static_cast<size_t>(b)]) != 0)
+      ok = fail(error, "SrcImage1 was refused");
+    if (ok && nvf.setU32(l.effect, "ShotChange", 0) != 0)
+      ok = fail(error, "ShotChange was refused");
+    batchA = a;
+    batchB = b;
+    cuda.ctxPopCurrent(&prevCtx);
+    return ok;
+  }
+
+  // One in-between of one pair into the caller's planes.
   bool tween(int64_t pair, const PlaneView& prev, const PlaneView& cur, const PlaneSink& out, unsigned index,
              unsigned count, const fg::ColorFormat& format, std::string& error) {
     if (index < 1 || index > count || count < 1 || count > 7)
       return fail(error, "the frame index is out of range");
-    if (!ensureLane(index - 1, error))
+    if (!ensureLane(error))
       return false;
-    if (batch && count > 1) {  // a pair with one in-between has nothing to overlap, so it keeps the direct path
-      if (batchPair != pair) {  // the first call of a pair uploads it once and starts the first in-between
+    Lane& l = *lane;
+    CUcontext prevCtx = nullptr;
+    if (cuda.ctxPushCurrent(l.ctx) != 0)
+      return fail(error, "the CUDA context could not be bound");
+
+    if (batch && count > 1) {  // a pair with one in-between has nothing to overlap
+      if (batchPair != pair || pairCount != count) {
         const double b0 = timing ? nowMs() : 0.0;
-        if (!reserveHost(count, error))
+        const bool started = reserveHost(count, error) && bindPair(pair, prev, cur, format, count, error) &&
+                             issue(0, error);
+        if (!started) {
+          cuda.ctxPopCurrent(&prevCtx);
           return false;
-        Lane& first = *lanes[0];
-        CUcontext prevCtx = nullptr;
-        if (cuda.ctxPushCurrent(first.ctx) != 0)
-          return fail(error, "the CUDA context could not be bound");
-        batchA = source(pair, prev, format, first.stream, error);
-        batchB = batchA < 0 ? -1 : source(pair + 1, cur, format, first.stream, error);
-        bool started = batchB >= 0;
-        if (started)
-          started = issue(0, count, error);
-        cuda.ctxPopCurrent(&prevCtx);
-        if (!started)
-          return false;
+        }
         batchPair = pair;
+        pairCount = count;
         if (timing)
           std::fprintf(stderr, "[vvfg] batch pair start count=%u %.2f ms\n", count, nowMs() - b0);
       }
-      Lane& lane = *lanes[index - 1];
-      CUcontext prevCtx = nullptr;
-      if (cuda.ctxPushCurrent(lane.ctx) != 0)
-        return fail(error, "the CUDA context could not be bound");
       const double s0 = timing ? nowMs() : 0.0;
-      if (cuda.streamSynchronize(lane.stream) != 0) {
+      // Wait for this frame only. The event is recorded after its D2H, so the pinned slot is complete.
+      if (cuda.eventSynchronize(l.done[index - 1]) != 0) {
         cuda.ctxPopCurrent(&prevCtx);
         return fail(error, "the result could not be copied back");
       }
       const double s1 = timing ? nowMs() : 0.0;
       // Start the next in-between before unpacking this one, so the GPU runs while the host unpacks.
-      if (index < count && !issue(index, count, error)) {
+      if (index < count && !issue(index, error)) {
         cuda.ctxPopCurrent(&prevCtx);
         return false;
       }
       const double s2 = timing ? nowMs() : 0.0;
       const bool ok = unpack(batchHost[index - 1], out, format);
       if (ok && timing)
-        std::fprintf(stderr, "[vvfg] batch serve lane=%u sync=%.2f issue=%.2f unpack=%.2f ms\n", index - 1,
+        std::fprintf(stderr, "[vvfg] batch serve index=%u sync=%.2f issue=%.2f unpack=%.2f ms\n", index,
                      s1 - s0, s2 - s1, nowMs() - s2);
       cuda.ctxPopCurrent(&prevCtx);
       return ok;
     }
-    Lane& lane = *lanes[index - 1];
-    CUcontext prevCtx = nullptr;
-    if (cuda.ctxPushCurrent(lane.ctx) != 0)
-      return fail(error, "the CUDA context could not be bound");
+
+    // Direct path (VFG_BATCH=0, or count == 1): bind the pair once, then run this index and wait for it.
     const double t0 = timing ? nowMs() : 0.0;
-    const int a = source(pair, prev, format, lane.stream, error);
-    const int b = a < 0 ? -1 : source(pair + 1, cur, format, lane.stream, error);
-    const double t1 = timing ? nowMs() : 0.0;
-    if (b < 0) {
-      cuda.ctxPopCurrent(&prevCtx);
-      return false;
+    bool ok = true;
+    if (batchPair != pair || pairCount != count) {
+      ok = bindPair(pair, prev, cur, format, count, error);
+      batchPair = pair;
+      pairCount = count;
     }
-    const float t = static_cast<float>(index) / static_cast<float>(count + 1);
-    const bool ran = run(lane.effect, lane.src[a], lane.src[b], lane.dst, t, error);
+    const double t1 = timing ? nowMs() : 0.0;
+    if (ok && nvf.setImage(l.effect, "DstImage0", &l.imgDst[index - 1]) != 0)
+      ok = fail(error, "DstImage0 was refused");
+    if (ok && nvf.setU32(l.effect, "FrameIndex", index) != 0)
+      ok = fail(error, "FrameIndex was refused");
+    if (ok && nvf.run(l.effect, 0) != 0)
+      ok = fail(error, "the run failed");
     const double t2 = timing ? nowMs() : 0.0;
-    const bool ok = ran && download(lane, out, format);
+    if (ok)
+      ok = download(l, index - 1, out, format);
     if (ok && timing)
-      std::fprintf(stderr, "[vvfg] tween lane=%u t=%.3f up=%.2f run=%.2f ms\n", index - 1,
-                   static_cast<double>(t), t1 - t0, t2 - t1);
+      std::fprintf(stderr, "[vvfg] tween index=%u/%u t=%.3f bind=%.2f run=%.2f ms\n", index, count,
+                   static_cast<double>(index) / (count + 1), t1 - t0, t2 - t1);
     if (ok && verbose)
-      std::fprintf(stderr, "[vvfg] index %u/%u on lane %u at t=%.3f\n", index, count, index - 1,
-                   static_cast<double>(t));
+      std::fprintf(stderr, "[vvfg] index %u/%u at t=%.3f\n", index, count,
+                   static_cast<double>(index) / (count + 1));
     cuda.ctxPopCurrent(&prevCtx);
     return ok;
-  }
-
-  // One run of one effect over one pair; SrcImage0, SrcImage1 and DstImage0 are rebound on every call.
-  bool run(void* effect, CUdeviceptr srcA, CUdeviceptr srcB, CUdeviceptr dst, float t, std::string& error) {
-    VfgImage img[3] = {};
-    CUdeviceptr buffers[3] = {srcA, srcB, dst};
-    const char* names[3] = {"SrcImage0", "SrcImage1", "DstImage0"};
-    for (int i = 0; i < 3; i++) {
-      if (nvf.imageInit(&img[i], config.width, config.height, static_cast<int>(config.width * 4),
-                        reinterpret_cast<void*>(buffers[i]), eightBit ? kVfgRgba : kVfgRgb10a2,
-                        eightBit ? kVfgU8 : kVfgP32, kVfgInterleaved, kVfgCuda) != 0)
-        return fail(error, "an image descriptor was refused");
-      if (nvf.setImage(effect, names[i], &img[i]) != 0)
-        return fail(error, std::string(names[i]) + " was refused");
-    }
-    if (nvf.setU32(effect, "ShotChange", 0) != 0 || nvf.setF32(effect, "Timestep", t) != 0 ||
-        nvf.run(effect, 0) != 0)
-      return fail(error, "the run failed");
-    return true;
   }
 
   bool fail(std::string& error, const std::string& what) {
@@ -991,9 +1084,9 @@ struct VfgSession::Impl {
   // enqueues), so VFG_TIMING reports it apart from the unpack, which is the host's own share. VFG_DIAG unpacks
   // a second time into the now warm output plane: the two numbers separate the kernel from first touching a
   // frame buffer VapourSynth has just handed out.
-  bool download(Lane& lane, const PlaneSink& out, const fg::ColorFormat& format) {
+  bool download(Lane& lane, unsigned slot, const PlaneSink& out, const fg::ColorFormat& format) {
     const double t0 = nowMs();
-    if (cuda.memcpyDtoHAsync(hostOut, lane.dst, frameBytes, lane.stream) != 0)
+    if (cuda.memcpyDtoHAsync(hostOut, lane.dst[slot], frameBytes, lane.stream) != 0)
       return false;
     if (cuda.streamSynchronize(lane.stream) != 0)
       return false;
@@ -1013,6 +1106,7 @@ struct VfgSession::Impl {
                  nowMs() - t3);
     return true;
   }
+
 };
 
 namespace {
@@ -1021,7 +1115,7 @@ VfgSession* g_session = nullptr;
 int g_refs = 0;
 }  // namespace
 
-VfgSession* VfgSession::acquire(const Config& config, std::string& error) {
+VfgSession* VfgSession::acquire(const Config& config, std::string& error, void* d3d11Device) {
   std::lock_guard<std::mutex> guard(g_sessionLock);
   const bool debug = std::getenv("VSFG_KEEP_DEBUG") != nullptr;
   if (g_session) {
@@ -1030,6 +1124,7 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error) {
                       g_session->impl_->config.quality == config.quality &&
                       g_session->impl_->config.proxyDir == config.proxyDir &&
                       g_session->impl_->config.adapterIndex == config.adapterIndex &&
+                      g_session->impl_->d3d11Device == d3d11Device &&
                       g_session->impl_->config.format.sameLayout(config.format);
     if (!same && g_refs > 0) {
       error = "vvfg: only one frame size, pixel layout and model tier per process is supported "
@@ -1050,6 +1145,7 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error) {
   if (debug) std::fprintf(stderr, "[vvfg] session created from cold\n");
   auto impl = std::make_unique<Impl>();
   impl->config = config;
+  impl->d3d11Device = d3d11Device;
   impl->verbose = config.log;
   {
     const char* bit8 = std::getenv("VFG_EIGHT_BIT");
@@ -1084,19 +1180,19 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error) {
   return session;
 }
 
-void VfgSession::release(VfgSession* session) {
+void VfgSession::release(VfgSession* session, bool keep) {
   std::lock_guard<std::mutex> guard(g_sessionLock);
   if (!session || session != g_session)
     return;
   if (--g_refs > 0)
     return;
   // Kept for the next filter instead of destroyed: the plugin pins its module in the process
-  // (VapourSynthPluginInit2) and mpv re-creates the filter on every seek, so the CUDA contexts, the
-  // effect and the model each lane loaded are reused by a frame-back-step instead of paid again.
-  // The lane state stays consistent: the model interpolates a pair only when its SrcImage0 is the
-  // frame it last took as SrcImage1, so a jump to a new position is passed through for one pair
-  // exactly as a fresh context would be.
-  if (!fg::keepSessionAcrossFilters()) {
+  // (VapourSynthPluginInit2) and mpv re-creates the filter on every seek, so the one CUDA context,
+  // the effect and the model it loaded are reused by a frame-back-step instead of paid again.
+  // A seek changes the pair numbers, so bindPair() re-binds the two sources at the next pair start;
+  // that is what tells the SDK the pair changed.
+  // The bridge passes keep=false: its CUDA/D3D11 context belongs to a device that dies with the bridge.
+  if (!keep || !fg::keepSessionAcrossFilters()) {
     g_session = nullptr;
     delete session;
   }
@@ -1116,11 +1212,47 @@ uint64_t VfgSession::newStream() {
   impl_->sharedNext = 0;
   impl_->packedNext = 0;
   impl_->batchPair = -1;
+  impl_->pairCount = 0;
   impl_->batchA = impl_->batchB = -1;
   return impl_->nextStream++;
 }
 uint32_t VfgSession::width() const { return impl_->config.width; }
 uint32_t VfgSession::height() const { return impl_->config.height; }
+
+// ---- native-filter bridge ----
+
+bool VfgSession::prepare(std::string& error) {
+  std::lock_guard<std::mutex> guard(impl_->lock);
+  return impl_->ensureLane(error);
+}
+
+void* VfgSession::cudaContext() const { return impl_->lane ? impl_->lane->ctx : nullptr; }
+void* VfgSession::cudaStream() const { return impl_->lane ? impl_->lane->stream : nullptr; }
+bool VfgSession::eightBit() const { return impl_->eightBit; }
+
+unsigned long long VfgSession::deviceSrcSlot(int index) const {
+  return index >= 0 && index < 2 ? static_cast<unsigned long long>(impl_->shared[index]) : 0ull;
+}
+
+unsigned long long VfgSession::deviceDstSlot(int index) const {
+  return impl_->lane && index >= 0 && index < 8
+             ? static_cast<unsigned long long>(impl_->lane->dst[index])
+             : 0ull;
+}
+
+bool VfgSession::generateDevice(uint32_t count, std::string& error) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  const double t0 = nowMs();
+  if (!s.tweenDevice(count, error)) {
+    if (error.empty())
+      error = "vvfg: the device in-betweens failed";
+    return false;
+  }
+  if (s.timing)
+    std::fprintf(stderr, "[vvfg] device tween count=%u %.2f ms\n", count, nowMs() - t0);
+  return true;
+}
 
 bool VfgSession::generate(const PlaneView& prev, const PlaneView& cur, const PlaneView*, const PlaneView*,
                           uint64_t, int64_t pairIndex, uint32_t multiFrameCount, uint32_t multiFrameIndex,

@@ -25,7 +25,7 @@ rem The filter core (frame_gen.cpp, fg_create.cpp, fg_filter.cpp, fg_props.cpp, 
 rem shared by every engine; the engine-specific translation units follow it in each list.
 call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
 call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp" || goto build_failed
-call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp" || goto build_failed
+call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp" || goto build_failed
 rem FSR4 drives smv_fsrfg_bridge.dll over Vulkan: the bridge hands out its shared textures as raw
 rem Vulkan exports (the bundled vkd3d-proton is patched), so the host imports them with Vulkan.
 if not exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" goto no_vulkan
@@ -67,7 +67,7 @@ cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D%PROFILE% %
    %SOURCES% ^
    /link /DLL /SUBSYSTEM:WINDOWS ^
    /LIBPATH:"%NGX_SDK%\lib\Windows_x86_64\x64" ^
-   nvsdk_ngx_d.lib d3d12.lib dxgi.lib d3dcompiler.lib %LIB_ARG% ^
+   nvsdk_ngx_d.lib d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib %LIB_ARG% ^
    advapi32.lib user32.lib shell32.lib ole32.lib version.lib
 endlocal & exit /b %errorlevel%
 

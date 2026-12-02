@@ -6,8 +6,8 @@
 `mpv-playkit/manifests/config.yml`。
 
 本文回答两个问题：**新引擎要满足什么才能被 `playkit` 滤镜调用**；**VFG 这种只吃 CPU 平面的引擎具体怎么接**。
-现状是：滤镜已经能跑 DLSS-G / XeSS-FG（`vdlssg.dll`、`vxessfg.dll` 走同一份 bridge 代码），VFG 还不能——
-`vvfg.dll` 没有 bridge 导出，且现有 bridge 假定引擎直写 D3D12 共享纹理。
+现状是：滤镜已经能跑 DLSS-G / XeSS-FG（`vdlssg.dll`、`vxessfg.dll` 走同一份 bridge 代码），VFG 也已经接入——
+`vvfg.dll` 现在导出 ABI 4，桥走 D3D11 + VideoProcessor + CUDA/D3D11 互操作，**没有 CPU 像素中转**（见 §5.10）。
 
 ---
 
@@ -16,12 +16,14 @@
 1. 滤镜只认一个契约：`vdlssg_bridge_*`，ABI 4，x64 C ABI。**接引擎 = 让一个 DLL 导出这组符号**，滤镜侧不用改。
 2. 两条接入形态：
    - **A. 引擎能直接写 NV12/P010 共享纹理**（DLSS-G、XeSS-FG）：照 `bridge_pipeline.cpp` 抄，量最小。
-   - **B. 引擎只吃 CPU 平面**（VFG）：在引擎 DLL 里加一层 `D3D11 共享纹理 → 读回 → planar 平面 → VfgSession::generate → planar 平面 → 上传 → 共享纹理` 的桥。
-3. VFG 的桥**不需要改滤镜、不需要改 ABI、不需要改 `vfg_session.cpp`**：桥内部用 planar（I420 / P010 planar）中转，
-   `VfgSession::generate` 本来就接受平面指针 + stride（`PlaneView` / `PlaneSink`）。
-4. 先做 CPU 中转（简单、可验证）；GPU 侧转换 / CUDA–D3D11 互操作是第二阶段优化，不是接入前提。
-5. 预算：1080p、multi=2 时每对约 5–7 ms（VFG 2.6 ms/张是宿主侧实测，见 `vs-dlssg/docs/engines.md`），
-   60 fps 输入（16.7 ms/对）有余量；multi=6 会接近或超过预算，上不上 8× 要用实测说话。
+   - **B. 引擎只吃 CPU 平面**（VFG）：桥把共享纹理经 VideoProcessor 转成 RGB10A2、用 CUDA 拷进线性缓冲，
+     `VfgSession` 直接绑定这些缓冲，再把结果原路送回共享纹理。**不经过 CPU，也没有 staging 回读**。
+3. VFG 的桥**不需要改滤镜、不需要改 ABI**：ABI 4 导出层与执行体都新增在 vvfg 内，
+   `vfg_session` 只加了一个 `generateDevice` 入口（直接绑定调用者的 `CUdeviceptr`）。
+4. 零拷贝的三条硬约束（本机实测，违反任意一条就失败）：**共享纹理不能注册给 CUDA**（必须桥自建非共享中转纹理）；
+   **CUDA context 必须用 `cuD3D11CtxCreate_v2`**；**必须用 `cuMemcpy2DAsync_v2`**。
+5. 实测（RTX 3080，1080p，P010）：multi=2 每对 4.2–5.2 ms，multi=6 每对 15.4–15.9 ms；
+   滤镜端 `--untimed` 600 帧输出约 3.5 s（≈171 fps 输出），60 fps 输入在 2–6× 都有余量。
 
 ---
 
@@ -164,6 +166,9 @@ exec:       queue->Wait(fence, value)
 
 ## 5. 形态 B：CPU 引擎（VFG 的具体接入）
 
+> 5.1–5.9 记录的是接入前的分析与 CPU 中转方案，保留作对照；**最终实现是 §5.10 的零拷贝路径**，
+> 下面的 staging 读回、planar 中转、CPU 打包都不在最终代码里。
+
 ### 5.1 现在的四个缺口
 
 | 缺口 | 证据 |
@@ -208,6 +213,10 @@ call :build_one vvfg   FG_PLUGIN_VVFG   "... bridge_base.cpp bridge_vfg.cpp  dis
 
 保守备选（不改 vdlssg，风险最低）：新写一个自包含的 `vfg_bridge.cpp`，自己实现 12 个必需导出（外加可选的 `abi`）。
 代价是两份 ABI 参数校验代码需要同步维护；只在时间紧、且明确不打算继续演进入口层时选它。
+
+> 实际实现选了这条保守路线：`vfg_bridge.cpp`（导出层）+ `vfg_bridge_gpu.cpp`（D3D11/CUDA 执行体），
+> `dispatch.cpp` 与 `pk_abi.h` 复用；没有拆 `bridge_base`。两份导出层的参数校验目前在
+> `vs-dlssg/src/bridge_pipeline.cpp` 与 `vs-dlssg/src/vfg_bridge.cpp` 各一份，改 ABI 时要一起改。
 
 ### 5.3 桥用 D3D11，不要引入 D3D12
 
@@ -282,8 +291,9 @@ execute(work):
 | 输出纹理槽 | `PK_MAX_OUT = 5`（multi≤6） | `pk_device.h` |
 | 菜单 | 2..6 | `mpv-playkit/manifests/config.yml` 的 `multi.entries` |
 
-`caps.max_multi` 报 `min(8, desc.max_multi)` 即可；要真上 8×，必须同时改滤镜钳位、`PK_MAX_OUT`、
-`pk_device` 的 `out[4][5]` 尺寸和菜单，而且 8 张/对的 CPU 成本大概率超预算——**不建议作为接入前提**。
+`caps.max_multi` 当前报 `min(6, desc.max_multi)`（滤镜上限与输出槽一起卡在 6）；要真上 8×，必须同时改滤镜钳位、
+`PK_MAX_OUT`、`pk_device` 的 `out[4][5]` 尺寸、桥的 `max_multi` 和菜单——而且 8 张/对的成本
+（1080p multi=6 已经 15.6 ms/对）大概率超 60 fps 预算，**不建议作为接入前提**。
 
 ### 5.7 会话与内存
 
@@ -299,7 +309,7 @@ execute(work):
 - 同一进程里若同时存在 VS 插件 `vvfg.dll`（`Lib/site-packages/vapoursynth/plugins`）和桥加载的
   `vs-plugins/vvfg.dll`，是两个模块、两套单例/CUDA context。原生滤镜与 VS 的 VFG 预设不要同时开。
 
-### 5.8 性能预算（1080p，先估算、上线前实测）
+### 5.8 性能预算（CPU 中转估算，留作对照；实际采用 §5.10 的零拷贝）
 
 | 阶段 | 估算/实测 | 说明 |
 | --- | --- | --- |
@@ -330,6 +340,67 @@ execute(work):
 | M3 | multi 3–6、P010、matrix 5/6/9、seek/reset、切镜 | 验收清单（§8） |
 | M4 | 打包进 mpv-playkit、regress `--gpu`、性能记录 | zip 冒烟 |
 
+### 5.10 已实现：零拷贝（GPU 侧，2026-12-02）
+
+最终采用的路径比 §5.8 的 CPU 中转快一倍以上，且没有逐像素的 CPU 工作。代码：
+
+| 文件 | 角色 |
+| --- | --- |
+| `vs-dlssg/src/vfg_bridge.cpp` | ABI 4 导出层（13 个导出）、desc/format 校验、ticket/dispatch、last_error |
+| `vs-dlssg/src/vfg_bridge_gpu.cpp` | 桥自有 D3D11 设备、VideoProcessor、CUDA 互操作、每对执行 |
+| `vs-dlssg/src/vfg_bridge.h` | `vfgb::create/attach/configure/check_output/execute/destroy/device` |
+| `vs-dlssg/src/dispatch.cpp` | 复用，单线程 FIFO，capacity=2 |
+| `vs-dlssg/src/vfg_session.{h,cpp}` | 新增 `acquire(..., void* d3d11Device)`、`prepare`、`generateDevice`、`cudaContext/cudaStream/eightBit`、`deviceSrcSlot/deviceDstSlot` |
+| `vs-dlssg/test/probe/vfgbridge.cpp` | 直接驱动 ABI 4 的端到端探针（假 mpv 设备 + 共享 NV12 + 共享 fence） |
+
+每对的数据路径：
+
+```
+execute(work):
+  context4->Wait(滤镜共享 fence, work.fence_value)
+  输入 prev/cur:  OpenSharedResource1 → VideoProcessor Blt → 桥自有 R10G10B10A2 纹理
+                  （YUV: BT.709/601 + limited；RGB: full）
+  Flush + 等 GPU 完成 → CUDA map 纹理 → cuMemcpy2DAsync_v2 → 线性 src[0]/src[1]
+  session->generateDevice(multi-1):
+      栈上 VfgImage 描述符直接绑定 src[0]/src[1]，FrameMultiplier=multi，
+      FrameIndex=1..count 逐张 Run 到线性 dst[i]，末尾 streamSynchronize
+  输出:  CUDA linear → texture（cuMemcpy2DAsync_v2）→ VideoProcessor Blt → 共享输出纹理
+  Flush + 等 GPU 完成 → 填 frames_written/wall_ms/evaluate_ms
+```
+
+为什么必须这样，而不是把共享纹理直接注册给 CUDA（本机探针逐条验证）：
+
+1. **共享纹理注册一律失败**：`MISC_SHARED` / `MISC_SHARED_NTHANDLE` 的纹理，
+   `cuGraphicsD3D11RegisterResource` 返回 `CUDA_ERROR_INVALID_HANDLE (400)`；同设备的非共享
+   R10G10B10A2 / RGBA8 / BGRA8 / R32_UINT 全部成功。所以桥自建 7 张非共享 RGB 纹理（2 输入 + 5 输出）。
+2. **CUDA context 必须绑定 D3D11 设备**：`cuCtxCreate_v2` 创建的 context 注册纹理报 INVALID_HANDLE；
+   `cuD3D11CtxCreate_v2(&ctx, dev, 0, d3d11Device)` 才行（`vfg_session.cpp` 的 `CudaApi::d3d11CtxCreate`）。
+3. **二维拷贝要用 `_v2` 导出**：无版本号的 `cuMemcpy2DAsync` 按旧 `CUDA_MEMCPY2D` 布局解析，
+   返回 `CUDA_ERROR_INVALID_CONTEXT (201)`。
+4. **颜色必须显式设置**：`VideoProcessorSetStreamColorSpace`（YCbCr_Matrix 1/0、
+   Nominal_Range 16_235/0_255）+ `SetOutputColorSpace`（RGB_Range=1、0_255）；不设置会得到
+   R=0/G=337/B=0 的错色。等值输入（prev=cur=64）输出 luma 精确 64.0，说明往返无系统偏移。
+5. **VideoProcessor 可直接用共享纹理做视图**：`CreateVideoProcessorInputView` /
+   `CreateVideoProcessorOutputView` 作用在 `OpenSharedResource1` 打开的 NV12 上均成功，
+   所以输入/输出都不需要再拷一层。
+
+实测（RTX 3080；探针 `vfgbridge.exe` 与真实 mpv 两种口径一致）：
+
+| 场景 | 每对耗时 | 备注 |
+| --- | --- | --- |
+| 1080p P010，multi=2 | 4.2–5.2 ms | 含两路输入 + 一张输出 + 同步 |
+| 1080p P010，multi=6 | 15.4–15.9 ms | 5 张输出；仍在 60 fps 的 16.7 ms 内 |
+| 1080p NV12，multi=2（mpv） | — | `--untimed` 600 帧约 3.5 s（≈171 fps 输出） |
+| 纹理↔线性拷贝 | 0.03–0.08 ms/张 | 1080p，R10G10B10A2 |
+
+caps 与开关：
+
+- `engine=VDLSSG_ENGINE_VFG`、`max_multi = min(6, desc.max_multi)`、`max_outstanding=2`、
+  `out_format_mask = NV12|P010`、`flags = ASYNC|YUV_OUT|RECONFIGURE|MULTI_OUTSTANDING|LUID|RESET|FENCE`。
+- **没有 `SCENE_CUT`**：桥不声明该位，`scene_cut` 恒 0；切镜限制与 §5.5 第 1 条相同。
+- `proxy_dir` 对 VFG 只用于找引擎运行时（NVCVImage / NVVideoEffects / nvVFXVideoFrameGeneration / cudart），
+  不要指向 `dlss45`；滤镜会在日志里警告目录缺 `version.dll`，这是旧 proxy 语义的提示，不影响 VFG。
+
 ---
 
 ## 6. 形态 C：独立桥 DLL
@@ -342,9 +413,9 @@ execute(work):
 
 ## 7. 打包与配置（mpv-playkit）
 
-1. `vs-dlssg/src/build.bat`：给 vvfg 加 `bridge_base.cpp bridge_vfg.cpp dispatch.cpp`，产物仍是
-   `vvfg.dll`（`vs-framegen-dlls` 组件已把它打进 `vs-plugins/vvfg.dll`）。
-2. `mpv-playkit/manifests/config.yml` 的 `native.entries` 追加（示例）：
+1. `vs-dlssg/src/build.bat`：vvfg 的源列表已追加 `vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp`，
+   链接行追加 `d3d11.lib`；产物仍是 `vvfg.dll`（`vs-framegen-dlls` 组件已把它打进 `vs-plugins/vvfg.dll`）。
+2. `mpv-playkit/manifests/config.yml` 的 `native.entries` 已加入 `vfg_native`：
 
 ```yaml
     - id: vfg_native
@@ -371,18 +442,24 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
    （provides 里列了 nvVFXVideoFrameGeneration / NVVideoEffects / cudart64_12）。
    注意 `vfg_session` 还会从同一目录加载 **NVCVImage.dll**（`vfg_session.cpp:341-343`），
    接入前确认引擎 zip 里带它，否则 `open` 直接失败、滤镜旁路。
-5. 回归：`python -m build regress --gpu`（不带 `--gpu` 只起进程，不真渲染）；`verify --stage` 会检查
+5. **mpv 二进制必须一起更新**：打包版 `dev\mpv`（2026-11-28）的 `vf_playkit` 还没有
+   「proxy 可选」和 ABI 4 的完整日志，`multi=2` 会直接报 `cannot load ...version.dll` 后旁路。
+   用 `build-mpv.sh`（MSYS2 CLANG64）重建，产物覆盖发布目录的 `mpv.exe` / `mpv.com` / `libmpv-2.dll`。
+6. 回归：`python -m build regress --gpu`（不带 `--gpu` 只起进程，不真渲染）；`verify --stage` 会检查
    配置标记区与 `file` 存在。
-6. 用户侧切换：`set hwdec d3d11va` 必须先于 `vf set playkit`；换回 VS 预设时命令会带 `set hwdec auto-copy`。
+7. 用户侧切换：`set hwdec d3d11va` 必须先于 `vf set playkit`；换回 VS 预设时命令会带 `set hwdec auto-copy`。
 
 ---
 
 ## 8. 验收清单
 
 - [ ] `dumpbin /exports vs-plugins/vvfg.dll` 有 12 个必需符号；`query` 报 `engine=3`、
-      `max_multi=8`、`out_format_mask=NV12|P010`、`flags` 含 `ASYNC|FENCE`（推荐也含 `SCENE_CUT`）。
-- [ ] 1080p NV12、`hwdec=d3d11va`、multi=2：输出帧数 = 源×2，pts 严格递增，音画同步。
-- [ ] P010 10-bit 同一片源：无 banding/色偏；matrix 5 / 6 / 9 各跑一次（对比 VS 预设）。
+      `max_multi=6`、`out_format_mask=NV12|P010`、`flags=0xfb`（含 `ASYNC|FENCE`，不含 `SCENE_CUT`）。
+- [x] 1080p NV12（`sintel_trailer_1080p.mp4`）与 P010（`test_60fps.mp4`），`hwdec=d3d11va`、multi=2/6：
+      帧数 = 源×multi，无旁路，日志 `bridge ABI 4 engine=3`；`--untimed` 600 帧约 3.5 s。
+- [x] 等值输入（prev=cur）输出 luma 与输入一致（64.0），颜色往返无系统偏移（探针）。
+- [ ] matrix 5 / 6 / 9 各跑一次（对比 VS 预设）；当前实现 5/6 → BT.601，其余 → BT.709（VideoProcessor
+      没有 BT.2020 枚举，9/10 会按 709 处理，HDR/2020 片源需单独验证）。
 - [ ] seek → reset → 继续播放：不残留旧对、不卡死、pts 从新位置重新起算。
 - [ ] 窗口/片源尺寸变化：同布局走 configure、跨布局走 close+open；两者都不崩。
 - [ ] 切镜：开启检测时无跨镜头混帧；关闭时记为已知限制。
@@ -406,6 +483,14 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 10. `build/config.py` 在 `file` 不存在时直接构建失败——先确认 vvfg.dll 进了 stage 再加条目。
 11. 同一进程同时加载两个 vvfg 模块（VS 插件 + 桥）会有两套 CUDA context；不要同时开。
 12. `pipe` 是滤镜侧在飞对数，不是引擎并发数；引擎执行体是串行的。
+13. **共享纹理不能注册给 CUDA**（`MISC_SHARED*` → `CUDA_ERROR_INVALID_HANDLE 400`）。桥必须自建同设备的
+    非共享中转纹理；共享纹理只给 VideoProcessor 建视图用。
+14. **CUDA context 必须 `cuD3D11CtxCreate_v2` 绑定 D3D11 设备**，`cuCtxCreate` 的 context 注册纹理必失败；
+    二维拷贝必须 `cuMemcpy2DAsync_v2`（无版本号导出返回 `CUDA_ERROR_INVALID_CONTEXT 201`）。
+15. **VideoProcessor 颜色空间必须显式设置**，否则 YUV→RGB 出现 R=0/G=337/B=0 的错色；
+    views 必须活到 GPU 用完（Blt 后不能立刻 Release）。
+16. **HDR/2020**：VideoProcessor 只有 BT.601/BT.709 枚举，`matrix=9/10` 目前按 709 传；HDR 片源
+    （PQ/HLG、limited range）需要单独验证，不能假定与 DLSS-G 路径一致。
 
 ---
 
@@ -414,6 +499,7 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 - **quality 如何暴露**：`vf_playkit` 没有 quality 选项，ABI 4 的 `desc` 也没有对应字段（`flags` 保留必须 0）。
   临时方案是 `VFG_MODE` 环境变量（0/1/2）；要正式化需要新增 vf 选项 + ABI 5，或在 `proxy_dir` 约定子目录。
 - **multi 8×** 是否值得（同 §5.6）。
-- **scene cut** 由桥内算还是保持 0（同 §5.5）。
-- **GPU 互操作**：`cudaGraphicsD3D11RegisterResource` 在 WDDM 下可用性/开销需先做最小 probe，
-  再决定是否进主线（VFG 的 NvCVImage 只接受线性 device 指针，仍需要一次 shader 转换）。
+- **scene cut** 由桥内算还是保持 0（同 §5.5）；当前实现保持 0、不声明 `SCENE_CUT`。
+- **HDR / BT.2020**：VideoProcessor 无 2020 枚举，需决定是走 shader 还是先在 709 近似并记录限制。
+- **原生滤镜与 VS vfg 预设互斥**：同一进程共用 `VfgSession` 单例，布局不同直接报错旁路；
+  是否在 UI 层提示/自动重开属于既有行为，未改。
