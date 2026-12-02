@@ -4,6 +4,7 @@
 // LUID 选卡、格式校验、输出/fence 句柄校验、共享 fence 缓存、dispatch 执行体、open 流程。
 
 #include "bridge_internal.h"
+#include "fg_debug_log.h"
 #include "profiles.h"
 
 #include <dxgi1_6.h>
@@ -75,6 +76,7 @@ void configure_cfg(vdlssg::Config& cfg, const vdlssg_bridge_desc& desc, int adap
   cfg.log = (debugMask() & 0x40u) != 0;
   cfg.sceneThreshold = desc.scene_threshold;
   cfg.duplicateThreshold = desc.duplicate_threshold;
+  cfg.quiet = (desc.flags & VDLSSG_DESC_QUIET) != 0;
   // Test switch kept from the ABI 3 shell: 1 = require NVOF, 2 = auto/fail back to zero motion.
   if (const char* env = std::getenv("VDLSSG_NVOF")) {
     const int mode = std::atoi(env);
@@ -86,7 +88,10 @@ void configure_cfg(vdlssg::Config& cfg, const vdlssg_bridge_desc& desc, int adap
 
 }  // namespace
 
+static bool g_quiet = false;
+
 uint32_t debugMask() {
+  if (g_quiet) return 0u;
   static const uint32_t mask = [] {
     const char* value = std::getenv("PLAYKIT_DEBUG");
     return value && *value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
@@ -332,7 +337,7 @@ void exec_ticket(void* owner, const WorkItem& work, TicketResult& out) {
   // 老引擎 b9294b9 的调用方也是直接把滤镜传来的 multi-1 当 MultiFrameCount 传下去的。
   const uint32_t mf_count = work.multi > 1 ? work.multi - 1 : 1;
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] exec: pair=%lld multi=%u mf=%u outs=%zu stream=%llu\n",
+    std::fprintf(fglog::debug_stream(), "[vdlssg] exec: pair=%lld multi=%u mf=%u outs=%zu stream=%llu\n",
                  static_cast<long long>(work.pair_index), work.multi, mf_count,
                  work.outs.size(), static_cast<unsigned long long>(stream));
   }
@@ -340,7 +345,7 @@ void exec_ticket(void* owner, const WorkItem& work, TicketResult& out) {
       work.prev, work.cur, stream, work.pair_index, mf_count, work.outs.data(),
       static_cast<uint32_t>(work.outs.size()), colorOf(work.in), generated, error);
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] exec: generate done ok=%d\n", ok ? 1 : 0);
+    std::fprintf(fglog::debug_stream(), "[vdlssg] exec: generate done ok=%d\n", ok ? 1 : 0);
   }
   if (!ok) {
     // 引擎内部失败要区分"设备丢了"和"这次推理失败"：前者滤镜要永久旁路（设计 §7）。
@@ -374,6 +379,8 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
   if (!format_ok(desc->in, false, error)) return nullptr;
   if (!format_ok(desc->out, true, error)) return nullptr;
   if (!formats_match(desc->in, desc->out, error)) return nullptr;
+
+  g_quiet = (desc->flags & VDLSSG_DESC_QUIET) != 0;
 
   int adapter = 0;
   bool adapter_auto = false;

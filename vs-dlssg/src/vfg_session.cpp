@@ -10,6 +10,7 @@
 // Everything CPU-side is packed R10G10B10A2, matching what the effect likes (RGBA8 is the other accepted
 // format; 10 bits keeps the float input from quantising to 8).
 
+#include "fg_debug_log.h"
 #include "vfg_session.h"
 #include "yuv.h"
 
@@ -981,7 +982,7 @@ struct VfgSession::Impl {
         batchPair = pair;
         pairCount = count;
         if (timing)
-          std::fprintf(stderr, "[vvfg] batch pair start count=%u %.2f ms\n", count, nowMs() - b0);
+          std::fprintf(fglog::debug_stream(), "[vvfg] batch pair start count=%u %.2f ms\n", count, nowMs() - b0);
       }
       const double s0 = timing ? nowMs() : 0.0;
       // Wait for this frame only. The event is recorded after its D2H, so the pinned slot is complete.
@@ -998,7 +999,7 @@ struct VfgSession::Impl {
       const double s2 = timing ? nowMs() : 0.0;
       const bool ok = unpack(batchHost[index - 1], out, format);
       if (ok && timing)
-        std::fprintf(stderr, "[vvfg] batch serve index=%u sync=%.2f issue=%.2f unpack=%.2f ms\n", index,
+        std::fprintf(fglog::debug_stream(), "[vvfg] batch serve index=%u sync=%.2f issue=%.2f unpack=%.2f ms\n", index,
                      s1 - s0, s2 - s1, nowMs() - s2);
       cuda.ctxPopCurrent(&prevCtx);
       return ok;
@@ -1023,10 +1024,10 @@ struct VfgSession::Impl {
     if (ok)
       ok = download(l, index - 1, out, format);
     if (ok && timing)
-      std::fprintf(stderr, "[vvfg] tween index=%u/%u t=%.3f bind=%.2f run=%.2f ms\n", index, count,
+      std::fprintf(fglog::debug_stream(), "[vvfg] tween index=%u/%u t=%.3f bind=%.2f run=%.2f ms\n", index, count,
                    static_cast<double>(index) / (count + 1), t1 - t0, t2 - t1);
     if (ok && verbose)
-      std::fprintf(stderr, "[vvfg] index %u/%u at t=%.3f\n", index, count,
+      std::fprintf(fglog::debug_stream(), "[vvfg] index %u/%u at t=%.3f\n", index, count,
                    static_cast<double>(index) / (count + 1));
     cuda.ctxPopCurrent(&prevCtx);
     return ok;
@@ -1097,12 +1098,12 @@ struct VfgSession::Impl {
       return true;
     const double t2 = nowMs();
     if (!diag) {
-      std::fprintf(stderr, "[vvfg] stage wait=%6.2f unpack=%6.2f ms\n", t1 - t0, t2 - t1);
+      std::fprintf(fglog::debug_stream(), "[vvfg] stage wait=%6.2f unpack=%6.2f ms\n", t1 - t0, t2 - t1);
       return true;
     }
     const double t3 = nowMs();
     unpack(hostOut, out, format);
-    std::fprintf(stderr, "[vvfg] stage wait=%6.2f unpack=%6.2f repeat=%6.2f ms\n", t1 - t0, t2 - t1,
+    std::fprintf(fglog::debug_stream(), "[vvfg] stage wait=%6.2f unpack=%6.2f repeat=%6.2f ms\n", t1 - t0, t2 - t1,
                  nowMs() - t3);
     return true;
   }
@@ -1250,7 +1251,7 @@ bool VfgSession::generateDevice(uint32_t count, std::string& error) {
     return false;
   }
   if (s.timing)
-    std::fprintf(stderr, "[vvfg] device tween count=%u %.2f ms\n", count, nowMs() - t0);
+    std::fprintf(fglog::debug_stream(), "[vvfg] device tween count=%u %.2f ms\n", count, nowMs() - t0);
   return true;
 }
 

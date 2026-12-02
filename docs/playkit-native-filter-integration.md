@@ -27,7 +27,8 @@
 6. 切镜/去重与 VS 同口径（0.12 / 0.005）：compute shader 算 HOG 与 32×32 块差，只回读 96 字节；
    BT.2020 通过 `ID3D11VideoContext1` 的 ColorSpace1 支持（旧 API 无 2020，且 709 也有偏差）。
 7. ABI 5 把阈值与 quality 放进 `desc`（`scene_threshold`/`duplicate_threshold`/`quality`），
-   滤镜新增 `cut=` / `dup=` / `quality=` 选项；PQ/HLG 通过 ColorSpace1 的 G2084/GHLG 变体直通。
+   滤镜新增 `cut=` / `dup=` / `quality=` / `log=` 选项（`log=0` 静默：desc.flags 的 bit8
+   `VDLSSG_DESC_QUIET` 会连引擎每对调试行一起关掉）；PQ/HLG 通过 ColorSpace1 的 G2084/GHLG 变体直通。
 8. DLSS-G 与 VFG 共用同一套阈值语义：`cut` 判切镜（只发源帧），`dup` 判静止对（直接拷 prev，不调引擎）。
 
 ---
@@ -102,11 +103,11 @@ caps.out_format_mask & （输入位深对应位：8bit→NV12，10bit→P010）
 | --- | --- | --- |
 | `caps` | 48 | `engine`（1 DLSS / 2 XeSS / 3 **VFG** / 4 FSR4）、`max_multi`（含源帧）、`max_outstanding`、`out_format_mask`、`flags` |
 | `format` | 56 | `width/height`、`dxgi_format`（NV12=103 / P010=104）、`bits`、`sub_w/sub_h`=2、`full_range`、`matrix`（1/5/6/7/9/10）、`primaries/transfer/chroma_location` |
-| `desc` | 168 | `abi`、`proxy_dir`、`luid_low/high`、`adapter_index`（0xFFFFFFFF=按 LUID）、`in`、`out`、`max_multi`、`scene_threshold`@148、`duplicate_threshold`@152、`quality`@156 |
+| `desc` | 168 | `abi`、`proxy_dir`、`luid_low/high`、`adapter_index`（0xFFFFFFFF=按 LUID）、`in`、`out`、`max_multi`、`flags`（bit8=`VDLSSG_DESC_QUIET`）、`scene_threshold`@148、`duplicate_threshold`@152、`quality`@156 |
 | `input` | 80 | `prev_handle`、`cur_handle`、`out_handles`、`out_count = multi-1`、`multi`、`pair_index`、`stream_id`、`flags`（ABI 5 必含 `VDLSSG_IN_FENCE`）、`fence_handle`、`fence_value` |
 | `result` | 48 | `status`、`frames_written`、`scene_cut`、`cut_diff`、`wall_ms/gpu_ms/evaluate_ms` |
 
-所有结构体首字段是 `struct_size`，`reserved` 必须为 0；声明在 `pk_abi.h`，两侧各一份、**逐字节一致**
+所有结构体首字段是 `struct_size`，`reserved` 必须为 0（`desc.flags` 的 bit8 `VDLSSG_DESC_QUIET` 例外）；声明在 `pk_abi.h`，两侧各一份、**逐字节一致**
 （`vs-dlssg/src/pk_abi.h` ↔ `mpv-src/video/filter/pk_abi.h`），改必须同步改并两侧编译。
 
 ### 2.4 fence 与跨 API 同步（最容易做错的一条）
@@ -533,5 +534,12 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
   线性光空间做。要做需要给桥加 PQ/HLG 的 EOTF/OETF LUT 与 16-bit 中转格式。
 - **切镜/去重的阈值**：已由 ABI 5 的 `cut=` / `dup=` 选项提供（默认 0.12 / 0.005，与 VS 一致），
   `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量仍可覆盖；`quality=` 同样走 desc，VFG 支持 0/1/2。
+- **日志静默**：`log=0` 只关日志、不改行为。每对日志默认已在调试开关之后（`PLAYKIT_DEBUG=0x40`
+  或 `VDLSSG_HASH_OUT`），正常播放没有逐对输出；`log=0` 额外把打开摘要与引擎侧调试行一起关掉，
+  启动时仍保留一行 adapter 与引擎模型加载摘要。耗时统计走 `PLAYKIT_DEBUG=0x2`，不受影响。
+- **调试日志的出口**：stderr 是启动方继承的管道/控制台，逐行 `fprintf` 是同步写，管道满或控制台
+  被选中时会卡住渲染线程。设置 `VDLSSG_LOG_FILE=<path>` 可把引擎侧逐对/诊断行改写到 1 MiB 全缓冲
+  文件（`fg_debug_log.h`），渲染线程只写用户态缓冲，约上万行才落一次盘；错误路径仍直写 stderr，
+  `log=0` 仍然优先（两者都不输出）。
 - **原生滤镜与 VS vfg 预设互斥**：同一进程共用 `VfgSession` 单例，布局不同直接报错旁路；
   是否在 UI 层提示/自动重开属于既有行为，未改。

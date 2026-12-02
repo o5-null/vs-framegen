@@ -272,6 +272,7 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
   cfg.proxyDir = desc->proxy_dir ? desc->proxy_dir : L"";
   cfg.log = (debugMask() & 0x40u) != 0;
   cfg.quality = desc->quality <= 2 ? desc->quality : 1;  // 0 low / 1 medium / 2 high; VFG_MODE overrides
+  vfgb::set_quiet(gpu, (desc->flags & VDLSSG_DESC_QUIET) != 0);
   vfgb::settings(gpu, desc->scene_threshold, desc->duplicate_threshold);
 
   vfg::VfgSession* session = vfg::VfgSession::acquire(cfg, err, vfgb::device(gpu));

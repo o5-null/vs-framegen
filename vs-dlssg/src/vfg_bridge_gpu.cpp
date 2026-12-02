@@ -13,6 +13,7 @@
 // bridge owns the RGB textures in the middle. Everything here is measured in test/probe/vfgintexop.cpp
 // and test/probe/vfgvp.cpp; see docs/playkit-native-filter-integration.md.
 
+#include "fg_debug_log.h"
 #include "vfg_bridge.h"
 
 #include "vfg_session.h"
@@ -235,6 +236,7 @@ struct Gpu {
   bool measureAvailable = false;
   double cutThreshold = 0.12;
   double dupThreshold = 0.005;  // same defaults as fg_create.cpp (VS vfg)
+  bool quiet = false;           // desc.flags QUIET: force per-pair debug lines off
   vfg::VfgSession* session = nullptr;
   vdlssg_bridge_format in{};
   vdlssg_bridge_format out{};
@@ -701,6 +703,10 @@ void settings(Gpu* gpu, float cut, float duplicate) {
   if (duplicate >= 0.0f && duplicate <= 1.0f) gpu->dupThreshold = duplicate;
 }
 
+void set_quiet(Gpu* gpu, bool quiet) {
+  if (gpu) gpu->quiet = quiet;
+}
+
 void* device(Gpu* gpu) { return gpu ? gpu->dev.Get() : nullptr; }
 
 bool attach(Gpu* gpu, vfg::VfgSession* session, std::string& error) {
@@ -711,7 +717,7 @@ bool attach(Gpu* gpu, vfg::VfgSession* session, std::string& error) {
   }
   g.session = session;
   g.debug = std::getenv("PLAYKIT_DEBUG") != nullptr &&
-            (std::strtoul(std::getenv("PLAYKIT_DEBUG"), nullptr, 0) & 0x40u) != 0;
+            (std::strtoul(std::getenv("PLAYKIT_DEBUG"), nullptr, 0) & 0x40u) != 0 && !g.quiet;
   g.rgbFormat = session->eightBit() ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM;
   const int count = 2 + kOutMax;
   for (int i = 0; i < count; i++) {
@@ -856,7 +862,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
       std::fprintf(stderr, "[vvfg] scene measurement disabled: %s\n", measureError.c_str());
     } else {
       if (g.debug)
-        std::fprintf(stderr, "[vvfg] pair=%lld hog=%.4f blockMax=%.5f\n",
+        std::fprintf(fglog::debug_stream(), "[vvfg] pair=%lld hog=%.4f blockMax=%.5f\n",
                      static_cast<long long>(work.pair_index), hog, blockMax);
       if (g.cutThreshold > 0.0 && hog >= g.cutThreshold) {
         result.status = VDLSSG_OK;
@@ -868,7 +874,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
         result.wall_ms = static_cast<float>(nowMs() - t0);
         result.evaluate_ms = result.wall_ms;
         if (g.debug)
-          std::fprintf(stderr, "[vvfg] scene cut pair=%lld hog=%.4f %.2f ms\n",
+          std::fprintf(fglog::debug_stream(), "[vvfg] scene cut pair=%lld hog=%.4f %.2f ms\n",
                        static_cast<long long>(work.pair_index), hog, result.wall_ms);
         return;
       }
@@ -892,7 +898,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
         result.wall_ms = static_cast<float>(nowMs() - t0);
         result.evaluate_ms = result.wall_ms;
         if (g.debug)
-          std::fprintf(stderr, "[vvfg] duplicate pair=%lld blockMax=%.5f %.2f ms\n",
+          std::fprintf(fglog::debug_stream(), "[vvfg] duplicate pair=%lld blockMax=%.5f %.2f ms\n",
                        static_cast<long long>(work.pair_index), blockMax, result.wall_ms);
         return;
       }
@@ -974,7 +980,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
   result.wall_ms = static_cast<float>(nowMs() - t0);
   result.evaluate_ms = result.wall_ms;
   if (g.debug) {
-    std::fprintf(stderr, "[vvfg] bridge pair=%lld multi=%u count=%u %.2f ms\n",
+    std::fprintf(fglog::debug_stream(), "[vvfg] bridge pair=%lld multi=%u count=%u %.2f ms\n",
                  static_cast<long long>(work.pair_index), work.multi, count, result.wall_ms);
   }
 }

@@ -31,6 +31,9 @@ Gpu* create(const vdlssg_bridge_desc* desc, const vdlssg_bridge_format& in,
 // ABI 5 desc settings; 0 disables the corresponding check. Env vars may still override later.
 void settings(Gpu* gpu, float cut, float duplicate);
 
+/* desc.flags 的 QUIET：attach 时把每对调试行强制关掉。 */
+void set_quiet(Gpu* gpu, bool quiet);
+
 // The D3D11 device the session's CUDA context must be created from (cuD3D11CtxCreate).
 void* device(Gpu* gpu);
 

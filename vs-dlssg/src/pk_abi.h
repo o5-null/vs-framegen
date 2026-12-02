@@ -53,6 +53,9 @@ extern "C" {
 #define VDLSSG_CAP_FENCE             0x0080u  /* 接受 VDLSSG_IN_FENCE（共享 fence 排序）；ABI 5 必置 */
 #define VDLSSG_CAP_SETTINGS          0x0100u  /* desc 的 scene/duplicate/quality 会生效（ABI 5 起） */
 
+/* desc.flags 位：调用方要求引擎静默（不打印调试行）。只影响日志，不影响结果。 */
+#define VDLSSG_DESC_QUIET            0x00000100u
+
 /* input.flags 位 */
 #define VDLSSG_IN_FENCE  0x0001u              /* input->fence_handle/fence_value 有效；ABI 4 必置 */
 
@@ -122,7 +125,7 @@ struct vdlssg_bridge_desc {
     uint32_t luid_low;                /*  16 */
     uint32_t luid_high;               /*  20 */
     uint32_t adapter_index;           /*  24 0xFFFFFFFF = 按 LUID 解析 */
-    uint32_t flags;                   /*  28 保留，必须 0 */
+    uint32_t flags;                   /*  28 bit8 = VDLSSG_DESC_QUIET；其余保留必须 0 */
     struct vdlssg_bridge_format in;   /*  32..87 */
     struct vdlssg_bridge_format out;  /*  88..143 */
     uint32_t max_multi;               /* 144 滤镜请求的上限，引擎按自身能力夹紧 */

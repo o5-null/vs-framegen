@@ -1529,9 +1529,10 @@ bool Gpu::openSharedOutput(void* handle, std::string& error) {
   shareOutIsYuv_ =
       desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010 ||
       desc.Format == DXGI_FORMAT_NV11;
-  std::fprintf(stderr, "[vdlssg] openSharedOutput handle=%p res=%p flags=0x%x format=%u\n",
-               handle, static_cast<void*>(res.Get()), static_cast<unsigned>(desc.Flags),
-               static_cast<unsigned>(desc.Format));
+  if (!quiet)
+    std::fprintf(stderr, "[vdlssg] openSharedOutput handle=%p res=%p flags=0x%x format=%u\n",
+                 handle, static_cast<void*>(res.Get()), static_cast<unsigned>(desc.Flags),
+                 static_cast<unsigned>(desc.Format));
   return true;
 }
 
@@ -1746,7 +1747,7 @@ void Gpu::recordConvertOutput() {
     transition(shareOut_.Get(), shareOutState_, D3D12_RESOURCE_STATE_COMMON);
     transition(yuvOutY_.Get(), yuvOutYState_, D3D12_RESOURCE_STATE_COMMON);
     transition(yuvOutUV_.Get(), yuvOutUVState_, D3D12_RESOURCE_STATE_COMMON);
-    if (!gYuvOutReported) {
+    if (!gYuvOutReported && !quiet) {
       gYuvOutReported = true;
       std::fprintf(stderr,
                    "[vdlssg] yuv out %ux%u chroma %ux%u tenBit=%d maxValue=%.1f "

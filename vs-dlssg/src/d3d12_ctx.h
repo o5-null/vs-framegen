@@ -141,6 +141,8 @@ class Gpu {
                   D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT);
 
   DXGI_FORMAT colorFormat() const { return colorFormat_; }
+  // ABI 5 quiet: drop the per-open shared-texture diagnostics.
+  void setQuiet(bool q) { quiet = q; }
   ID3D12Device* device() const { return device_.Get(); }
   ID3D12GraphicsCommandList* list() const { return list_.Get(); }
   // Exposed so the optional NVOF stage can synchronise its own queue against the session queue.
@@ -448,6 +450,8 @@ class Gpu {
   D3D12_RESOURCE_STATES yuvOutYState_ = D3D12_RESOURCE_STATE_COMMON;
   D3D12_RESOURCE_STATES yuvOutUVState_ = D3D12_RESOURCE_STATE_COMMON;
   bool shareOutIsYuv_ = false;
+  // ABI 5 quiet: suppress the per-open shared-texture diagnostics below.
+  bool quiet = false;
   int shareBits_ = 0;
   // 切镜检测：把两帧输入的亮度差按 16x16 块归约，主机侧取均值。跨镜头的一对会明显高于阈值，
   // 此时调用方跳过该对的生成帧（否则会插出两张不同镜头混合的画面）。

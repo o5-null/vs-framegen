@@ -197,6 +197,8 @@ struct Config {
   // fg_filter.cpp, so these only matter for the bridge (native filter) path.
   float sceneThreshold = 0.10f;
   float duplicateThreshold = 0.0f;
+  // Quiet mode from ABI 5 desc.flags: suppresses the per-pair debug lines below.
+  bool quiet = false;
   // Super resolution (DLSS SR through the same sm86 proxy that serves DLSS-G). The output frame
   // is srWidth x srHeight instead of width x height; the engine upscales width x height to it.
   // Both stay 0 when the script did not ask for SR, which keeps every existing path untouched.

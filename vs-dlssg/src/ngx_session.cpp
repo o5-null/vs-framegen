@@ -7,6 +7,7 @@
 #include "ngx_session.h"
 
 #include "d3d12_ctx.h"
+#include "fg_debug_log.h"
 #include "fg_props.h"
 #if defined(FG_PLUGIN_VDLSSG)
 #include "sr_session.h"
@@ -1565,6 +1566,7 @@ struct NgxSession::Impl {
   // ABI 5 settings from the bridge desc; 0 disables the corresponding check.
   float sceneThreshold = 0.10f;
   float duplicateThreshold = 0.0f;
+  bool quiet = false;
   // Which filter instance's frames the two caches above belong to. The session is process-wide,
   // so a second clip would otherwise inherit the first clip's "pair 0 already seeded" state and
   // skip its own reset pass.
@@ -1650,6 +1652,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   motion = config.motion;
   sceneThreshold = config.sceneThreshold;
   duplicateThreshold = config.duplicateThreshold;
+  quiet = config.quiet;
   g_logEnabled.store(config.log, std::memory_order_relaxed);
   if (!claimNgxSlot(engine, &ngxSlot, error)) return false;
 
@@ -1675,6 +1678,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   if (!resolveAdapterLocal(config, adapter, error)) return false;
 
   gpu.reset(new Gpu());
+  gpu->setQuiet(config.quiet);
   // The engine works at the SR target when upscaling (sr_order 0 puts the clip size in srWidth), so
   // the colour texture has to be created at that size -- not at the clip's.
   const uint32_t engineWidth = width;
@@ -1960,6 +1964,7 @@ NgxSession* NgxSession::acquire(const Config& config, std::string& error) {
       // reach the kept session as well, not just the one that created it.
       g_session->impl_->sceneThreshold = config.sceneThreshold;
       g_session->impl_->duplicateThreshold = config.duplicateThreshold;
+      g_session->impl_->quiet = config.quiet;
       ++g_refCount;
       return g_session;
     }
@@ -2606,8 +2611,8 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   if (const char* env = std::getenv("VDLSSG_CUT")) cutThreshold = std::atof(env);
   double dupThreshold = s.duplicateThreshold;
   if (const char* env = std::getenv("VDLSSG_DUP")) dupThreshold = std::atof(env);
-  if (std::getenv("VDLSSG_HASH_OUT")) {
-    std::fprintf(stderr, "[vdlssg] thr pair=%lld cut=%.3f dup=%.3f mean=%.4f max=%.4f\n",
+  if (!s.quiet && std::getenv("VDLSSG_HASH_OUT")) {
+    std::fprintf(fglog::debug_stream(), "[vdlssg] thr pair=%lld cut=%.3f dup=%.3f mean=%.4f max=%.4f\n",
                  static_cast<long long>(pairIndex), cutThreshold, dupThreshold, cutMean, cutMax);
   }
   const bool cut = measured && cutThreshold > 0.0 && cutMean > cutThreshold;
@@ -2633,8 +2638,8 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
     result.sceneCut = cut;
     result.copyMs = duplicate ? sinceMs(tSkip) : 0.0;
     result.wallMs = sinceMs(wallStart);
-    if (std::getenv("VDLSSG_HASH_OUT")) {
-      std::fprintf(stderr, "[vdlssg] skip pair=%lld diff=%.4f cut=%d dup=%d\n",
+    if (!s.quiet && std::getenv("VDLSSG_HASH_OUT")) {
+      std::fprintf(fglog::debug_stream(), "[vdlssg] skip pair=%lld diff=%.4f cut=%d dup=%d\n",
                    static_cast<long long>(pairIndex), cutMean, cut ? 1 : 0, duplicate ? 1 : 0);
     }
     return true;
@@ -2649,9 +2654,9 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
                    error, !skipConvert)) {
       return false;
     }
-    if (std::getenv("VDLSSG_HASH_OUT")) {
+    if (!s.quiet && std::getenv("VDLSSG_HASH_OUT")) {
       const bool sup = s.gpu->readDisable(error);
-      std::fprintf(stderr, "[vdlssg] disable pair=%lld idx=%u sup=%d\n",
+      std::fprintf(fglog::debug_stream(), "[vdlssg] disable pair=%lld idx=%u sup=%d\n",
                    static_cast<long long>(pairIndex), i + 1, sup ? 1 : 0);
     }
     recMs += s.passRecMs;
@@ -2661,7 +2666,7 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   }
   evalMs = sinceMs(tEval);
   if (trace) {
-    std::fprintf(stderr,
+    std::fprintf(fglog::debug_stream(),
                  "[vdlssg] multi timing n=%u conv_prev=%.2f sr=%.2f seed=%.2f conv_cur=%.2f "
                  "eval=%.2f "
                  "(%0.2f/eval) rec=%.2f wait=%.2f gpu_eval=%.2f gpu_total=%.2f total=%.2f\n",
@@ -2677,8 +2682,8 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   result = GenerateResult{};
   result.cutDiff = cutMean;
   result.sceneCut = false;  // a cut pair returned above without running the engine
-  if (std::getenv("VDLSSG_HASH_OUT")) {
-    std::fprintf(stderr, "[vdlssg] cut pair=%lld diff=%.4f thr=%.3f cut=0\n",
+  if (!s.quiet && std::getenv("VDLSSG_HASH_OUT")) {
+    std::fprintf(fglog::debug_stream(), "[vdlssg] cut pair=%lld diff=%.4f thr=%.3f cut=0\n",
                  static_cast<long long>(pairIndex), cutMean, cutThreshold);
   }
   result.wallMs = std::chrono::duration<double, std::milli>(
