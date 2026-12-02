@@ -24,6 +24,8 @@
    **CUDA context 必须用 `cuD3D11CtxCreate_v2`**；**必须用 `cuMemcpy2DAsync_v2`**。
 5. 实测（RTX 3080，1080p，P010）：multi=2 每对 4.2–5.2 ms，multi=6 每对 15.4–15.9 ms；
    滤镜端 `--untimed` 600 帧输出约 3.5 s（≈171 fps 输出），60 fps 输入在 2–6× 都有余量。
+6. 切镜/去重与 VS 同口径（0.12 / 0.005）：compute shader 算 HOG 与 32×32 块差，只回读 96 字节；
+   BT.2020 通过 `ID3D11VideoContext1` 的 ColorSpace1 支持（旧 API 无 2020，且 709 也有偏差）。
 
 ---
 
@@ -359,7 +361,7 @@ execute(work):
 execute(work):
   context4->Wait(滤镜共享 fence, work.fence_value)
   输入 prev/cur:  OpenSharedResource1 → VideoProcessor Blt → 桥自有 R10G10B10A2 纹理
-                  （YUV: BT.709/601 + limited；RGB: full）
+                  （矩阵 601/709/2020 走 ColorSpace1；limited/full 按格式）
   Flush + 等 GPU 完成 → CUDA map 纹理 → cuMemcpy2DAsync_v2 → 线性 src[0]/src[1]
   session->generateDevice(multi-1):
       栈上 VfgImage 描述符直接绑定 src[0]/src[1]，FrameMultiplier=multi，
@@ -377,9 +379,12 @@ execute(work):
    `cuD3D11CtxCreate_v2(&ctx, dev, 0, d3d11Device)` 才行（`vfg_session.cpp` 的 `CudaApi::d3d11CtxCreate`）。
 3. **二维拷贝要用 `_v2` 导出**：无版本号的 `cuMemcpy2DAsync` 按旧 `CUDA_MEMCPY2D` 布局解析，
    返回 `CUDA_ERROR_INVALID_CONTEXT (201)`。
-4. **颜色必须显式设置**：`VideoProcessorSetStreamColorSpace`（YCbCr_Matrix 1/0、
-   Nominal_Range 16_235/0_255）+ `SetOutputColorSpace`（RGB_Range=1、0_255）；不设置会得到
-   R=0/G=337/B=0 的错色。等值输入（prev=cur=64）输出 luma 精确 64.0，说明往返无系统偏移。
+4. **颜色必须显式设置，BT.2020 走 ColorSpace1**：`ID3D11VideoContext1` 的
+   `VideoProcessorSetStreamColorSpace1/SetOutputColorSpace1` 用 `DXGI_COLOR_SPACE_TYPE`
+   表达矩阵（601/709/2020）与范围；旧的 `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` 没有 2020，
+   且本机实测 709 的红通道也偏差（Y=128/U=200/V=64 解出 118 而非 63）。ColorSpace1 下
+   709 解出 (63,599,1023)、2020 解出 (96,637,1023)，与公式一致（`vpc2020.cpp`）。
+   没有 `ID3D11VideoContext1` 时回退旧 API（2020 会退化为 709）。
 5. **VideoProcessor 可直接用共享纹理做视图**：`CreateVideoProcessorInputView` /
    `CreateVideoProcessorOutputView` 作用在 `OpenSharedResource1` 打开的 NV12 上均成功，
    所以输入/输出都不需要再拷一层。
@@ -393,11 +398,24 @@ execute(work):
 | 1080p NV12，multi=2（mpv） | — | `--untimed` 600 帧约 3.5 s（≈171 fps 输出） |
 | 纹理↔线性拷贝 | 0.03–0.08 ms/张 | 1080p，R10G10B10A2 |
 
+**切镜与去重（GPU 度量，2026-12-02）**：桥用 compute shader 复刻 VS 的 `fg_scene.cpp` 口径——
+4 px 采样、9 方向 HOG、`minMag=0.02`、覆盖率 5%、`hog = 0.5*Σ|histA/ΣA − histB/ΣB|`，
+重复判定是 8×8 采样块（32×32 px）内的最大绝对差。阈值与 VS 默认一致：切镜 0.12、重复 0.005，
+可用 `VDLSSG_CUT` / `VDLSSG_DUP` 覆盖，`VDLSSG_MEASURE=0` 关闭度量。整帧不上 CPU，
+只回读 96 字节的直方图/计数缓冲。
+
+- 切镜：`frames_written = count`、`scene_cut = 1`，滤镜按既有逻辑只发源帧（`pk_ring.c:155-165`、`pk_out.c:50`）。
+- 重复：桥直接把 prev 拷进各输出（`CopyResource`），不调引擎；`frames_written` 仍等于 `count`。
+- 实测（1080p P010）：切镜 0.31–0.62 ms/对、重复 0.31–1.6 ms/对、正常生成 3.1–3.5 ms/对。
+- 端到端：`testsrc2`→`mandelbrot` 的 10-bit 片段在第 60 帧硬切，mpv 日志
+  `source=67 generated=65`（66 对里 hold 了 1 对），cut 对 `hog=0.377`。
+- 口径边界：与 VS 一样，低梯度覆盖率（纯色、渐隐）的画面不算切镜；重复判定会把完全静止的
+  镜头每个间隔都记为重复并拷 prev，画面等价。
+
 caps 与开关：
 
 - `engine=VDLSSG_ENGINE_VFG`、`max_multi = min(6, desc.max_multi)`、`max_outstanding=2`、
-  `out_format_mask = NV12|P010`、`flags = ASYNC|YUV_OUT|RECONFIGURE|MULTI_OUTSTANDING|LUID|RESET|FENCE`。
-- **没有 `SCENE_CUT`**：桥不声明该位，`scene_cut` 恒 0；切镜限制与 §5.5 第 1 条相同。
+  `out_format_mask = NV12|P010`、`flags = ASYNC|YUV_OUT|SCENE_CUT|RECONFIGURE|MULTI_OUTSTANDING|LUID|RESET|FENCE`（0xff）。
 - `proxy_dir` 对 VFG 只用于找引擎运行时（NVCVImage / NVVideoEffects / nvVFXVideoFrameGeneration / cudart），
   不要指向 `dlss45`；滤镜只在引擎是 DLSS-G 且目录缺 `version.dll`/`dlssg_sm86` 时告警，
   VFG 目录不会触发该提示（`pk_bridge.c`）。
@@ -455,15 +473,18 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 ## 8. 验收清单
 
 - [ ] `dumpbin /exports vs-plugins/vvfg.dll` 有 12 个必需符号；`query` 报 `engine=3`、
-      `max_multi=6`、`out_format_mask=NV12|P010`、`flags=0xfb`（含 `ASYNC|FENCE`，不含 `SCENE_CUT`）。
+       `max_multi=6`、`out_format_mask=NV12|P010`、`flags=0xff`（含 `ASYNC|FENCE|SCENE_CUT`）。
 - [x] 1080p NV12（`sintel_trailer_1080p.mp4`）与 P010（`test_60fps.mp4`），`hwdec=d3d11va`、multi=2/6：
       帧数 = 源×multi，无旁路，日志 `bridge ABI 4 engine=3`；`--untimed` 600 帧约 3.5 s。
 - [x] 等值输入（prev=cur）输出 luma 与输入一致（64.0），颜色往返无系统偏移（探针）。
-- [ ] matrix 5 / 6 / 9 各跑一次（对比 VS 预设）；当前实现 5/6 → BT.601，其余 → BT.709（VideoProcessor
-      没有 BT.2020 枚举，9/10 会按 709 处理，HDR/2020 片源需单独验证）。
+- [x] 切镜/去重（探针 + 端到端）：条纹切镜 `hog=1.000` hold；静止帧 `blockMax=0` 拷 prev；
+      `testsrc2`→`mandelbrot` 10-bit 硬切，mpv 66 对里 `generated=65`（hold 1 对）。
+- [ ] matrix 5 / 6 / 9 各跑一次并对比 VS 预设：5/6 → BT.601、9/10 → BT.2020（`ColorSpace1`），
+      2020 的矩阵已由 `vpc2020.cpp` 验证；HDR（PQ/HLG）transfer 仍按 G22，需单独验证。
 - [ ] seek → reset → 继续播放：不残留旧对、不卡死、pts 从新位置重新起算。
 - [ ] 窗口/片源尺寸变化：同布局走 configure、跨布局走 close+open；两者都不崩。
-- [ ] 切镜：开启检测时无跨镜头混帧；关闭时记为已知限制。
+- [x] 切镜：开启检测时无跨镜头混帧（cut 对只发源帧）；`VDLSSG_CUT=0` 可关闭并记为已知限制。
+- [x] 去重：静止镜头走 prev 拷贝，不调引擎，输出与源一致。
 - [ ] multi 3/4/6；1440p；4K（只记录是否掉帧，不设通过线）。
 - [ ] 连续播放 10 分钟：显存/内存无单调增长；退出与切换滤镜无崩溃（含 DLL 卸载）。
 - [ ] `python -m build regress --gpu` 通过；zip 内 `vs-plugins/vvfg.dll`、`vs-plugins/vfg/*` 齐全。
@@ -490,8 +511,11 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
     二维拷贝必须 `cuMemcpy2DAsync_v2`（无版本号导出返回 `CUDA_ERROR_INVALID_CONTEXT 201`）。
 15. **VideoProcessor 颜色空间必须显式设置**，否则 YUV→RGB 出现 R=0/G=337/B=0 的错色；
     views 必须活到 GPU 用完（Blt 后不能立刻 Release）。
-16. **HDR/2020**：VideoProcessor 只有 BT.601/BT.709 枚举，`matrix=9/10` 目前按 709 传；HDR 片源
-    （PQ/HLG、limited range）需要单独验证，不能假定与 DLSS-G 路径一致。
+16. **BT.2020 必须走 `ID3D11VideoContext1`**：旧的 `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` 没有 2020，
+    且本机实测 709 红通道也偏；`VideoProcessorSetStreamColorSpace1/SetOutputColorSpace1` 才给出正确的
+    601/709/2020 矩阵。`vctx1` 不可用时回退旧 API（2020 退化为 709）。
+17. **HDR transfer 未处理**：ColorSpace1 目前只用各矩阵的 `G22` 变体；PQ/HLG 片源的传输函数仍按 G22，
+    色域也受 RGB10A2 限制。
 
 ---
 
@@ -500,7 +524,9 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 - **quality 如何暴露**：`vf_playkit` 没有 quality 选项，ABI 4 的 `desc` 也没有对应字段（`flags` 保留必须 0）。
   临时方案是 `VFG_MODE` 环境变量（0/1/2）；要正式化需要新增 vf 选项 + ABI 5，或在 `proxy_dir` 约定子目录。
 - **multi 8×** 是否值得（同 §5.6）。
-- **scene cut** 由桥内算还是保持 0（同 §5.5）；当前实现保持 0、不声明 `SCENE_CUT`。
-- **HDR / BT.2020**：VideoProcessor 无 2020 枚举，需决定是走 shader 还是先在 709 近似并记录限制。
+- **HDR（PQ/HLG）**：矩阵已支持 2020，但 transfer 仍按 G22；要做真正的 HDR 直通需要让滤镜把
+  transfer 元数据带进 ABI（或在 `proxy_dir` 之外约定 profile），属于 ABI 扩展。
+- **切镜/去重的阈值暴露**：当前用 `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量，与 VS 默认一致（0.12/0.005）；
+  正式化同样需要 vf 选项 + ABI 扩展。
 - **原生滤镜与 VS vfg 预设互斥**：同一进程共用 `VfgSession` 单例，布局不同直接报错旁路；
   是否在 UI 层提示/自动重开属于既有行为，未改。

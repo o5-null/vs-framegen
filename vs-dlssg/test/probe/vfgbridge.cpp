@@ -102,7 +102,7 @@ bool makeNv12(ID3D11Device* dev, int w, int h, bool shared, Frame& out) {
 }
 
 bool fillNv12(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* dst, int w, int h,
-              int luma) {
+              int luma, int pattern = 0) {
   D3D11_TEXTURE2D_DESC sd{};
   dst->GetDesc(&sd);
   sd.Usage = D3D11_USAGE_STAGING;
@@ -121,7 +121,14 @@ bool fillNv12(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* dst,
   }
   for (int y = 0; y < h; y++) {
     auto* row = static_cast<unsigned char*>(map.pData) + static_cast<size_t>(y) * map.RowPitch;
-    for (int x = 0; x < w; x++) row[x] = static_cast<unsigned char>(luma);
+    for (int x = 0; x < w; x++) {
+      int v = luma;
+      if (pattern == 1)  // vertical stripes: strong gradients along x
+        v = ((x / 8) & 1) ? 200 : 40;
+      else if (pattern == 2)  // horizontal stripes: strong gradients along y
+        v = ((y / 8) & 1) ? 200 : 40;
+      row[x] = static_cast<unsigned char>(v > 255 ? 255 : v);
+    }
   }
   for (int y = h; y < h + h / 2; y++) {
     auto* row = static_cast<unsigned char*>(map.pData) + static_cast<size_t>(y) * map.RowPitch;
@@ -194,6 +201,8 @@ int wmain(int argc, wchar_t** argv) {
   const int prevY = argc > 6 ? _wtoi(argv[6]) : 64;
   const int curY = argc > 7 ? _wtoi(argv[7]) : 192;
   const int multi = argc > 8 ? _wtoi(argv[8]) : 2;
+  const int pattern = argc > 9 ? _wtoi(argv[9]) : 0;
+  const bool cutPattern = pattern == 1;
 
   Api api;
   if (!api.load(dll))
@@ -288,8 +297,8 @@ int wmain(int argc, wchar_t** argv) {
   double total = 0;
   int checked = 0;
   for (int i = 0; i < pairs; i++) {
-    if (!fillNv12(dev.Get(), ctx.Get(), prev.tex.Get(), w, h, prevY) ||
-        !fillNv12(dev.Get(), ctx.Get(), cur.tex.Get(), w, h, curY)) {
+    if (!fillNv12(dev.Get(), ctx.Get(), prev.tex.Get(), w, h, prevY, cutPattern ? 1 : 0) ||
+        !fillNv12(dev.Get(), ctx.Get(), cur.tex.Get(), w, h, curY, cutPattern ? 2 : 0)) {
       std::printf("fill failed\n");
       return 1;
     }
@@ -349,6 +358,21 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (res.frames_written != outs.size()) {
       std::printf("FAIL: frames_written %u, expected %zu\n", res.frames_written, outs.size());
+      return 2;
+    }
+    if (cutPattern) {
+      if (!res.scene_cut) {
+        std::printf("FAIL: expected a scene cut, got diff %.3f\n", res.cut_diff);
+        return 2;
+      }
+      if (i < 3 || i == pairs - 1)
+        std::printf("pair %d: scene cut, diff %.3f, frames=%u\n", i, res.cut_diff,
+                    res.frames_written);
+      checked++;
+      continue;
+    }
+    if (res.scene_cut) {
+      std::printf("FAIL: unexpected scene cut at pair %d\n", i);
       return 2;
     }
     if (i > 0) {

@@ -8,7 +8,8 @@
 // Differences from the DLSS bridge worth knowing:
 //   - the engine is VFG, which reads and writes linear CUDA buffers, so there is a VP + cuMemcpy2D
 //     stage around it (see vfg_bridge.h);
-//   - CAP_SCENE_CUT is not advertised: v1 has no shot-change score, so result.scene_cut is always 0;
+//   - CAP_SCENE_CUT is advertised: the bridge computes the same HOG/blockMax metric as the VS
+//     plugin on the GPU and holds the previous frame on a cut or a duplicate pair;
 //   - max_multi is capped at 6 because the filter has five output textures per pair (PK_MAX_OUT).
 //
 // There is no ABI 3 shell here: only the ABI 4 playkit filter loads this DLL.
@@ -16,6 +17,7 @@
 #include "pk_abi.h"
 
 #include "fg_types.h"
+#include "profiles.h"
 #include "vfg_bridge.h"
 #include "vfg_session.h"
 
@@ -31,9 +33,9 @@ namespace {
 constexpr uint32_t kMaxOutstanding = 2;
 constexpr uint32_t kMaxMulti = 6;  // PK_MAX_OUT = 5 output textures per pair
 constexpr uint32_t kOutFormats = VDLSSG_OUT_NV12 | VDLSSG_OUT_P010;
-constexpr uint32_t kCapFlags = VDLSSG_CAP_ASYNC | VDLSSG_CAP_YUV_OUT | VDLSSG_CAP_RECONFIGURE |
-                               VDLSSG_CAP_MULTI_OUTSTANDING | VDLSSG_CAP_LUID | VDLSSG_CAP_RESET |
-                               VDLSSG_CAP_FENCE;
+constexpr uint32_t kCapFlags = VDLSSG_CAP_ASYNC | VDLSSG_CAP_YUV_OUT | VDLSSG_CAP_SCENE_CUT |
+                               VDLSSG_CAP_RECONFIGURE | VDLSSG_CAP_MULTI_OUTSTANDING |
+                               VDLSSG_CAP_LUID | VDLSSG_CAP_RESET | VDLSSG_CAP_FENCE;
 
 struct Bridge {
   vfgb::Gpu* gpu = nullptr;
@@ -60,6 +62,9 @@ uint32_t debugMask() {
 }
 
 void set_error(char* out, size_t cap, const std::string& msg) {
+  // The bridge layer has no VapourSynth error channel: this line is the only console report.
+  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  std::fflush(stderr);
   if (!out || cap == 0)
     return;
   const size_t n = msg.size() < cap - 1 ? msg.size() : cap - 1;
@@ -69,7 +74,10 @@ void set_error(char* out, size_t cap, const std::string& msg) {
 
 void set_last_error(Bridge* bridge, const std::string& msg) {
   std::lock_guard<std::mutex> guard(bridge->error_lock);
-  set_error(bridge->last_error, sizeof(bridge->last_error), msg);
+  const size_t cap = sizeof(bridge->last_error);
+  const size_t n = msg.size() < cap - 1 ? msg.size() : cap - 1;
+  std::memcpy(bridge->last_error, msg.data(), n);
+  bridge->last_error[n] = '\0';
 }
 
 fg::ColorFormat colorOf(const vdlssg_bridge_format& f) {

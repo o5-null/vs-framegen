@@ -19,9 +19,11 @@
 
 #include <windows.h>
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +67,89 @@ constexpr int kMemArray = 3;
 // PK_MAX_OUT = 5 (multi <= 6), plus the two source textures.
 constexpr int kOutMax = 5;
 constexpr int kTexMax = 2 + kOutMax;
+
+// Scene measurement, ported from fg_scene.cpp so the native filter sees the same numbers as the VS
+// plugin: luma is sampled every 4 px, the duplicate test is the largest |luma difference| over that
+// grid, and the cut test is the L1/2 distance of two 9-bin orientation histograms built from forward
+// differences. A tiny 96-byte buffer comes back; no pixel data does.
+const char kMeasureCs[] = R"(
+cbuffer P : register(b0) {
+  uint Width; uint Height; uint Cols; uint Rows;
+  float LumaOffset; float LumaScale; float CodeScale; float MinMag;
+};
+Texture2D<float> Prev : register(t0);
+Texture2D<float> Cur : register(t1);
+RWBuffer<uint> Out : register(u0);
+
+#define BINS 9
+#define PI 3.14159265358979
+
+groupshared uint histA[BINS];
+groupshared uint histB[BINS];
+groupshared uint coveredA;
+groupshared uint coveredB;
+groupshared uint maxDiff;
+
+float luma(Texture2D<float> t, uint gx, uint gy) {
+  uint sx = min(gx * 4u, Width - 1u);
+  uint sy = min(gy * 4u, Height - 1u);
+  float s = t.Load(int3((int)sx, (int)sy, 0));
+  return (s * CodeScale - LumaOffset) * LumaScale;
+}
+
+void grad(float gx, float gy, out uint bin, out uint weight) {
+  weight = 0u;
+  bin = 0u;
+  float mag = sqrt(gx * gx + gy * gy);
+  if (!(mag > MinMag)) return;
+  float ang = atan2(gy, gx);
+  if (ang < 0.0) ang += PI;
+  int b = (int)(ang * (float(BINS) / PI));
+  if (b < 0) b = 0;
+  if (b >= BINS) b = BINS - 1;
+  bin = (uint)b;
+  weight = (uint)(mag * 4096.0 + 0.5);
+  if (weight == 0u) weight = 1u;
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 dt : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+  if (gi < BINS) { histA[gi] = 0u; histB[gi] = 0u; }
+  if (gi == 0u) { coveredA = 0u; coveredB = 0u; maxDiff = 0u; }
+  GroupMemoryBarrierWithGroupSync();
+
+  const uint x = dt.x;
+  const uint y = dt.y;
+  if (x < Cols && y < Rows) {
+    const float a = luma(Prev, x, y);
+    const float b = luma(Cur, x, y);
+    const float d = abs(a - b);
+    if (d > 0.0) InterlockedMax(maxDiff, (uint)(d * 65535.0 + 0.5));
+    if (x + 1u < Cols && y + 1u < Rows) {
+      const float ax = luma(Prev, x + 1u, y) - a;
+      const float ay = luma(Prev, x, y + 1u) - a;
+      const float bx = luma(Cur, x + 1u, y) - b;
+      const float by = luma(Cur, x, y + 1u) - b;
+      uint bin, w;
+      grad(ax, ay, bin, w);
+      if (w) { InterlockedAdd(histA[bin], w); InterlockedAdd(coveredA, 1u); }
+      grad(bx, by, bin, w);
+      if (w) { InterlockedAdd(histB[bin], w); InterlockedAdd(coveredB, 1u); }
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (gi == 0u) {
+    for (uint i = 0u; i < BINS; i++) {
+      if (histA[i]) InterlockedAdd(Out[i], histA[i]);
+      if (histB[i]) InterlockedAdd(Out[BINS + i], histB[i]);
+    }
+    if (coveredA) InterlockedAdd(Out[2u * BINS], coveredA);
+    if (coveredB) InterlockedAdd(Out[2u * BINS + 1u], coveredB);
+    if (maxDiff) InterlockedMax(Out[2u * BINS + 2u], maxDiff);
+  }
+}
+)";
 
 double nowMs() {
   static LARGE_INTEGER freq = [] {
@@ -136,9 +221,20 @@ struct Gpu {
   ComPtr<ID3D11DeviceContext4> ctx4;
   ComPtr<ID3D11VideoDevice> vdev;
   ComPtr<ID3D11VideoContext> vctx;
+  ComPtr<ID3D11VideoContext1> vctx1;  // DXGI colour spaces: the only way to ask the VP for BT.2020
   ComPtr<ID3D11VideoProcessorEnumerator> vpEnum;
   ComPtr<ID3D11VideoProcessor> vp;
   ComPtr<ID3D11Query> idle;
+  // Scene measurement: a compute pass reads both luma planes and writes 21 counters (96 bytes).
+  // Only those counters come back; the frames themselves never leave the GPU.
+  ComPtr<ID3D11ComputeShader> measureCs;
+  ComPtr<ID3D11Buffer> measureParams;
+  ComPtr<ID3D11Buffer> measureResult;
+  ComPtr<ID3D11Buffer> measureStaging;
+  ComPtr<ID3D11UnorderedAccessView> measureUav;
+  bool measureAvailable = false;
+  double cutThreshold = 0.12;
+  double dupThreshold = 0.005;  // same defaults as fg_create.cpp (VS vfg)
   vfg::VfgSession* session = nullptr;
   vdlssg_bridge_format in{};
   vdlssg_bridge_format out{};
@@ -200,6 +296,9 @@ bool create_device(Gpu& g, int adapterIndex, std::string& error) {
     error = "the bridge device has no D3D11.4 video interfaces";
     return false;
   }
+  // Optional on older runtimes; when present it carries the BT.2020 colour spaces the legacy
+  // D3D11_VIDEO_PROCESSOR_COLOR_SPACE enum cannot express.
+  g.ctx.As(&g.vctx1);
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
   cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
   cd.InputWidth = static_cast<UINT>(g.width);
@@ -218,11 +317,25 @@ bool create_device(Gpu& g, int adapterIndex, std::string& error) {
 D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuvSpace(const vdlssg_bridge_format& f) {
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs{};
   cs.Usage = 0;  // playback
-  // BT.601 (5/6) is 0, BT.709 (1/7) is 1; the VP has no BT.2020 matrix, 2020 also takes 709 here.
+  // BT.601 (5/6) is 0, BT.709 (1/7) is 1. The legacy enum has no BT.2020; yuvSpace1 below is used
+  // when ID3D11VideoContext1 is available, and this path only sees 2020 on old runtimes.
   cs.YCbCr_Matrix = (f.matrix == 5 || f.matrix == 6) ? 0u : 1u;
   cs.Nominal_Range = f.full_range ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
                                   : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
   return cs;
+}
+
+// BT.2020 (and BT.601/709) as DXGI colour spaces, for VideoProcessorSet*ColorSpace1.
+DXGI_COLOR_SPACE_TYPE yuvSpace1(const vdlssg_bridge_format& f) {
+  const bool full = f.full_range != 0;
+  if (f.matrix == 9 || f.matrix == 10)
+    return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+                : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+  if (f.matrix == 5 || f.matrix == 6)
+    return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+                : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+  return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+              : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 }
 
 D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgbSpace() {
@@ -265,10 +378,19 @@ bool blit(Gpu& g, ID3D11Texture2D* src, ID3D11Texture2D* dst, bool srcIsYuv, std
           std::vector<ComPtr<ID3D11VideoProcessorOutputView>>& outputViews) {
   // The source's colour space follows what it holds: YUV for the input pass, the lane's RGB otherwise,
   // and the destination gets the opposite. Skipping this yields a wrong colour (probe: R=0/G=337/B=0).
-  const D3D11_VIDEO_PROCESSOR_COLOR_SPACE streamSpace = srcIsYuv ? yuvSpace(g.in) : rgbSpace();
-  g.vctx->VideoProcessorSetStreamColorSpace(g.vp.Get(), 0, &streamSpace);
-  const D3D11_VIDEO_PROCESSOR_COLOR_SPACE outSpace = srcIsYuv ? rgbSpace() : yuvSpace(g.out);
-  g.vctx->VideoProcessorSetOutputColorSpace(g.vp.Get(), &outSpace);
+  if (g.vctx1) {
+    const DXGI_COLOR_SPACE_TYPE stream =
+        srcIsYuv ? yuvSpace1(g.in) : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    const DXGI_COLOR_SPACE_TYPE target =
+        srcIsYuv ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : yuvSpace1(g.out);
+    g.vctx1->VideoProcessorSetStreamColorSpace1(g.vp.Get(), 0, stream);
+    g.vctx1->VideoProcessorSetOutputColorSpace1(g.vp.Get(), target);
+  } else {
+    const D3D11_VIDEO_PROCESSOR_COLOR_SPACE streamSpace = srcIsYuv ? yuvSpace(g.in) : rgbSpace();
+    g.vctx->VideoProcessorSetStreamColorSpace(g.vp.Get(), 0, &streamSpace);
+    const D3D11_VIDEO_PROCESSOR_COLOR_SPACE outSpace = srcIsYuv ? rgbSpace() : yuvSpace(g.out);
+    g.vctx->VideoProcessorSetOutputColorSpace(g.vp.Get(), &outSpace);
+  }
 
   RECT full{0, 0, g.width, g.height};
   g.vctx->VideoProcessorSetOutputTargetRect(g.vp.Get(), TRUE, &full);
@@ -339,6 +461,155 @@ bool mapCopy(Gpu& g, int slot, CUdeviceptr linear, bool toLinear, std::string& e
   }
   g.cu.graphicsUnmap(1, &g.registered[slot], static_cast<CUstream>(g.session->cudaStream()));
   return rc == 0;
+}
+
+// Compiles the scene-measurement shader and its 96-byte result buffer. Failure is not fatal: the
+// bridge keeps interpolating, just without cut/duplicate handling.
+bool initMeasure(Gpu& g, std::string& error) {
+  ComPtr<ID3DBlob> code;
+  ComPtr<ID3DBlob> log;
+  const HRESULT hr = D3DCompile(kMeasureCs, sizeof(kMeasureCs) - 1, "vfg_measure", nullptr, nullptr,
+                                "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &log);
+  if (FAILED(hr)) {
+    const char* text = log ? static_cast<const char*>(log->GetBufferPointer()) : "D3DCompile failed";
+    error = text;
+    return false;
+  }
+  if (FAILED(g.dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                        &g.measureCs))) {
+    error = "CreateComputeShader failed";
+    return false;
+  }
+  D3D11_BUFFER_DESC bd{};
+  bd.ByteWidth = 32;
+  bd.Usage = D3D11_USAGE_DYNAMIC;
+  bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  if (FAILED(g.dev->CreateBuffer(&bd, nullptr, &g.measureParams))) {
+    error = "the measure constant buffer could not be created";
+    return false;
+  }
+  bd = {};
+  bd.ByteWidth = 96;  // 24 uints; 21 are used
+  bd.Usage = D3D11_USAGE_DEFAULT;
+  bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+  if (FAILED(g.dev->CreateBuffer(&bd, nullptr, &g.measureResult))) {
+    error = "the measure result buffer could not be created";
+    return false;
+  }
+  D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+  ud.Format = DXGI_FORMAT_R32_UINT;
+  ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+  ud.Buffer.NumElements = 24;
+  if (FAILED(g.dev->CreateUnorderedAccessView(g.measureResult.Get(), &ud, &g.measureUav))) {
+    error = "the measure UAV could not be created";
+    return false;
+  }
+  bd = {};
+  bd.ByteWidth = 96;
+  bd.Usage = D3D11_USAGE_STAGING;
+  bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(g.dev->CreateBuffer(&bd, nullptr, &g.measureStaging))) {
+    error = "the measure staging buffer could not be created";
+    return false;
+  }
+  return true;
+}
+
+// Port of fg_scene.cpp::measureScene to a compute pass over the two luma planes. Returns hog in
+// [0,1] and blockMax as the largest |luma difference| on the 4-pixel grid.
+bool measurePair(Gpu& g, ID3D11Texture2D* prev, ID3D11Texture2D* cur, double& hog,
+                 double& blockMax, std::string& error) {
+  const bool p010 = g.in.dxgi_format == 104;
+  D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+  sd.Format = p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+  sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  sd.Texture2D.MipLevels = 1;
+  ComPtr<ID3D11ShaderResourceView> srv[2];
+  for (int i = 0; i < 2; i++) {
+    if (FAILED(g.dev->CreateShaderResourceView(i == 0 ? prev : cur, &sd, &srv[i]))) {
+      error = "the luma plane cannot be viewed as a shader resource";
+      return false;
+    }
+  }
+
+  struct Params {
+    uint32_t width, height, cols, rows;
+    float offset, scale, code, minMag;
+  } p{};
+  p.width = static_cast<uint32_t>(g.width);
+  p.height = static_cast<uint32_t>(g.height);
+  p.cols = (p.width + 3) / 4;
+  p.rows = (p.height + 3) / 4;
+  const int bits = p010 ? 10 : 8;
+  const float step = static_cast<float>(1 << (bits - 8));
+  if (g.in.full_range) {
+    p.offset = 0.0f;
+    p.scale = 1.0f / static_cast<float>((1 << bits) - 1);
+  } else {
+    p.offset = 16.0f * step;
+    p.scale = 1.0f / (219.0f * step);
+  }
+  // P010 stores 10-bit codes left-aligned in 16 bits; R16_UNORM reads raw/65535, so scale back to
+  // code units. NV12's R8_UNORM already reads code units.
+  p.code = p010 ? 65535.0f / 64.0f : 255.0f;
+  p.minMag = 0.02f;
+
+  D3D11_MAPPED_SUBRESOURCE map{};
+  if (FAILED(g.ctx->Map(g.measureParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+    error = "the measure parameters could not be mapped";
+    return false;
+  }
+  std::memcpy(map.pData, &p, sizeof p);
+  g.ctx->Unmap(g.measureParams.Get(), 0);
+
+  const UINT zeros[24] = {};
+  g.ctx->ClearUnorderedAccessViewUint(g.measureUav.Get(), zeros);
+
+  ID3D11ShaderResourceView* srvs[2] = {srv[0].Get(), srv[1].Get()};
+  ID3D11Buffer* cb = g.measureParams.Get();
+  ID3D11UnorderedAccessView* uav = g.measureUav.Get();
+  g.ctx->CSSetShader(g.measureCs.Get(), nullptr, 0);
+  g.ctx->CSSetConstantBuffers(0, 1, &cb);
+  g.ctx->CSSetShaderResources(0, 2, srvs);
+  g.ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+  g.ctx->Dispatch((p.cols + 15) / 16, (p.rows + 15) / 16, 1);
+  uav = nullptr;
+  g.ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+  ID3D11ShaderResourceView* noSrvs[2] = {nullptr, nullptr};
+  g.ctx->CSSetShaderResources(0, 2, noSrvs);
+  g.ctx->CSSetShader(nullptr, nullptr, 0);
+
+  g.ctx->CopyResource(g.measureStaging.Get(), g.measureResult.Get());
+  if (FAILED(g.ctx->Map(g.measureStaging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+    error = "the measure result could not be read back";
+    return false;
+  }
+  uint32_t r[24] = {};
+  std::memcpy(r, map.pData, sizeof r);
+  g.ctx->Unmap(g.measureStaging.Get(), 0);
+
+  const int sampleCount = (static_cast<int>(p.cols) - 1) * (static_cast<int>(p.rows) - 1);
+  double histA[9] = {};
+  double histB[9] = {};
+  double totalA = 0.0;
+  double totalB = 0.0;
+  for (int i = 0; i < 9; i++) {
+    histA[i] = r[i] / 4096.0;
+    histB[i] = r[9 + i] / 4096.0;
+    totalA += histA[i];
+    totalB += histB[i];
+  }
+  blockMax = r[20] / 65535.0;
+  hog = 0.0;
+  if (p.cols >= 3 && p.rows >= 3 && sampleCount > 0 && totalA > 1e-8 && totalB > 1e-8 &&
+      r[18] >= 0.05 * sampleCount && r[19] >= 0.05 * sampleCount) {
+    double distance = 0.0;
+    for (int i = 0; i < 9; i++)
+      distance += std::fabs(histA[i] / totalA - histB[i] / totalB);
+    hog = 0.5 * distance;
+  }
+  return true;
 }
 
 }  // namespace
@@ -439,6 +710,16 @@ bool attach(Gpu* gpu, vfg::VfgSession* session, std::string& error) {
     g.regCount = i + 1;
   }
   g.cu.ctxPopCurrent(&prev);
+
+  const char* cut = std::getenv("VDLSSG_CUT");
+  const char* dup = std::getenv("VDLSSG_DUP");
+  const char* measure = std::getenv("VDLSSG_MEASURE");
+  g.cutThreshold = cut ? std::atof(cut) : 0.12;
+  g.dupThreshold = dup ? std::atof(dup) : 0.005;
+  std::string measureError;
+  g.measureAvailable = !(measure && std::atoi(measure) == 0) && initMeasure(g, measureError);
+  if (!g.measureAvailable && (!measure || std::atoi(measure) != 0))
+    std::fprintf(stderr, "[vvfg] scene measurement disabled: %s\n", measureError.c_str());
   return true;
 }
 
@@ -518,13 +799,71 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
   std::vector<ComPtr<ID3D11VideoProcessorOutputView>> viewsOut;
 
   // 2. Shared NV12/P010 -> the bridge's own RGB, on the GPU.
-  for (int i = 0; i < 2; i++) {
-    ComPtr<ID3D11Texture2D> src = openShared(g, i == 0 ? work.prev : work.cur);
-    if (!src) {
-      fail(VDLSSG_E_FORMAT, "an input handle cannot be opened on the bridge device");
-      return;
+  ComPtr<ID3D11Texture2D> prevTex = openShared(g, work.prev);
+  ComPtr<ID3D11Texture2D> curTex = openShared(g, work.cur);
+  if (!prevTex || !curTex) {
+    fail(VDLSSG_E_FORMAT, "an input handle cannot be opened on the bridge device");
+    return;
+  }
+
+  // 2.5 Scene measurement, the same metric as the VS plugin (fg_scene.cpp). Only a 96-byte counter
+  // buffer is read back; the frames stay on the GPU. A cut holds the previous frame, a duplicate
+  // pair is served by copying it, both matching what VS vfg does before it touches the engine.
+  double hog = 0.0;
+  double blockMax = 1.0;
+  if (g.measureAvailable) {
+    std::string measureError;
+    if (!measurePair(g, prevTex.Get(), curTex.Get(), hog, blockMax, measureError)) {
+      g.measureAvailable = false;
+      std::fprintf(stderr, "[vvfg] scene measurement disabled: %s\n", measureError.c_str());
+    } else {
+      if (g.debug)
+        std::fprintf(stderr, "[vvfg] pair=%lld hog=%.4f blockMax=%.5f\n",
+                     static_cast<long long>(work.pair_index), hog, blockMax);
+      if (g.cutThreshold > 0.0 && hog >= g.cutThreshold) {
+        result.status = VDLSSG_OK;
+        // pk_ring requires frames_written == out_expected even on a cut; it then emits the source
+        // frame alone instead of copying these (untouched) outputs.
+        result.frames_written = count;
+        result.scene_cut = 1;
+        result.cut_diff = static_cast<float>(hog);
+        result.wall_ms = static_cast<float>(nowMs() - t0);
+        result.evaluate_ms = result.wall_ms;
+        if (g.debug)
+          std::fprintf(stderr, "[vvfg] scene cut pair=%lld hog=%.4f %.2f ms\n",
+                       static_cast<long long>(work.pair_index), hog, result.wall_ms);
+        return;
+      }
+      if (g.dupThreshold > 0.0 && blockMax < g.dupThreshold) {
+        for (uint32_t i = 0; i < count; i++) {
+          ComPtr<ID3D11Texture2D> dst = openShared(g, work.outs[i]);
+          if (!dst) {
+            fail(VDLSSG_E_FORMAT, "an out handle cannot be opened on the bridge device");
+            return;
+          }
+          g.ctx->CopyResource(dst.Get(), prevTex.Get());
+        }
+        if (!waitIdle(g)) {
+          fail(VDLSSG_E_DEVICE_REMOVED, "the duplicate copies did not complete");
+          return;
+        }
+        result.status = VDLSSG_OK;
+        result.frames_written = count;
+        result.scene_cut = 0;
+        result.cut_diff = static_cast<float>(hog);
+        result.wall_ms = static_cast<float>(nowMs() - t0);
+        result.evaluate_ms = result.wall_ms;
+        if (g.debug)
+          std::fprintf(stderr, "[vvfg] duplicate pair=%lld blockMax=%.5f %.2f ms\n",
+                       static_cast<long long>(work.pair_index), blockMax, result.wall_ms);
+        return;
+      }
     }
-    if (!blit(g, src.Get(), g.rgb[i].Get(), true, error, viewsIn, viewsOut)) {
+  }
+
+  for (int i = 0; i < 2; i++) {
+    ID3D11Texture2D* src = i == 0 ? prevTex.Get() : curTex.Get();
+    if (!blit(g, src, g.rgb[i].Get(), true, error, viewsIn, viewsOut)) {
       fail(VDLSSG_E_ENGINE, error);
       return;
     }
@@ -592,8 +931,8 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
 
   result.status = VDLSSG_OK;
   result.frames_written = count;
-  result.scene_cut = 0;  // v1 does not compute a shot-change score
-  result.cut_diff = 0.0f;
+  result.scene_cut = 0;
+  result.cut_diff = static_cast<float>(hog);
   result.wall_ms = static_cast<float>(nowMs() - t0);
   result.evaluate_ms = result.wall_ms;
   if (g.debug) {
