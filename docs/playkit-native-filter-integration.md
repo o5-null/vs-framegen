@@ -399,7 +399,8 @@ caps 与开关：
   `out_format_mask = NV12|P010`、`flags = ASYNC|YUV_OUT|RECONFIGURE|MULTI_OUTSTANDING|LUID|RESET|FENCE`。
 - **没有 `SCENE_CUT`**：桥不声明该位，`scene_cut` 恒 0；切镜限制与 §5.5 第 1 条相同。
 - `proxy_dir` 对 VFG 只用于找引擎运行时（NVCVImage / NVVideoEffects / nvVFXVideoFrameGeneration / cudart），
-  不要指向 `dlss45`；滤镜会在日志里警告目录缺 `version.dll`，这是旧 proxy 语义的提示，不影响 VFG。
+  不要指向 `dlss45`；滤镜只在引擎是 DLSS-G 且目录缺 `version.dll`/`dlssg_sm86` 时告警，
+  VFG 目录不会触发该提示（`pk_bridge.c`）。
 
 ---
 
