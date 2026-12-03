@@ -51,11 +51,19 @@ struct Bridge {
   // last_error 的便利访问器（并发下不可靠，不参与判定）
   std::mutex error_lock;
   char last_error[512] = {};
+  // 可选唤醒回调：dispatch 线程完成后调用；wake_lock 让 set_wakeup(NULL)
+  // 能等待正在执行的回调，避免滤镜销毁后还被唤醒。
+  std::mutex wake_lock;
+  vdlssg_wakeup_fn wake_cb = nullptr;
+  void* wake_ud = nullptr;
 };
 
 uint32_t debugMask();
 void set_error(char* out, size_t cap, const std::string& msg);
 void set_last_error(Bridge* bridge, const std::string& msg);
+
+// dispatch 完成回调的桥内分发：读 wake_cb 并在 wake_lock 下调用。
+void bridge_wakeup(void* bridge);
 
 // 滤镜的 D3D11 LUID -> DXGI 枚举 index（跨 adapter 打不开共享句柄，故非可选）
 bool adapter_index_for_luid(uint32_t low, int32_t high, int& index, std::string& error);

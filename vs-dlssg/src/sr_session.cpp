@@ -2,6 +2,7 @@
 #include "ngx_session.h"
 
 #include "d3d12_ctx.h"
+#include "vtrace.h"
 
 #include <d3d12.h>
 #include <dxgi1_2.h>
@@ -54,7 +55,9 @@ std::string srIniMode() {
 // path bit for bit). The raised value therefore stays in the file until the first successful
 // evaluation, and srRestoreIniMode() runs there.
 std::wstring g_srIniPendingPath;
-std::wstring g_srIniPendingPrevious;
+// The ini is byte text ("Mode=M-INT8"); keep it as std::string end to end, a wstring
+// round-trip only truncates non-ASCII on the way back.
+std::string g_srIniPendingPrevious;
 
 std::string describe(const char* stage, NVSDK_NGX_Result result) {
   char buf[256];
@@ -84,7 +87,7 @@ bool isSdkFailure(NVSDK_NGX_Result result) {
 // the ini; srRecoverIniMode() restores it from there on the next session.
 std::wstring srIniBackupPath(const std::wstring& iniPath) { return iniPath + L".vdlssg-orig"; }
 
-std::wstring srRaiseIniMode(const std::wstring& iniPath) {
+std::string srRaiseIniMode(const std::wstring& iniPath) {
   FILE* f = nullptr;
   if (_wfopen_s(&f, iniPath.c_str(), L"rb") != 0 || !f) return {};
   std::string text;
@@ -110,10 +113,10 @@ std::wstring srRaiseIniMode(const std::wstring& iniPath) {
   if (_wfopen_s(&f, iniPath.c_str(), L"wb") != 0 || !f) return {};
   std::fwrite(text.data(), 1, text.size(), f);
   std::fclose(f);
-  return std::wstring(previous.begin(), previous.end());
+  return previous;
 }
 
-void srRestoreIniMode(const std::wstring& iniPath, const std::wstring& previous) {
+void srRestoreIniMode(const std::wstring& iniPath, const std::string& previous) {
   if (previous.empty()) return;
   FILE* f = nullptr;
   if (_wfopen_s(&f, iniPath.c_str(), L"rb") != 0 || !f) return;
@@ -126,7 +129,7 @@ void srRestoreIniMode(const std::wstring& iniPath, const std::wstring& previous)
   if (header == std::string::npos) return;
   const size_t at = text.find(srIniMode(), header);
   if (at == std::string::npos) return;
-  text.replace(at, srIniMode().size(), std::string(previous.begin(), previous.end()));
+  text.replace(at, srIniMode().size(), previous);
   if (_wfopen_s(&f, iniPath.c_str(), L"wb") != 0 || !f) return;
   std::fwrite(text.data(), 1, text.size(), f);
   std::fclose(f);
@@ -246,7 +249,7 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
   // shaping, NVIDIA's kernels -- before the load and puts the file back afterwards.
   const std::wstring ini = proxyDir + L"\\dlssg_sm86.ini";
   srRecoverIniMode(ini, log);
-  const std::wstring previous = srRaiseIniMode(ini);
+  const std::string previous = srRaiseIniMode(ini);
   const HMODULE proxy = LoadLibraryW(path.c_str());
   // Keep the raised mode until the first evaluation: the backend reads the ini there, not here, so
   // restoring now would hand SR back to NVIDIA's kernels. srRestoreIniMode() runs in evaluateUploaded.
@@ -255,8 +258,8 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
     g_srIniPendingPrevious = previous;
   }
   if (log) {
-    std::fprintf(stderr, "[vdlssg sr] proxy %ls %s (ini mode was %ls)\n", path.c_str(),
-                 proxy ? "loaded" : "failed", previous.empty() ? L"unchanged" : previous.c_str());
+    std::fprintf(stderr, "[vdlssg sr] proxy %ls %s (ini mode was %s)\n", path.c_str(),
+                 proxy ? "loaded" : "failed", previous.empty() ? "unchanged" : previous.c_str());
   }
   if (proxy == nullptr) {
     if (log) std::fprintf(stderr, "[vdlssg sr] loading %ls failed (%lu)\n", path.c_str(), GetLastError());
@@ -693,6 +696,13 @@ bool SrSession::Impl::runEvaluate(const PlaneView& src, const PlaneView* mv, uin
   };
   const auto wallStart = clockNow();
 
+  // 打点：一整段 SR（上传 → 推理 → 结束等待）记成一条区间，进调试器的"VS 超分"组。
+  // 参数只在构造时取一次，耗时由 Span 的析构补上。
+  char srArgs[96];
+  std::snprintf(srArgs, sizeof(srArgs), "{\"w\":%u,\"h\":%u,\"cam\":%d,\"reset\":%d}",
+                width, height, camera, reset ? 1 : 0);
+  const vtrace::Span srSpan("sr", "sr", srArgs);
+
   if (firstAttempt) {
     if (!gpu->begin(error)) return false;
     // Two ways in: a host that called begin() itself hands over planes already in the colour texture,
@@ -753,6 +763,8 @@ bool SrSession::readback(const PlaneSink& out, uint64_t streamId, const ColorFor
                          fg::GenerateResult& result, std::string& error) {
   std::lock_guard<std::mutex> guard(g_srLock);
   Impl& s = *impl_;
+  // 打点：SR 回读（GPU 拷贝 + 解包到宿主平面），与推理分开看才知道卡在哪一段。
+  const vtrace::Span rbSpan("sr", "readback");
   // Polling a frame the host did not evaluate is a script error, not something to paper over with a
   // stale picture.
   if (streamId != s.hostStreamId) {

@@ -404,17 +404,17 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
   if ((debugMask() & 0x40u) != 0) {
     std::fprintf(stderr,
                  "[vdlssg] open: luid=%08x:%08x adapter=%d(auto=%d) %ux%u %s flags=0x%x "
-                 "desc(cut=%.3f dup=%.3f q=%u)\n",
+                 "desc(cut=%.3f dup=%.3f mode=%u)\n",
                  desc->luid_low, desc->luid_high, adapter, adapter_auto ? 1 : 0, desc->in.width,
                  desc->in.height, desc->in.bits == 10 ? "P010" : "NV12", kCapFlags,
-                 desc->scene_threshold, desc->duplicate_threshold, desc->quality);
+                 desc->scene_threshold, desc->duplicate_threshold, desc->mode);
   }
 
   vdlssg::Config cfg;
   configure_cfg(cfg, *desc, adapter, adapter_auto);
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] cfg: cut=%.3f dup=%.3f quality=%d\n", cfg.sceneThreshold,
-                 cfg.duplicateThreshold, cfg.quality);
+    std::fprintf(stderr, "[vdlssg] cfg: cut=%.3f dup=%.3f mode=%d\n", cfg.sceneThreshold,
+                 cfg.duplicateThreshold, cfg.mode);
   }
   vdlssg::NgxSession* session = vdlssg::NgxSession::acquire(cfg, error);
   if (!session) return nullptr;
@@ -436,6 +436,8 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
     error = "cannot start the bridge dispatch thread";
     return nullptr;
   }
+  // 有唤醒回调时，滤镜才走非阻塞 pop；没有回调的调用方继续用 wait。
+  bridge->dispatch->set_notify(&br::bridge_wakeup, bridge);
   if (caps_out) fill_caps(bridge, caps_out);
   return bridge;
 }

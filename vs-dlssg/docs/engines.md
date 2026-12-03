@@ -1,15 +1,17 @@
-# 三种额外补帧引擎：XeSS-FG、NVIDIA VFG、AMD FSR4
+# 补帧引擎：XeSS-FG、NVIDIA VFG、AMD FSR4、ANR
 
-`vs-dlssg` 现在是四个独立插件，一个 DLL 一个引擎，互不影响：装哪个用哪个，`multi` 上限与引擎包目录各自不同。
+`vs-dlssg` 现在是六个独立插件，一个 DLL 一个引擎，互不影响：装哪个用哪个，`multi` 上限与引擎包目录各自不同。
 
 | 插件 | 引擎 | 产物 | 引擎包目录 | `multi` | 输入纹理 |
 |---|---|---|---|---|---|
 | `vdlssg.FrameGen` | NVIDIA DLSS-G（sm86 解锁） | `bin\vdlssg.dll` | `dlss45\` | 2–6 | RGBA16F |
 | `vxessfg.FrameGen` | Intel XeSS-FG model 15/18 | `bin\vxessfg.dll` | `xessfg\` | 2–4 | R10G10B10A2 |
-| `vvfg.FrameGen` | NVIDIA Video Frame Generation | `bin\vvfg.dll` | `vfg\` | 2–6 | R10G10B10A2 |
+| `vvfg.FrameGen` | NVIDIA Video Frame Generation | `bin\vvfg.dll` | `vfg\` | 2–8（单 context） | R10G10B10A2 |
 | `vfsr4.FrameGen` | AMD FSR 4 帧生成（SmoothMyVideo 桥 + FSR runtime） | `bin\vfsr4.dll` | `fsr4\` | 2（固定） | RGBA16F（可退 RGBA8） |
+| `vanr.FrameGen` | Apex Neural Rendering（D3D12） | `bin\vanr.dll` | `anr\` | 2–6 | RGBA16F |
+| `vanrvk.FrameGen` | Apex Neural Rendering（Vulkan） | `bin\vanrvk.dll` | `anr\` | 2–6 | RGBA16F |
 
-五个插件共用同一份核心（`frame_gen.cpp` 入口 + `fg_create/fg_filter/fg_props/fg_scene.cpp`：帧映射、切镜检测、属性输出）与同一套参数，只有 `profiles.h` 的六个宏与 `*_session.cpp` 不同。想加第六个引擎，只需再写一个 session 类并加一个 profile。
+六个插件共用同一份核心（`frame_gen.cpp` 入口 + `fg_create/fg_filter/fg_props/fg_scene.cpp`：帧映射、切镜检测、属性输出）与同一套参数，只有 `profiles.h` 的宏与 `*_session.cpp` 不同。想加新引擎，只需再写一个 session 类并加一个 profile。
 
 同一段源（1080p sintel `Trim 90..113` = 24 源帧，RTX 3080，`test\engine_bench.py`，已排除引擎装载的预热帧）：
 
@@ -21,9 +23,9 @@
 | `vvfg` | 6 | 144 | 3.21 s | 22.32 ms |
 | `vfsr4` | 2 | 48 | 0.44 s | 9.08 ms |
 
-VFG 比 DLSS-G 慢约 3.5 倍（模型本身重，且每个中间帧要一条独立 CUDA context），FSR4 受桥的语义限制只能 2×。
+VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 context/single effect，见下文更正），FSR4 受桥的语义限制只能 2×。
 
-参数（四个插件完全一致）：
+参数（六个插件完全一致）：
 
 | 参数 | 缺省 | 说明 |
 |---|---|---|
@@ -72,7 +74,9 @@ UseHudless=Auto
 
 两条 hook 只影响这个 DLL 自己的 IAT，不影响进程里其它 CUDA 使用者。
 
-**`multi` 2–6：每个中间帧一条 lane（一个 CUDA context）。** 模型的「上一帧」状态存在 CUDA context 里，同一个帧对重复 `NvVFX_Run` 时只有第一次真插值，之后一律原样输出当前帧 —— 换 `DstImage0` 缓冲、换 effect 实例、换 CUDA stream、`FrameMultiplier`/`FrameIndex` 模式、反向 prime 都无效，但**换一个新的 CUDA context 就重置**。所以插件给每个中间帧索引建一条独立 lane（自己的 context + stream + effect + 三张 device 面 + 两槽帧缓存），每对帧每条 lane 只跑一次：`t = index/(multi)`，lane 的上一帧天然就是上一对的 `cur`，不需要任何显式重置。probe 验证（`test\probe\vfgprobe.cpp`，320x180，`count=4`）：ratio = 0.299 / 0.448 / 0.587 / 0.680，四个中间帧互不相同且单调。
+**`multi` 2–8：一对帧只绑一次，逐张 `FrameMultiplier=multi`、`FrameIndex=1..multi-1`（一个 CUDA context/effect）。** 2026-12-02 更正：上面那段旧结论（同一 context 只能出一张、必须每个 in-between 一条 lane；`FrameMultiplier`/`FrameIndex` 无效）已被证伪 —— 旧 probe 每次 Run 都重绑输入，SDK 因此判为「新的一对」。现在 SrcImage0/1 只绑一次，逐张换 DstImage0 和 FrameIndex 即可出齐 5 张（6×）或 7 张（8×），与旧 5-lane 路径逐位相同；见 `docs/benchmark/vfg-single-context-2026-12-02.md` §7.1、§8、§9。下文 2026-11-25 的 lane/显存账本均为旧设计的历史记录。
+
+**同 context 多 effect 并发（2026-12-02 实测）**：SDK 允许在一个 context 内建多个 VFG effect，每个 effect 各持独立 stream、按 `FrameIndex` 切片，输出与单 effect 逐位相同；1080p medium 用 4 个 effect 约 **1.26×**、high 约 **1.08×**，7 个 effect 不再提升。每个额外 effect 约 +400 MiB（medium）/+200 MiB（high），且仍需各自 `NvVFX_Load`。它不改变 8× 的 `FrameMultiplier` 硬上限，更高倍率仍需级联。见 `docs/benchmark/vfg-multi-effect-2026-12-02.md`。
 
 - 代价一：显存。1080p 下每条 lane 约 1.4 GB（模型 + 三张 4 字节/像素的面），6× 的 5 条 lane 共约 5.6 GB；10 GB 卡上 1080p 6× 还剩约 3.2 GiB，4K 不可行。
 - 代价二：建 lane。每条 lane 要 `NvVFX_Load` 一次模型，1080p 约 0.5–0.7 s（320x180 约 0.55 s，与面积关系不大，主要是权重上传），所以 multi=N 的首 N−1 个中间帧会出现秒级尖峰，之后稳定。
@@ -124,7 +128,7 @@ DLL 的公开参数里 `Mode (uint32)` 是三档：0 low、1 medium、2 high，�
 2. **改成 `fmParallelRequests` 强开并发**：core 会同时持有多个在途输出帧，10 GB 卡上 5 条 lane ×1.4 GB 直接进 WDDM 分页，1080p 6× medium 从 9 ms 变成 ~700 ms（130 帧 91.75 s → 274 s），用户侧表现为显存爆掉、卡顿。已改回。
 3. **整对下发 / 两帧流水（一次把所有 in-between 排进各自 lane 再逐个回读，或回读完一帧再补发一帧）**：high 档 multi=6 从 20.5 ms 变成 22.7 ms（稳定复现 5 次，慢 10%），medium 档 6.09 → 6.03（噪声内）。原因是 high 档 GPU 已饱和，多 context 同时跑反而切碎 SM 与缓存局部性；medium 档的 `wait`（3.4 ms）主要是每条 lane 各自上传同一个源帧（每对 10 次 8 MB H2D 走同一条 PCIe），重叠不解带宽。
 
-「让 5 个 in-between 共享一个 CUDA context 以省掉源帧重复上传」不成立：模型的「上一帧」状态记在 context 上而不是 effect 上（这正是每 lane 一个 context 的原因），同一 context 里第二个 effect 仍会走 pass-through。
+（2026-12-02 更正：下句已不成立。绑定一对后只改 `FrameIndex` 即可在同一 context/effect 得到全部 5 张，整滤镜 A/B 输出与旧 5-lane 逐位相同，见 `docs/benchmark/vfg-single-context-2026-12-02.md` §7.1、§8。）旧结论：「让 5 个 in-between 共享一个 CUDA context 不成立：模型的『上一帧』状态记在 context 上而不是 effect 上，同一 context 里第二个 effect 仍会走 pass-through。」这个判断来自每次 Run 都重绑输入，SDK 因此判为新的一对。
 
 于是现状即平台期：high 档受限于模型计算（GPU 20.5 ms/输出帧），medium/low 档受限于每帧 16 MB 的 PCIe 往返；剩下的旋钮只有 `mode=`、`multi`，以及把测量本身挪到空闲 GPU 上。理论可动的量级：medium 档若能把 8 次多余的源帧上传合并起来，还能再省 1–2 ms/输出帧（约 20%），但那需要引擎支持跨 context 的源帧共享或 D2D 拷贝，插件侧做不到。
 （2026-11-25 夜更正：源帧共享已经做成了托管内存方案，「整对批量」在静机器上还没重测；这一节的

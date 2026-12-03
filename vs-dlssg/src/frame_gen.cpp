@@ -2,7 +2,8 @@
 // XeSS-FG, and the CUDA / FidelityFX engines get their own DLLs the same way. Nothing in this
 // plugin picks an engine at runtime, so a package never carries a model it cannot run.
 //
-// N frames in -> multi*N frames out (multi = 2..6), over the same length of video: the output
+// N frames in -> multi*N frames out (multi = 2..8; VFG's single-context path needs count <= 7),
+// over the same length of video: the output
 // rate is the source's times multi and every output frame carries the duration and timestamp that
 // put it on the doubled timeline. Slot 0 of each group is the source frame's pixels with a new
 // property map; the remaining slots are frames the runtime synthesises from the surrounding pair,

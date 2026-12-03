@@ -51,10 +51,14 @@ extern "C" {
 #define VDLSSG_CAP_LUID              0x0020u  /* 按 LUID 选卡 */
 #define VDLSSG_CAP_RESET             0x0040u  /* reset 会清历史 */
 #define VDLSSG_CAP_FENCE             0x0080u  /* 接受 VDLSSG_IN_FENCE（共享 fence 排序）；ABI 5 必置 */
-#define VDLSSG_CAP_SETTINGS          0x0100u  /* desc 的 scene/duplicate/quality 会生效（ABI 5 起） */
+#define VDLSSG_CAP_SETTINGS          0x0100u  /* desc 的 scene/duplicate/mode 会生效（ABI 5 起） */
 
 /* desc.flags 位：调用方要求引擎静默（不打印调试行）。只影响日志，不影响结果。 */
 #define VDLSSG_DESC_QUIET            0x00000100u
+
+/* 可选导出 vdlssg_bridge_set_wakeup 的回调类型：ticket 完成时在 dispatch 线程调用。
+ * 它是可选符号，旧 DLL 没有时滤镜退回阻塞 wait（能力位不宣告）。 */
+typedef void (*vdlssg_wakeup_fn)(void* user);
 
 /* input.flags 位 */
 #define VDLSSG_IN_FENCE  0x0001u              /* input->fence_handle/fence_value 有效；ABI 4 必置 */
@@ -132,7 +136,7 @@ struct vdlssg_bridge_desc {
     /* ABI 5 起 reserved[5] 的后半段改作设置；0 表示关闭该项判定。 */
     float scene_threshold;            /* 148 切镜阈值 0..1，0 关闭；滤镜默认 0.12 */
     float duplicate_threshold;        /* 152 去重阈值 0..1，0 关闭；滤镜默认 0.005 */
-    uint32_t quality;                 /* 156 0 low / 1 medium / 2 high；无档位的引擎忽略 */
+    uint32_t mode;                    /* 156 0 low / 1 medium / 2 high；无档位的引擎忽略 */
     uint32_t reserved[2];             /* 160..167 必须为 0 */
 };
 
@@ -201,8 +205,8 @@ VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, scene_threshold) == 148
                      "desc.scene_threshold must be at offset 148");
 VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, duplicate_threshold) == 152,
                      "desc.duplicate_threshold must be at offset 152");
-VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, quality) == 156,
-                     "desc.quality must be at offset 156");
+VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, mode) == 156,
+                     "desc.mode must be at offset 156");
 VDLSSG_STATIC_ASSERT(offsetof(struct vdlssg_bridge_desc, reserved) == 160,
                      "desc.reserved must be at offset 160");
 

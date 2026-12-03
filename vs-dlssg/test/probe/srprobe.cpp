@@ -130,6 +130,11 @@ struct Host {
   HANDLE event = nullptr;
   UINT64 fenceValue = 0;
   ComPtr<IDXGIAdapter1> adapter;
+  // GPU-only timing: a pair of TIMESTAMP queries around the evaluate call, resolved to a
+  // readback buffer so the measured interval is pure GPU time (no CPU submit wait).
+  ComPtr<ID3D12QueryHeap> qheap;
+  ComPtr<ID3D12Resource> tsReadback;
+  UINT64 tsFreq = 0;
 
   bool init(int adapterIndex, std::string& error) {
     ComPtr<IDXGIFactory6> factory;
@@ -200,6 +205,48 @@ struct Host {
       WaitForSingleObject(event, INFINITE);
     }
     return true;
+  }
+
+  bool initTimestamps(std::string& error) {
+    D3D12_QUERY_HEAP_DESC qhd{};
+    qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qhd.Count = 2;
+    if (FAILED(device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&qheap)))) {
+      error = "CreateQueryHeap(timestamp) failed";
+      return false;
+    }
+    if (FAILED(queue->GetTimestampFrequency(&tsFreq)) || tsFreq == 0) {
+      error = "GetTimestampFrequency failed";
+      return false;
+    }
+    D3D12_HEAP_PROPERTIES rb{};
+    rb.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = sizeof(UINT64) * 2;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &d,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&tsReadback)))) {
+      error = "CreateCommittedResource(timestamp readback) failed";
+      return false;
+    }
+    return true;
+  }
+
+  // Reads the pair of timestamps resolved after an evaluate and returns its GPU time in ms.
+  double lastEvaluateMs() {
+    VOID* mapped = nullptr;
+    D3D12_RANGE range{0, sizeof(UINT64) * 2};
+    if (FAILED(tsReadback->Map(0, &range, &mapped))) return -1.0;
+    const auto* ts = static_cast<const UINT64*>(mapped);
+    const double ms = double(ts[1] - ts[0]) / double(tsFreq) * 1000.0;
+    tsReadback->Unmap(0, nullptr);
+    return ms;
   }
 };
 
@@ -391,6 +438,10 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("host: %s\n", error.c_str());
     return 1;
   }
+  if (!host.initTimestamps(error)) {
+    std::printf("timestamps: %s\n", error.c_str());
+    return 1;
+  }
   std::printf("host ready, proxy %ls\n", (std::wstring(kPack) + L"\\version.dll").c_str());
 
   // The proxy has to be in the process before NGX looks for version.dll, exactly like vdlssg's
@@ -444,7 +495,18 @@ int wmain(int argc, wchar_t** argv) {
   create.Feature.InHeight = inH;
   create.Feature.InTargetWidth = outW;
   create.Feature.InTargetHeight = outH;
-  create.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+  // Quality mode drives which DLSS preset the runtime picks by default (Quality/Balanced/DLAA -> K,
+  // Performance -> M in DLSS 4.x). Default keeps the old MaxPerf behaviour; SRPROBE_QUALITY selects
+  // another mode so a native run (Mode=Off) can be compared against the pack's forced M/L presets.
+  NVSDK_NGX_PerfQuality_Value perfQuality = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+  if (const char* q = std::getenv("SRPROBE_QUALITY")) {
+    const std::string qs(q);
+    if (qs == "quality") perfQuality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+    else if (qs == "balanced") perfQuality = NVSDK_NGX_PerfQuality_Value_Balanced;
+    else if (qs == "dlaa") perfQuality = NVSDK_NGX_PerfQuality_Value_DLAA;
+    else if (qs == "ultraperf") perfQuality = NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+  }
+  create.Feature.InPerfQualityValue = perfQuality;
   // The int8 kernel set covers family mvlo_hdr (low-res MV + HDR). Setting both flags makes the
   // backend route to it instead of the LDR (mvhi_ldr) family it refuses by design.
   create.InFeatureCreateFlags =
@@ -508,12 +570,21 @@ int wmain(int argc, wchar_t** argv) {
 
   // One evaluate per frame: SR needs a short history, so a single frame is not representative of
   // what a video pipeline would get.
-  const size_t frameCount = seq.color.size();
+  // Synthetic mode has a single frame; SRPROBE_FRAMES lets it run a longer sequence so the
+  // kernels warm up and per-frame GPU time is representative of steady state.
+  size_t frames = seq.color.size();
+  if (const char* e = std::getenv("SRPROBE_FRAMES")) {
+    const int v = std::atoi(e);
+    if (v > int(frames)) frames = size_t(v);
+  }
   std::vector<float> lastOut;
-  for (size_t i = 0; i < frameCount; ++i) {
-    if (!uploadTexture(host, color.Get(), seq.color[i], inW * 8, error) ||
-        !uploadTexture(host, depth.Get(), seq.depth[i], inW * 4, error) ||
-        !uploadTexture(host, motion.Get(), seq.motion[i], inW * 4, error)) {
+  std::vector<double> gpuMsamples;
+  gpuMsamples.reserve(frames);
+  for (size_t i = 0; i < frames; ++i) {
+    const size_t src = i % seq.color.size();
+    if (!uploadTexture(host, color.Get(), seq.color[src], inW * 8, error) ||
+        !uploadTexture(host, depth.Get(), seq.depth[src], inW * 4, error) ||
+        !uploadTexture(host, motion.Get(), seq.motion[src], inW * 4, error)) {
       std::printf("upload frame %zu: %s\n", i, error.c_str());
       return 1;
     }
@@ -538,13 +609,31 @@ int wmain(int argc, wchar_t** argv) {
       std::printf("open failed\n");
       return 1;
     }
+    host.list->EndQuery(host.qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     r = NGX_D3D12_EVALUATE_DLSS_EXT(host.list.Get(), feature, params, &eval);
+    host.list->EndQuery(host.qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    host.list->ResolveQueryData(host.qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                                host.tsReadback.Get(), 0);
     if (!host.close("evaluate", error)) {
       std::printf("evaluate frame %zu: %s\n", i, error.c_str());
       return 1;
     }
-    std::printf("frame %zu: %s\n", i, ngxText("NGX_D3D12_EVALUATE_DLSS_EXT", r).c_str());
+    gpuMsamples.push_back(host.lastEvaluateMs());
+    std::printf("frame %zu: %s (gpu %.3f ms)\n", i,
+                ngxText("NGX_D3D12_EVALUATE_DLSS_EXT", r).c_str(), gpuMsamples.back());
     if (failed(r)) return 3;
+  }
+
+  // GPU-only timing summary; the first frames are warm-up (kernel loading, allocation).
+  if (!gpuMsamples.empty()) {
+    const size_t warm = std::min<size_t>(4, gpuMsamples.size() - 1);
+    double sum = 0.0;
+    for (size_t i = warm; i < gpuMsamples.size(); ++i) sum += gpuMsamples[i];
+    const size_t cnt = gpuMsamples.size() - warm;
+    std::printf("gpu_ms per frame:");
+    for (double v : gpuMsamples) std::printf(" %.3f", v);
+    std::printf("\ngpu_ms_mean (skip %zu warmup) = %.3f ms over %zu frames\n", warm,
+                cnt ? sum / double(cnt) : 0.0, cnt);
   }
 
   // Read the result back and compare with a bilinear upscale of the same input.

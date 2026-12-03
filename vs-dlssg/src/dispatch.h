@@ -53,6 +53,8 @@ class Dispatcher {
  public:
   // 在 dispatch 线程里执行一次引擎调用（含 fence 等待）。不得抛异常。
   using Exec = void (*)(void* owner, const WorkItem& work, TicketResult& out);
+  // 一个 ticket 完成后在 dispatch 线程上回调；滤镜用它 mp_filter_wakeup。
+  using Notify = void (*)(void* ud);
 
   Dispatcher(uint32_t capacity, Exec exec, void* owner);
   ~Dispatcher();
@@ -70,6 +72,8 @@ class Dispatcher {
   int drain(uint32_t timeout_ms);                       // reset ①②③：停止入队 + 排空 + 等在跑的
   void resume();                                        // reset ⑥：恢复接受提交
   bool close();                                         // 返回 true = 线程 abandoned
+  // 每个 ticket 完成时回调一次（异步滤镜的唤醒源）；只在 dispatch 线程调用。
+  void set_notify(Notify cb, void* ud);
 
   bool abandoned() const { return abandoned_; }
 
@@ -91,6 +95,8 @@ class Dispatcher {
   std::unordered_map<uint64_t, std::shared_ptr<Slot>> slots_;
   std::shared_ptr<Slot> running_;
   uint64_t next_ticket_ = 0;
+  Notify notify_ = nullptr;
+  void* notify_ud_ = nullptr;
   bool stop_ = false;
   bool draining_ = false;
   bool closed_ = false;

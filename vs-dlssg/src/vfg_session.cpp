@@ -1122,7 +1122,7 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error, void* 
   if (g_session) {
     const bool same = g_session->impl_->config.width == config.width &&
                       g_session->impl_->config.height == config.height &&
-                      g_session->impl_->config.quality == config.quality &&
+                      g_session->impl_->config.mode == config.mode &&
                       g_session->impl_->config.proxyDir == config.proxyDir &&
                       g_session->impl_->config.adapterIndex == config.adapterIndex &&
                       g_session->impl_->d3d11Device == d3d11Device &&
@@ -1153,8 +1153,8 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error, void* 
     impl->eightBit = bit8 && *bit8 && *bit8 != '0';
     // mode= on the filter is the knob; VFG_MODE stays as an override for benchmarks that drive one
     // script with several tiers, and wins when set.
-    impl->mode = impl->config.quality >= 0 && impl->config.quality <= 2 ? unsigned(impl->config.quality)
-                                                                       : kVfgModeMedium;
+    impl->mode = impl->config.mode >= 0 && impl->config.mode <= 2 ? unsigned(impl->config.mode)
+                                                                  : kVfgModeMedium;
     const char* mode = std::getenv("VFG_MODE");
     if (mode && *mode >= '0' && *mode <= '2')
       impl->mode = static_cast<unsigned>(*mode - '0');

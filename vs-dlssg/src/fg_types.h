@@ -46,7 +46,9 @@ inline int engineMaxMulti(Engine engine) {
     case Engine::Xess:
       return 4;  // MaxGeneratedFrames=3
     case Engine::Vfg:
-      return 6;  // one lane (CUDA context) per in-between, each context keeps its own model history
+      // Single context/effect: bind a pair once, then FrameMultiplier = count+1 with
+      // FrameIndex 1..count. The session keeps dst/done slots for count <= 7 (8x total).
+      return 8;
     case Engine::Fsr4:
       return 2;  // the bridge generates one midpoint per frame pair (numGeneratedFrames is 1)
     case Engine::Anr:
@@ -188,10 +190,10 @@ struct Config {
   int preset = 0;
   // VFG model tier (nvVFX's Mode): 0 low, 1 medium, 2 high. The default is medium, which is also the
   // tier the VFX SDK documents as its own default (NVVFXVIDEOFRAMEGENERATION_MODE defaults to 1):
-  // per in-between it is ~3.3x cheaper than high and holds half the VRAM per lane, and it costs only
+  // per in-between it is ~3.3x cheaper than high and holds half the model VRAM, and it costs only
   // 0.4 dB PSNR-Y (softer, 0.41 vs 0.51 sharpness against ground truth on the 4K PV set). High is
   // ~1.7x faster than low yet half a dB better, so low is only worth it when VRAM is the limit.
-  int quality = 1;
+  int mode = 1;
   // Scene-cut and duplicate detection thresholds in 0..1. sceneThreshold 0 disables the cut check;
   // duplicateThreshold 0 disables the duplicate shortcut. The VS plugin keeps its own values in
   // fg_filter.cpp, so these only matter for the bridge (native filter) path.

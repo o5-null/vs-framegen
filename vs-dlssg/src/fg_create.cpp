@@ -184,7 +184,7 @@ bool readMode(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config
     error = "mode must be 0 (low), 1 (medium) or 2 (high), got " + std::to_string(modeArg);
     return false;
   }
-  config.quality = int(modeArg);
+  config.mode = int(modeArg);
   return true;
 }
 

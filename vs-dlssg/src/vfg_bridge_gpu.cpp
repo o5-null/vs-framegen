@@ -65,8 +65,8 @@ static_assert(sizeof(Memcpy2D) == 128, "CUDA_MEMCPY2D x64 layout");
 
 constexpr int kMemDevice = 2;
 constexpr int kMemArray = 3;
-// PK_MAX_OUT = 5 (multi <= 6), plus the two source textures.
-constexpr int kOutMax = 5;
+// PK_MAX_OUT = 7 (multi <= 8), plus the two source textures.
+constexpr int kOutMax = 7;
 constexpr int kTexMax = 2 + kOutMax;
 
 // Scene measurement, ported from fg_scene.cpp so the native filter sees the same numbers as the VS
@@ -243,7 +243,7 @@ struct Gpu {
   int width = 0;
   int height = 0;
   DXGI_FORMAT rgbFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
-  ComPtr<ID3D11Texture2D> rgb[kTexMax];  // 0/1 sources, 2..6 outputs
+  ComPtr<ID3D11Texture2D> rgb[kTexMax];  // 0/1 sources, 2..8 outputs
   CUgraphicsResource registered[kTexMax] = {};
   int regCount = 0;
   CuApi cu;
@@ -806,6 +806,7 @@ bool check_output(Gpu* gpu, void* handle, const vdlssg_bridge_format& out, std::
 void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& result) {
   Gpu& g = *gpu;
   const double t0 = nowMs();
+  double blitInMs = 0, copyInMs = 0, generateMs = 0, copyOutMs = 0, blitOutMs = 0;
   std::string error;
   const auto fail = [&](int status, const std::string& why) {
     result.status = status;
@@ -905,6 +906,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
     }
   }
 
+  const double blitStart = nowMs();
   for (int i = 0; i < 2; i++) {
     ID3D11Texture2D* src = i == 0 ? prevTex.Get() : curTex.Get();
     if (!blit(g, src, g.rgb[i].Get(), true, error, viewsIn, viewsOut)) {
@@ -916,11 +918,13 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
     fail(VDLSSG_E_DEVICE_REMOVED, "the input blits did not complete");
     return;
   }
+  blitInMs = nowMs() - blitStart;
   viewsIn.clear();
   viewsOut.clear();
 
   // 3. RGB textures -> the lane's linear source surfaces. The session's context must be current.
   CUcontext prevCtx = nullptr;
+  const double copyInStart = nowMs();
   if (g.cu.ctxPushCurrent(g.session->cudaContext()) != 0) {
     fail(VDLSSG_E_ENGINE, "the session's CUDA context could not be bound");
     return;
@@ -928,20 +932,24 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
   bool ok = mapCopy(g, 0, g.session->deviceSrcSlot(0), true, error) &&
             mapCopy(g, 1, g.session->deviceSrcSlot(1), true, error);
   g.cu.ctxPopCurrent(&prevCtx);
+  copyInMs = nowMs() - copyInStart;
   if (!ok) {
     fail(VDLSSG_E_ENGINE, error);
     return;
   }
 
   // 4. Interpolate; VfgSession drains its stream before returning.
+  const double generateStart = nowMs();
   if (!g.session->generateDevice(count, error)) {
     ID3D11Device* removed = g.dev.Get();
     const bool lost = removed && FAILED(removed->GetDeviceRemovedReason());
     fail(lost ? VDLSSG_E_DEVICE_REMOVED : VDLSSG_E_ENGINE, error);
     return;
   }
+  generateMs = nowMs() - generateStart;
 
   // 5. Linear outputs -> the bridge's RGB textures, then RGB -> the shared output textures.
+  const double copyOutStart = nowMs();
   if (g.cu.ctxPushCurrent(g.session->cudaContext()) != 0) {
     fail(VDLSSG_E_ENGINE, "the session's CUDA context could not be bound");
     return;
@@ -949,11 +957,13 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
   for (uint32_t i = 0; i < count && ok; i++)
     ok = mapCopy(g, 2 + static_cast<int>(i), g.session->deviceDstSlot(static_cast<int>(i)), false, error);
   g.cu.ctxPopCurrent(&prevCtx);
+  copyOutMs = nowMs() - copyOutStart;
   if (!ok) {
     fail(VDLSSG_E_ENGINE, error);
     return;
   }
 
+  const double blitOutStart = nowMs();
   for (uint32_t i = 0; i < count; i++) {
     ComPtr<ID3D11Texture2D> dst = openShared(g, work.outs[i]);
     if (!dst) {
@@ -970,6 +980,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
     fail(VDLSSG_E_DEVICE_REMOVED, "the output blits did not complete");
     return;
   }
+  blitOutMs = nowMs() - blitOutStart;
   viewsIn.clear();
   viewsOut.clear();
 
@@ -980,8 +991,11 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
   result.wall_ms = static_cast<float>(nowMs() - t0);
   result.evaluate_ms = result.wall_ms;
   if (g.debug) {
-    std::fprintf(fglog::debug_stream(), "[vvfg] bridge pair=%lld multi=%u count=%u %.2f ms\n",
-                 static_cast<long long>(work.pair_index), work.multi, count, result.wall_ms);
+    std::fprintf(fglog::debug_stream(),
+                 "[vvfg] bridge pair=%lld multi=%u count=%u %.2f ms "
+                 "(blit_in=%.1f copy_in=%.1f gen=%.1f copy_out=%.1f blit_out=%.1f)\n",
+                 static_cast<long long>(work.pair_index), work.multi, count, result.wall_ms,
+                 blitInMs, copyInMs, generateMs, copyOutMs, blitOutMs);
   }
 }
 

@@ -37,6 +37,16 @@ Bridge* as_bridge(void* handle) { return static_cast<Bridge*>(handle); }
 
 }  // namespace
 
+namespace br {
+
+void bridge_wakeup(void* ud) {
+  Bridge* bridge = static_cast<Bridge*>(ud);
+  std::lock_guard<std::mutex> guard(bridge->wake_lock);
+  if (bridge->wake_cb) bridge->wake_cb(bridge->wake_ud);
+}
+
+}  // namespace br
+
 extern "C" {
 
 // ABI 4 的导出：abi() 仍返回 4，让旧滤镜的 "abi >= 2 能写 YCbCr" 判定继续成立。
@@ -122,6 +132,17 @@ __declspec(dllexport) int vdlssg_bridge_submit(void* handle, const vdlssg_bridge
 __declspec(dllexport) int vdlssg_bridge_poll(void* handle, uint64_t ticket) {
   Bridge* bridge = as_bridge(handle);
   return bridge ? bridge->dispatch->poll(ticket) : VDLSSG_E_INVALID_ARG;
+}
+
+// 可选导出：ticket 完成时在 dispatch 线程回调，供异步滤镜 mp_filter_wakeup。
+// 旧滤镜不调用它；旧 DLL 没有它时新滤镜退回阻塞 wait。
+__declspec(dllexport) void vdlssg_bridge_set_wakeup(void* handle, vdlssg_wakeup_fn cb,
+                                                    void* ud) {
+  Bridge* bridge = as_bridge(handle);
+  if (!bridge) return;
+  std::lock_guard<std::mutex> guard(bridge->wake_lock);
+  bridge->wake_cb = cb;
+  bridge->wake_ud = ud;
 }
 
 __declspec(dllexport) int vdlssg_bridge_wait(void* handle, uint64_t ticket, uint32_t timeout_ms,
@@ -211,6 +232,13 @@ __declspec(dllexport) const char* vdlssg_bridge_last_error(void* handle) {
 __declspec(dllexport) void vdlssg_bridge_close(void* handle) {
   Bridge* bridge = as_bridge(handle);
   if (!bridge || bridge->closed.exchange(true)) return;
+  // 先摘掉唤醒回调再停 dispatch：abandoned 时 Bridge 会故意泄漏，回调若还挂着
+  // 就会在滤镜销毁后调用 mp_filter_wakeup。wake_lock 同时等掉在飞的那一次回调。
+  {
+    std::lock_guard<std::mutex> guard(bridge->wake_lock);
+    bridge->wake_cb = nullptr;
+    bridge->wake_ud = nullptr;
+  }
   const bool debug = (br::debugMask() & 0x40u) != 0;
   if (debug) std::fprintf(stderr, "[vdlssg] close: begin\n");
   const bool abandoned = bridge->dispatch ? bridge->dispatch->close() : false;

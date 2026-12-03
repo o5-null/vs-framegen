@@ -112,6 +112,16 @@ void Dispatcher::threadMain() {
     slot->state = Slot::Done;
     ::SetEvent(static_cast<HANDLE>(slot->event));
     cv_.notify_all();
+
+    // 回调在锁外执行：滤镜的 mp_filter_wakeup 只入队，但不要让它有机会
+    // 回调用到 dispatch 的锁。notify_ 在 open 后固定，无需担心生命周期。
+    Notify notify = notify_;
+    void* notify_ud = notify_ud_;
+    if (notify) {
+      lock.unlock();
+      notify(notify_ud);
+      lock.lock();
+    }
   }
 
   // close：还在排队的 ticket 一律作废并置事件，避免等它们的线程永远睡着
@@ -236,6 +246,12 @@ int Dispatcher::drain(uint32_t timeout_ms) {
 void Dispatcher::resume() {
   std::lock_guard<std::mutex> guard(mutex_);
   draining_ = false;
+}
+
+void Dispatcher::set_notify(Notify cb, void* ud) {
+  std::lock_guard<std::mutex> guard(mutex_);
+  notify_ = cb;
+  notify_ud_ = ud;
 }
 
 bool Dispatcher::close() {

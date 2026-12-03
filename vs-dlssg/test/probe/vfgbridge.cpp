@@ -260,7 +260,7 @@ int wmain(int argc, wchar_t** argv) {
   // ABI 5 settings: the scene/duplicate probes rely on the same VS defaults as the filter.
   desc.scene_threshold = 0.12f;
   desc.duplicate_threshold = 0.005f;
-  desc.quality = 1;
+  desc.mode = 1;
 
   char error[512] = {};
   const double tOpen = nowMs();

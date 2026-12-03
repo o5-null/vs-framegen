@@ -10,7 +10,7 @@
 //     stage around it (see vfg_bridge.h);
 //   - CAP_SCENE_CUT is advertised: the bridge computes the same HOG/blockMax metric as the VS
 //     plugin on the GPU and holds the previous frame on a cut or a duplicate pair;
-//   - max_multi is capped at 6 because the filter has five output textures per pair (PK_MAX_OUT).
+//   - max_multi is capped at 8 because the filter has seven output textures per pair (PK_MAX_OUT).
 //
 // There is no ABI 3 shell here: only the ABI 4/5 playkit filter loads this DLL.
 
@@ -31,7 +31,7 @@
 namespace {
 
 constexpr uint32_t kMaxOutstanding = 2;
-constexpr uint32_t kMaxMulti = 6;  // PK_MAX_OUT = 5 output textures per pair
+constexpr uint32_t kMaxMulti = 8;  // PK_MAX_OUT = 7 output textures per pair
 constexpr uint32_t kOutFormats = VDLSSG_OUT_NV12 | VDLSSG_OUT_P010;
 constexpr uint32_t kCapFlags = VDLSSG_CAP_ASYNC | VDLSSG_CAP_YUV_OUT | VDLSSG_CAP_SCENE_CUT |
                                VDLSSG_CAP_RECONFIGURE | VDLSSG_CAP_MULTI_OUTSTANDING |
@@ -49,10 +49,20 @@ struct Bridge {
   uint32_t max_multi = kMaxMulti;
   std::atomic<bool> closed{false};
   std::mutex error_lock;
+  std::mutex wake_lock;
+  vdlssg_wakeup_fn wake_cb = nullptr;
+  void* wake_ud = nullptr;
   char last_error[512] = {};
 };
 
 Bridge* as_bridge(void* handle) { return static_cast<Bridge*>(handle); }
+
+void bridge_wakeup(void* ud) {
+  Bridge* bridge = static_cast<Bridge*>(ud);
+  std::lock_guard<std::mutex> guard(bridge->wake_lock);
+  if (bridge->wake_cb)
+    bridge->wake_cb(bridge->wake_ud);
+}
 
 uint32_t debugMask() {
   static const uint32_t mask = [] {
@@ -271,7 +281,7 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
   cfg.engine = fg::Engine::Vfg;
   cfg.proxyDir = desc->proxy_dir ? desc->proxy_dir : L"";
   cfg.log = (debugMask() & 0x40u) != 0;
-  cfg.quality = desc->quality <= 2 ? desc->quality : 1;  // 0 low / 1 medium / 2 high; VFG_MODE overrides
+  cfg.mode = desc->mode <= 2 ? desc->mode : 1;  // 0 low / 1 medium / 2 high; VFG_MODE overrides
   vfgb::set_quiet(gpu, (desc->flags & VDLSSG_DESC_QUIET) != 0);
   vfgb::settings(gpu, desc->scene_threshold, desc->duplicate_threshold);
 
@@ -304,6 +314,7 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
     set_error(error, error_cap, "the dispatch thread could not be started");
     return nullptr;
   }
+  bridge->dispatch->set_notify(&bridge_wakeup, bridge);
   if (caps_out)
     fill_caps(bridge, caps_out);
   if ((debugMask() & 0x40u) != 0) {
@@ -375,6 +386,17 @@ __declspec(dllexport) int vdlssg_bridge_submit(void* handle, const vdlssg_bridge
 __declspec(dllexport) int vdlssg_bridge_poll(void* handle, uint64_t ticket) {
   Bridge* bridge = as_bridge(handle);
   return bridge ? bridge->dispatch->poll(ticket) : VDLSSG_E_INVALID_ARG;
+}
+
+// 可选导出：ticket 完成时在 dispatch 线程回调，供异步滤镜 mp_filter_wakeup。
+// 旧滤镜不调用它；旧 DLL 没有它时新滤镜退回阻塞 wait。
+__declspec(dllexport) void vdlssg_bridge_set_wakeup(void* handle, vdlssg_wakeup_fn cb,
+                                                    void* ud) {
+  Bridge* bridge = as_bridge(handle);
+  if (!bridge) return;
+  std::lock_guard<std::mutex> guard(bridge->wake_lock);
+  bridge->wake_cb = cb;
+  bridge->wake_ud = ud;
 }
 
 __declspec(dllexport) int vdlssg_bridge_wait(void* handle, uint64_t ticket, uint32_t timeout_ms,
@@ -461,6 +483,13 @@ __declspec(dllexport) void vdlssg_bridge_close(void* handle) {
   Bridge* bridge = as_bridge(handle);
   if (!bridge || bridge->closed.exchange(true))
     return;
+  // 先摘掉唤醒回调再停 dispatch：abandoned 时 Bridge 会故意泄漏，回调若还挂着
+  // 就会在滤镜销毁后调用 mp_filter_wakeup。
+  {
+    std::lock_guard<std::mutex> guard(bridge->wake_lock);
+    bridge->wake_cb = nullptr;
+    bridge->wake_ud = nullptr;
+  }
   const bool debug = (debugMask() & 0x40u) != 0;
   if (debug)
     std::fprintf(stderr, "[vvfg] close: begin\n");
