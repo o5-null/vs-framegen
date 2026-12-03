@@ -12,7 +12,7 @@ bac24506b6f2eaa459a44e2313aa868d71d514b3b9f69ba0f9991dde4c67afa3  mpv-playkit-pr
 a93246f6e4b3bd5dea2c7801140c3dc39e0597d2dcc7859a60f5db0ec0bfecda  mpv-playkit-pre-2026.12.03-46e2a8c-windows-x64-vsdlssg.7z
 ```
 
-自上一版 `pre-2026.11.28-6c0570f` 之后：`mpv-playkit` 16 个提交（含上游 shaders 同步）、`k7sfunc` 11 个提交、
+自上一版 `pre-2026.11.28-6c0570f` 之后：`mpv-playkit` 16 个提交、`k7sfunc` 11 个提交、
 `vs-framegen` 90 个提交（0.2.2 → 0.3.0）+ 14 个提交（0.3.0 之后）、`mpv` fork 9 个提交。
 
 ## 本次更新
