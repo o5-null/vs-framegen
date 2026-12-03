@@ -14,8 +14,9 @@
   （Vulkan，`3fd97a0`，单次拷贝回读）。两者共用一个 `anr\` 引擎包，`multi` 2–6。
 - 多帧批处理按官方形状修正槽位时序（`07622bd`），`mvecScale=1,1` 与
   `FG_SESSION_RESET_ON_HOLD`（`3f3e843`）。
-- **引擎包不随附件分发**：上游包里没有 LICENSE/NOTICE。把 ANR 包自备到 `vs-plugins\anr\`
-  （`nr_fg.ini` 必须在该目录，或由 `proxy_dir` / `VANR_PROXY_DIR` 指定）；只有 DLL 时插件报错。
+- **引擎包随附件分发**：`vs-plugins\anr\`，与 `vanr.dll` / `vanrvk.dll` 同级；`nr_fg.ini`
+  必须在该目录，或由 `proxy_dir` / `VANR_PROXY_DIR` 指定。上游包未附 LICENSE/NOTICE，
+  分发与再分发请自行确认授权；只有 DLL 时插件仍会报错退出。
 
 ### VFG（`core.vvfg`）：8× 与单 context
 
@@ -66,10 +67,11 @@
   一次产出七个 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk` / `sront`），
   `sront.dll` 是 SR 对照构建，不发布。
 - DLL 时间戳 2026-12-03 16:56:52–16:57:51，晚于最后一次源码提交，确认打进去的是 HEAD 源码。
-- 打包脚本 `work\pack-0.3.0.ps1`：取六个 DLL + 四棵引擎（`dlss45` / `xessfg` / `vfg` / `fsr4`），
-  剔除 `*.log` 与 `fsr4\shader_cache`，`anr\` 与 `sront.dll` 不入包，`tar -a` 压成 `vs-plugins\`。
-- 资产 `work\vs-framegen-0.3.0.zip`：**351,424,616 B**，
-  `sha256 8d1e0d89f59a66083d6835c433e0a092155acf92b3388b605c219dae03ef357e`。
+- 打包脚本 `work\pack-0.3.0.ps1`：取六个 DLL + 五棵引擎（`dlss45` / `xessfg` / `vfg` / `fsr4` /
+  `anr`），剔除 `*.log`（含 `anr\nr_fg-*.log`）与 `fsr4\shader_cache`，`sront.dll` 不入包，
+  `tar -a` 压成 `vs-plugins\`。
+- 资产 `work\vs-framegen-0.3.0.zip`：**356,024,506 B**，
+  `sha256 6ca4b6eee74ea79823d2a7e0de78c37d6ef6ca51a2a3f88bf4fdb72d7648a47b`。
 
 ## 验证（本机，RTX 3080 10GB）
 
@@ -93,16 +95,18 @@
    VFG 8×、ANR 双后端与原生滤镜异步桥可用。
 2. **HDR 直通**：ABI 5 的 PQ/HLG 只做了代码检查，没有用 HDR 片源做目视对比。
 3. **性能数字未复测**：VFG 8× 与 ANR 的吞吐沿用各自提交时的实测；本轮只确认正确出帧。
-4. **ANR 引擎包**：附件不含 `anr\`，本机验证用的是自备包；用户侧缺包时的报错路径未在本轮复测。
+4. **ANR 引擎包**：本轮验证用的是 `vs-dlssg\bin\anr`；包已随附件提供，但用户侧缺包时的报错路径
+   未单独复测。
 
 ## 发行
 
-- tag `v0.3.0` 指向本记录所在的 commit；release
+- tag `v0.3.0` 指向 `0d549d9`；release
   <https://github.com/o5-null/vs-framegen/releases/tag/v0.3.0>，附件
-  `vs-framegen-0.3.0.zip`：**351,424,616 B**，
-  `sha256 8d1e0d89f59a66083d6835c433e0a092155acf92b3388b605c219dae03ef357e`
-  （GitHub 侧资产 digest 与本地一致）。
-- 发行时的 tag 指向 `0d549d9`；本条记录随后单独提交，所以 main 会在 tag 之后多一个 docs 提交。
+  `vs-framegen-0.3.0.zip`：**356,024,506 B**，
+  `sha256 6ca4b6eee74ea79823d2a7e0de78c37d6ef6ca51a2a3f88bf4fdb72d7648a47b`
+  （附件已按“包含 ANR”的决定重打，GitHub 侧 digest 以重传后为准）。
+- 发行时的 tag 指向 `0d549d9`；本条 ANR 补充记录随后单独提交，所以 main 会在 tag 之后多一个
+  docs 提交，tag 不移动。
 - release 正文草稿在 `work\release-0.3.0.md`；安装与目录布局见
   <https://github.com/o5-null/vs-framegen/blob/main/docs/install.md>。
 - 下游（不在本仓库）：`mpv-playkit` 的 `sources.lock.json` 升到 0.3.0 与新 sha256，
@@ -112,6 +116,7 @@
 
 - PowerShell 里 `vspipe … 2> file` 之后 `$LASTEXITCODE` 会读到 -1，而 `cmd /c` 的 `%errorlevel%`
   是 0；判断退出码要用 `cmd /c`，否则会把成功的 run 当成失败。
-- ANR 包没有许可证，打包脚本必须显式列出引擎目录，不能“把 bin 下所有目录都带上”。
+- ANR 包上游没有 LICENSE/NOTICE；是否随包分发由发行者决定，打包脚本仍要显式列出引擎目录，
+  不能“把 bin 下所有目录都带上”。
 - 桥的唤醒回调需要在 `close` 里先摘掉再停 dispatch；否则 `abandoned` 的 Bridge 故意泄漏时，
   回调仍可能在滤镜销毁后触发。

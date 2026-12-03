@@ -88,17 +88,17 @@ K7 的 `MEMC_*.vpy` 为了兼容会先试 `vs-plugins\bin\<引擎>` 再试同级
 
 | 文件 | 内容 |
 |---|---|
-| `vs-framegen-<版本>.zip` | 六个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk`）+ 四个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4`），都在 `vs-plugins\` 下、与 DLL 同级 |
+| `vs-framegen-<版本>.zip` | 六个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk`）+ 五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），都在 `vs-plugins\` 下、与 DLL 同级 |
 
 每个 release 正文里附 sha256。覆盖安装会保留你自己的 `portable_config`，只动 `vs-plugins\`。
 
 `vvfg` / `vfsr4` 的引擎包是 NVIDIA Video Effects 与 AMD FidelityFX 的原厂二进制（体积大，`vfg` 约
 200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。
 
-ANR（`vanr` / `vanrvk`）的引擎包上游没有 LICENSE/NOTICE，**不随附件分发**：把 Apex Neural
-Rendering FG 包自备到 `vs-plugins\anr\`（`nr_fg.ini` 必须在该目录，或通过 `proxy_dir` /
-`VANR_PROXY_DIR` 指定），插件才会加载；只有 DLL、没有 `anr\` 时该插件会报错退出。`vanr`
-走 D3D12，`vanrvk` 走 Vulkan，两者用同一个 `anr\` 包。
+ANR（`vanr` / `vanrvk`）的引擎包随附件放在 `vs-plugins\anr\`（`nr_fg.ini` 必须在该目录，
+或通过 `proxy_dir` / `VANR_PROXY_DIR` 指定），插件才会加载；只有 DLL、没有 `anr\` 时该插件会
+报错退出。`vanr` 走 D3D12，`vanrvk` 走 Vulkan，两者用同一个 `anr\` 包。上游包未附
+LICENSE/NOTICE，分发与再分发请自行确认授权。
 
 ## 4. 参数
 
@@ -153,7 +153,7 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | `core.vxessfg.FrameGen` | Intel XeSS-FG（model 15） | 2–4× | 无硬件锁定，走同一套代理 |
 | `core.vvfg.FrameGen` | NVIDIA Video Frame Generation | 2–8× | NVIDIA Video Effects 运行库（不随本仓库分发） |
 | `core.vfsr4.FrameGen` | AMD FSR 4 | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库分发） |
-| `core.vanr.FrameGen` | Apex Neural Rendering（D3D12） | 2–6× | 自备 `anr\` 引擎包；无许可证，不随附件分发 |
+| `core.vanr.FrameGen` | Apex Neural Rendering（D3D12） | 2–6× | 引擎包 `anr\` 随附件提供（上游未附 LICENSE/NOTICE） |
 | `core.vanrvk.FrameGen` | Apex Neural Rendering（Vulkan） | 2–6× | 同上，用同一个 `anr\` 包 |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
