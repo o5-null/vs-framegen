@@ -78,6 +78,9 @@ Sintel 14s）：`[vanr] frame` 313 行、约 720 输出帧，`avg 8.79ms / p50 2
    （`build.bat` 已能编 vanr/vanrvk），再更新 mpv-playkit 的
    `sources.lock.json` 与 `engine-framegen`/`vs-framegen-dlls` 的 provides。
    本次不 push，故发行留给发布者。
+   **已解决（2026-12-03）**：`mpv-playkit` 已把 `sources.lock.json` 三处升到 0.3.0，
+   两个档位包加入 `vs-plugins/anr` 与 `vanr.dll`/`vanrvk.dll`；k7sfunc pin 到
+   `1.9.0+pre.14`，标准 `build pack` 与 `smoke` 通过。
 2. **许可**：ANR 引擎包无 LICENSE/NOTICE。当时决定插件不打包、不镜像，只支持用户自备；
    发行时改为随 0.3.0 附件分发（见 `docs/install.md`），授权由发行者确认。
 3. ANR 没有原生滤镜桥（`build.bat` 的 vanr 源列表不含 `bridge.cpp`），只能走 VS 预设。
