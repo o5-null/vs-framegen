@@ -1,18 +1,18 @@
-# mpv-playkit pre 2026.12.03 (f1d6b29)
+# mpv-playkit pre 2026.12.03 (46e2a8c)
 
 Windows x64 预构建包，解压即用。两个包内容互斥，**任选其一**，不要覆盖叠加：
 
-| 包 | 体积（本地 zip） | 内容 |
+| 包 | 体积 | 内容 |
 | --- | --- | --- |
-| `...-windows-x64-vs-aji.zip` | 796.4 MB | 默认档全集 + aji（AnimeJaNai libaji）补帧 / 超分 / 时序引擎与模型 |
-| `...-windows-x64-vsdlssg.zip` | 612.5 MB | DLSS-G / XeSS-FG / VFG / FSR4 / ANR 五种 GPU 帧生成引擎 |
+| `...-windows-x64-vs-aji.7z` | 472.2 MB | 默认档全集 + aji（AnimeJaNai libaji）补帧 / 超分 / 时序引擎与模型 |
+| `...-windows-x64-vsdlssg.7z` | 377.6 MB | DLSS-G / XeSS-FG / VFG / FSR4 / ANR 五种 GPU 帧生成引擎 |
 
 ```
-87e96929ccc5e16941b819365108bd499307ea04937ceb8f5d55146c58cb650a  mpv-playkit-pre-2026.12.03-localmpv2-windows-x64-vs-aji.zip
-312015f64e4d813fe97e225eab282fadc5f3d2f199b8c06fa22df4337cd8850f  mpv-playkit-pre-2026.12.03-localmpv2-windows-x64-vsdlssg.zip
+bac24506b6f2eaa459a44e2313aa868d71d514b3b9f69ba0f9991dde4c67afa3  mpv-playkit-pre-2026.12.03-46e2a8c-windows-x64-vs-aji.7z
+a93246f6e4b3bd5dea2c7801140c3dc39e0597d2dcc7859a60f5db0ec0bfecda  mpv-playkit-pre-2026.12.03-46e2a8c-windows-x64-vsdlssg.7z
 ```
 
-自上一版 `pre-2026.11.28-6c0570f` 之后：`mpv-playkit` 11 个提交、`k7sfunc` 11 个提交、
+自上一版 `pre-2026.11.28-6c0570f` 之后：`mpv-playkit` 16 个提交（含上游 shaders 同步）、`k7sfunc` 11 个提交、
 `vs-framegen` 90 个提交（0.2.2 → 0.3.0）+ 14 个提交（0.3.0 之后）、`mpv` fork 9 个提交。
 
 ## 本次更新
@@ -53,8 +53,8 @@ Windows x64 预构建包，解压即用。两个包内容互斥，**任选其一
 
 ---
 
-本包由本地 `mpv-playkit f1d6b29` / `k7sfunc 01db7f1 (1.9.0+pre.14)` /
-`vs-framegen 0.3.0 + 本地 HDR 构建` / `mpv d916710` 构建；`k7sfunc` 已推送，
-`mpv-playkit` 与 `mpv-src` 的提交尚未推送，release tag 需指向推送后的提交。
+本包由 `mpv-playkit 46e2a8c` / `k7sfunc 01db7f1 (1.9.0+pre.14)` /
+`vs-framegen 0.3.0 + 本地 HDR 构建` / `mpv d916710` 构建；`mpv-playkit`、`k7sfunc` 已推送，
+`mpv-src` 的提交尚未推送；release tag 指向 `46e2a8c`。
 
 关联 issue：`#8 修复 HDR 工作异常` 已关闭。
