@@ -1,6 +1,7 @@
 # ANR 预设接入 & 原生滤镜改倍率不重建（2026-12-03）
 
-两条需求的实现与验证记录。改动分三个本地提交，**未 push**：
+两条需求的实现与验证记录。改动分三个提交；`k7sfunc` 已于 2026-12-03 推送，
+`mpv-playkit` 与 wiki 的提交仍未 push：
 
 | 仓库 | 提交 | 内容 |
 | --- | --- | --- |
@@ -77,7 +78,7 @@ Sintel 14s）：`[vanr] frame` 313 行、约 720 输出帧，`avg 8.79ms / p50 2
    没有 `vs-plugins/anr`**。因此正式包要真正能跑 ANR，需要一次 0.3.0 发行
    （`build.bat` 已能编 vanr/vanrvk），再更新 mpv-playkit 的
    `sources.lock.json` 与 `engine-framegen`/`vs-framegen-dlls` 的 provides。
-   本次不 push，故发行留给发布者。
+   当时未 push，发行留给发布者。
    **已解决（2026-12-03）**：`mpv-playkit` 已把 `sources.lock.json` 三处升到 0.3.0，
    两个档位包加入 `vs-plugins/anr` 与 `vanr.dll`/`vanrvk.dll`；k7sfunc pin 到
    `1.9.0+pre.14`，标准 `build pack` 与 `smoke` 通过。
