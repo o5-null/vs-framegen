@@ -103,17 +103,18 @@ vvfg 基本等于码值算术中点；vdlssg 更靠近前一帧（自身运动/�
 | 路径 | 改动 | 结果 |
 | --- | --- | --- |
 | VS 插件 DLSS（`vdlssg`/`vxessfg`） | `ColorFormat` 增加 `transfer/primaries`；`applySourceColor` 读取 `_Transfer/_Primaries`；`yuvRowToRgb()` 在 YUV→RGB 后做 PQ/HLG EOTF，`YuvRowWriter` 在 RGB→YUV 前做逆变换；CPU/GPU 上传与回读（`yuvRowToRgb`、`kYuvToRgbShader`、紧凑 `kYuv420Shader`）同步 | 合成 100→1000 nit：生成帧 611.6（旧 605.7，码值中点 616，线性光中点 666）；真实静态 HDR10：生成帧 283.9（源 283.4） |
+| VS 插件 DLSS RGB10 实验（`VDLSSG_HDR_RGB10=1`） | DLSS 颜色纹理改为 `R10G10B10A2_UNORM`，上传前把线性光重新编码成 PQ 码值，回读不再二次编码；`opt.colorBuffersHDR=true` | 真实静态 283.4（源 283.4，正确）；合成 605.6（PQ 码值域，等同旧行为）。官方格式一致，但引擎在码值域插值，不优于 FP16 线性 611.6；`enableYuv420` 只接受 RGBA16F，RGB10 走 CPU 回读，较慢 |
 | VS 插件 VFG（`vvfg`） | 保持码值域，不做线性化/反变换（`vfg_session` 显式传 `transfer=2`） | 真实静态 HDR10 生成帧 283.5（源 283.4，正确）；合成片仍为码值中点 624.7。**VFG 引擎不接受本桥的线性输入**：线性输入+反变换会掉到 205，线性输入不反变换掉到 64.8，PQ 输入+反变换升到 806；因此不能在 VFG 侧做线性光，需引擎提供线性模式或保持现状 |
 | 原生 DLSS 桥 | `bridge_pipeline::colorOf()` 补 `transfer/primaries`；`d3d12_ctx` 的 `kYuvToRgbShader` 解码、`kRgbToYuv420Shader` 与紧凑 `kYuv420Shader(8)` 编码，`ShareParams`/`YuvParams` 增加 `transfer` | 与 VS 插件共用桥实现，待 mpv 原生滤镜实测 |
-| mpv `vf_vapoursynth` | 输出 `_Matrix/_Transfer/_Primaries`，DV 时加 `_DolbyVision` | 插件据此识别 PQ/HLG；DV 检测已具备，但尚未做 DV 旁路 |
+| mpv `vf_vapoursynth` + VS/原生旁路 | 输出 `_Matrix/_Transfer/_Primaries`，DV 时加 `_DolbyVision`；VS `fg_filter` 检测后保留源帧并标 `FB_SUPPRESSED`；原生 `vf_playkit` 检测 `PL_COLOR_SYSTEM_DOLBYVISION`/`dovi` 后 `pk_enter_bypass` | 插件据此识别 PQ/HLG；DV 输入不再送引擎，保留源帧（实测 `fallback=2`、亮度 509 不变） |
 
 关键限制：
 
-1. **杜比视界**：`_DolbyVision` 已下发，但插件目前仍按 YCbCr 处理 IPTPQc2；原生生成帧也没有 `dovi`/HDR10+ side data。DV 应旁路（不补帧/复制源帧），或至少只对 P8.1 的 HDR10 基础层按 PQ 处理。本次未启用 DV 补帧。
+1. **杜比视界**：已旁路。VS `fg_filter` 检测 `_DolbyVision` 后复制前一源帧并标 `FB_SUPPRESSED`；原生 `vf_playkit` 检测 `PL_COLOR_SYSTEM_DOLBYVISION`/`dovi` 后进入 `pk_enter_bypass`。不做 IPTPQc2 重建，也不生成 DV 帧；P8.1 若想去掉旁路，需要只取 HDR10 基础层并按 PQ 补帧。
 2. **HDR10+ 动态元数据**：mpv 把它放在 `params.color.hdr`；生成帧复制的是相邻源帧的元数据，不是插值后的值。当前未改；HDR10 静态元数据在容器里，不经 VapourSynth。
 3. **4:2:0 色度**：线性化在 YUV→RGB（色度已双线性上采样）之后；回写时色度按 2×2 块平均的是“编码后的 PQ 码值”，与编码器 box filter 一致，但不是严格的“线性域平均后再编码”。影响小于亮度，暂不展开。
 4. **VFG**：`vfg_bridge_gpu` 的 D3D11 VP 仍只做 YUV↔RGB（PQ/G22），没有线性光；与 VS 插件 VFG 的结论一致。
-5. **DLSS 官方 HDR 建议** 是 UINT10/RGB10 + HDR10/BT.2100，不支持 FP16/scRGB；本桥 VS DLSS 仍用 RGBA16F（精度足够），原生桥输出 YUV/紧凑路径也不涉及 FP16 输出。
+5. **DLSS 官方 HDR 建议** 是 UINT10/RGB10 + HDR10/BT.2100，不支持 FP16/scRGB。本桥用 `VDLSSG_HDR_RGB10=1` 做过对照：RGB10 缓冲区按官方约定装 PQ 码值，真实静态 283.4 正确，合成 100→1000 nit 为 605.6（码值域插值）；FP16 路径先解到线性光，合成 611.6，静态 283.9 也正确。RGB10 更符合官方格式，但插值质量不优于 FP16；且 `Gpu::enableYuv420` 只接受 RGBA16F，RGB10 会退回 CPU 回读，较慢。默认仍保持 FP16。
 
 ## 复现
 

@@ -453,6 +453,20 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   PairFrames pair;
   if (!fetchPair(vsapi, data, srcA, frameCtx, pair)) return nullptr;
 
+  // Dolby Vision needs the RPU/enhancement layer to be reconstructed and tone mapped by the
+  // renderer. This filter only has the base YUV planes, so interpolating would produce frames that
+  // look wrong (and, for P5, treats IPTPQc2 samples as ordinary YCbCr). Keep the real source frame
+  // and let the normal playback path handle DV metadata.
+  const fg::ColorFormat format = fg::applySourceColor(vsapi, pair.a, data->format);
+  if (format.dolbyVision) {
+    resetHistoryOnHold(data);
+    VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "dolby-vision");
+    releasePair(vsapi, pair);
+    if (!held) return nullptr;
+    fg::markFrame(held, vsapi, 1, FB_SUPPRESSED, 0, slot);
+    return held;
+  }
+
   // The frame the engine generates is the size its session runs at. With sr_order 0 that is the
   // target (the session was built at it), and the source frames handed in are upscaled inside the
   // pass; with sr_order 1 it is the clip size and the picture is upscaled afterwards.
@@ -525,8 +539,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   buildViews(vsapi, pair, out, prev, cur, sink, prevMv, curMv);
 
   // The colour encoding is a frame property: take it from the source frame so a YUV clip converts
-  // with the same matrix, range and chroma siting its producer declared.
-  const fg::ColorFormat format = fg::applySourceColor(vsapi, pair.a, data->format);
+  // with the same matrix, range and chroma siting its producer declared. (format was resolved above,
+  // before the Dolby Vision bypass.)
 
   GenerateResult result{};
   std::string error;

@@ -65,7 +65,11 @@ constexpr unsigned kNgxProjectId = 102100511;
 // (logged as xefg_feature_refused); 10 bits per channel keeps the float pipeline's precision far
 // better than RGBA8 would.
 DXGI_FORMAT colorFormatFor(Engine engine) {
-  return engine == Engine::Xess ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+  // Experimental: DLSS-G's HDR guidance is RGB10 + HDR10/BT.2100, not FP16. The env switch lets a
+  // test compare the two paths without changing the default that the existing pipeline validated.
+  const bool dlssRgb10 = engine == Engine::Dlss && std::getenv("VDLSSG_HDR_RGB10") != nullptr;
+  return (engine == Engine::Xess || dlssRgb10) ? DXGI_FORMAT_R10G10B10A2_UNORM
+                                               : DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
 // Float [0,1] -> 10-bit UNORM, round to nearest.
@@ -972,6 +976,11 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
   const YuvCoefficients co = yuvCoefficients(format.matrix);
   const bool hdr = transferIsHdr(format.transfer);
   const int transfer = format.transfer;
+  // The RGB10 HDR path follows the HDR10 convention: the buffer holds PQ/HLG code values, not
+  // linear light. `yuvRowToRgb` gives us linear RGB, so put the curve back before packing.
+  const bool rgb10Hdr =
+      tenBit && hdr && std::getenv("VDLSSG_HDR_RGB10") != nullptr;
+  const auto code = [&](float v) { return rgb10Hdr ? fromLinear(transfer, v) : v; };
   // yuvRowToRgb already decoded the curve; only RGBS arrives still encoded.
   const auto lin = [&](float v) { return (!yuv && hdr) ? toLinear(transfer, v) : v; };
   if (yuv && (srcWidth != width || srcHeight != height)) {
@@ -1004,7 +1013,7 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
       if (tenBit) {
         auto* dst = reinterpret_cast<uint32_t*>(base + size_t(y) * pitch);
         for (uint32_t x = 0; x < srcWidth; ++x)
-          dst[x] = packRgb10(lin(r[x]), lin(g[x]), lin(b[x]));
+          dst[x] = packRgb10(code(lin(r[x])), code(lin(g[x])), code(lin(b[x])));
         continue;
       }
       auto* dst = reinterpret_cast<uint16_t*>(base + size_t(y) * pitch);
@@ -1250,8 +1259,13 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
   // XeSS writes packed 10-bit colour, where the fused half path below does not apply. Keep the
   // row-buffer writer for that (rare) case; DLSS-G always lands in RGBA16F.
   if (tenBit) {
+    // RGB10 HDR: the engine's buffer is already PQ/HLG code, so do not apply the curve again.
+    fg::ColorFormat writerFormat = format;
+    if (tenBit && transferIsHdr(format.transfer) &&
+        std::getenv("VDLSSG_HDR_RGB10") != nullptr)
+      writerFormat.transfer = 2;
     YuvRowWriter writer;
-    writer.bind(out, format, int(width), int(height));
+    writer.bind(out, writerFormat, int(width), int(height));
     const int subH = format.subH;
     parallelRows(uint32_t(writer.chromaRows()), [&](uint32_t c0, uint32_t c1) {
       std::vector<float> rgb(size_t(width) * 3 * size_t(subH));
@@ -1916,6 +1930,10 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
   buildEvalOptions(opt, width, height, reset, camera, cameraAffine);
+  // The RGB10 HDR experiment uses the official HDR colour-buffer path. The default FP16 path keeps
+  // the flag off: it is scRGB-like linear light, and turning this on changes the runtime's program
+  // selection even though our pixel values are already linear.
+  if (std::getenv("VDLSSG_HDR_RGB10")) opt.colorBuffersHDR = true;
   // The engine's textures are width x height; the field may be coarser (a half-size estimator joins
   // in through uploadMotion). The runtime sizes these subrects from the textures themselves, so it
   // has to be told the field's extent or it falls back to the full render size and rejects it.

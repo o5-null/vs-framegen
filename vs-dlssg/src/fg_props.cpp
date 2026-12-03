@@ -117,8 +117,11 @@ void markFrame(VSFrame* frame, const VSAPI* vsapi, int generated, int fallback, 
 
 ColorFormat applySourceColor(const VSAPI* vsapi, const VSFrame* src, const ColorFormat& base) {
   ColorFormat format = base;
-  if (!format.isYuv()) return format;
+  // mpv/vf_vapoursynth marks Dolby Vision sources; the filter passes them through instead of
+  // guessing at IPTPQc2 or dropping the RPU/enhancement layer on generated frames.
   int64_t value = 0;
+  if (framePropInt(vsapi, src, "_DolbyVision", value)) format.dolbyVision = value != 0;
+  if (!format.isYuv()) return format;
   // mpv's vf_vapoursynth tags the matrix as _ColorSpace (libavcodec values, which are the same
   // H.273 numbers as _Matrix), so honour whichever the caller set.
   const bool haveMatrix = framePropInt(vsapi, src, "_Matrix", value);

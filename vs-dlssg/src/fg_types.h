@@ -82,6 +82,9 @@ struct ColorFormat {
   // in light instead of in code values. 2 (unspecified) keeps the old code-value behaviour.
   int transfer = 2;
   int primaries = 2;
+  // Dolby Vision cannot be interpolated safely here: the samples may be IPTPQc2 (P5) or carry an
+  // enhancement layer/RPU that the engine never sees. The filter passes such frames through.
+  bool dolbyVision = false;
   int bytesPerSample() const {
     if (space == ColorSpace::Rgb) return 4;
     return bits > 8 ? 2 : 1;  // VapourSynth stores anything wider than 8 bits in uint16
@@ -98,7 +101,7 @@ struct ColorFormat {
   bool matches(const ColorFormat& other) const {
     return sameLayout(other) && fullRange == other.fullRange && matrix == other.matrix &&
            chromaLocation == other.chromaLocation && transfer == other.transfer &&
-           primaries == other.primaries;
+           primaries == other.primaries && dolbyVision == other.dolbyVision;
   }
 };
 
