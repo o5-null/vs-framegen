@@ -6,6 +6,9 @@ timeline.js —— 也就是说 GUI 和导出的静态 HTML 是同一份渲染�
 数据通过 runJavaScript 送进页面（比 QWebChannel 每格一次往返轻得多），
 采样跑在 QThread 里，主线程只负责 UI。
 
+这个界面看的是**滤镜管线**：VS 脚本、VS 插件、原生滤镜（vf_playkit）的耗时与
+主线程等待，加上 GPU/显存/PCIe 这类外部指标；mpv 编解码只占一条泳道、只看耗时。
+
 用法：
   python tools/mpv_threadwatch/app/main.py
   python tools/mpv_threadwatch/app/main.py --pid 12345
@@ -31,25 +34,68 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+import lanes_model
+import metrics_gpu
+import metrics_rows
+import metrics_win
 import procs
 from sampler import Sampler, merge_anonymous
-from render_html import PAGE, TIMELINE_JS, slim
+from render_html import build_page
 from vgtrace import TracePipe
+
+
+# ---------------------------------------------------------------- 设置文件
+
+def settings_path():
+    """%APPDATA%\\mpv_threadwatch\\settings.json。
+
+    不放仓库/不放 exe 旁边：同一个工具会从不同目录启动，设置应该跟着人走。
+    """
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "mpv_threadwatch", "settings.json")
+
+
+def load_settings():
+    """读不到或读坏了都当空设置，不让一次坏文件把界面弄挂。"""
+    path = settings_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(obj):
+    """原子写：先写临时文件再 os.replace，崩溃时不会留下半个 JSON。"""
+    path = settings_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------- 采样线程
 
 class SamplerThread(QThread):
-    """跑 Sampler，把每一批新格子连同打点推给 UI 线程。"""
+    """跑 Sampler，把每一批新格子连同打点、指标推给 UI 线程。"""
 
-    meta = Signal(object)      # {pid, ticks_per_ns, interval_ms}
-    tick = Signal(object)      # {dt:[...], cores, samples, lanes:[...]}
-    traceRows = Signal(object)  # [{name,cat,count,median_ms,events:[[t,dur]]}]
-    mediaState = Signal(object)  # {pos, speed, pause, wall}，wall 是换算到采样横轴的 ms
+    meta = Signal(object)        # {pid, ticks_per_ns, interval_ms}
+    tick = Signal(object)        # {dt:[...], cores, samples, lanes:[...]}
+    traceRows = Signal(object)   # [{name,cat,group,label,count,median_ms,events}]
+    metricRows = Signal(object)  # [{name,cat,group,label,unit,track:[[t,v],...]}]
+    mediaState = Signal(object)  # {pos, speed, pause, wall, codec, fps, drop}
+    traceInfo = Signal(object)   # {connected, connections, pid, events, bad}，供状态栏提示
     failed = Signal(str)
 
     def __init__(self, pid, interval_ms=10.0, use_trace=True, max_lanes=28,
-                 tracer=None, media=None, parent=None):
+                 tracer=None, media=None, gpu=None, merge_parallel=False,
+                 parent=None):
         super().__init__(parent)
         self.pid = int(pid)
         self.interval_ms = float(interval_ms)
@@ -57,8 +103,12 @@ class SamplerThread(QThread):
         self.max_lanes = int(max_lanes)
         self.tracer = tracer          # 外部先建好（必须早于插件 init）
         self.media = media            # mpvipc.MpvIpc，可为 None（不看播放位置）
+        self.gpu = gpu                # metrics_gpu.DmonSampler，可为 None
+        self.merge_parallel = bool(merge_parallel)
         self._run = True
         self.sampler = None
+        self.proc_stats = None
+        self._metric_wall_ms = 0.0   # 上次发指标时的真实墙钟（ms）
 
     def stop(self):
         self._run = False
@@ -68,13 +118,20 @@ class SamplerThread(QThread):
         try:
             s = Sampler(self.pid, self.interval_ms).prepare()
             self.sampler = s
+            try:
+                self.proc_stats = metrics_win.ProcStats(self.pid)
+            except Exception:                    # noqa: BLE001
+                self.proc_stats = None
             self.meta.emit({
                 "pid": self.pid,
                 "ticks_per_ns": s.ticks_per_ns,
                 "interval_ms": self.interval_ms,
+                "gpu": self.gpu is not None,
+                "merge_parallel": self.merge_parallel,
             })
             sent = 0
             last_trace = 0.0
+            last_metric = 0.0
             last_media = 0.0
             while self._run:
                 t0 = time.perf_counter()
@@ -85,7 +142,10 @@ class SamplerThread(QThread):
                     sent = s.samples
                 if tracer is not None and t0 - last_trace > 0.2:
                     last_trace = t0
-                    self.traceRows.emit(self._trace(tracer, s.t_start_ns))
+                    self._emit_trace(tracer, s.t_start_ns)
+                if t0 - last_metric > 0.5:
+                    last_metric = t0
+                    self._emit_metrics(s)
                 if self.media is not None and t0 - last_media > 0.1:
                     last_media = t0
                     self._emit_media(s)
@@ -97,26 +157,30 @@ class SamplerThread(QThread):
             if s.samples > sent:
                 self.tick.emit(self._payload(s, sent))
             if tracer is not None:
-                self.traceRows.emit(self._trace(tracer, s.t_start_ns))
+                self._emit_trace(tracer, s.t_start_ns)
                 tracer.close()
         except Exception as e:                     # noqa: BLE001
             self.failed.emit(str(e))
         finally:
+            if self.proc_stats is not None:
+                try:
+                    self.proc_stats.close()
+                except Exception:                  # noqa: BLE001
+                    pass
             if self.sampler is not None:
                 self.sampler.close()
 
     def _payload(self, s, since):
         """只发 since 之后的格子。
 
-        与 CLI 一致：先合并无名线程，再看这一段里的占用率丢掉几乎不占 CPU 的
-        泳道 —— 否则实时视图会被一群 0.00s 的线程占满屏幕。
+        线程泳道在这个视角里是陪衬，但"主线程在等谁"要靠它，所以仍保留：
+        先合并无名线程，再看这一段里的占用率丢掉几乎不占 CPU 的泳道。
         """
         dt = s.dt_ms[since:] if since < len(s.dt_ms) else []
         if not dt:
             return None
         wall_all = sum(s.dt_ms) or 1.0
         lanes_full = merge_anonymous(s.lanes(), wall_all)
-        # 这一段里的实际占用，用于筛选
         seg_wall = sum(dt) or 1.0
         scored = []
         for l in lanes_full:
@@ -128,7 +192,6 @@ class SamplerThread(QThread):
             scored.append((b, l, seg_u))
         keep = [t for t in scored if t[0] >= seg_wall * 0.005]
         dropped = len(scored) - len(keep)
-        # 太多也只画前 MAX_LANES 条，剩下的不画（表格仍只有这些）
         keep.sort(key=lambda t: -t[0])
         keep = keep[:self.max_lanes]
         lanes = []
@@ -137,6 +200,7 @@ class SamplerThread(QThread):
                 "tid": l["tid"],
                 "name": l["name"],
                 "named": not l["name"].startswith("tid "),
+                "group": "thread",
                 "u": seg_u,
                 "s": l["state"][since:],
                 "w": l["wait"][since:],
@@ -154,6 +218,37 @@ class SamplerThread(QThread):
             "lanes": lanes,
             "dropped": dropped,
         }
+
+    def _emit_metrics(self, s):
+        """CPU/内存/进程 IO 与 GPU/显存/PCIe —— 全部是普通泳道。
+
+        两类数据频率不一样（进程指标逐格、dmon 逐秒），统一转成
+        「相对采样起点的毫秒 + 数值」的 track，前端画折线，不必与 dt 对齐。
+        """
+        rows = []
+        codec = self._codec_metric(s)
+        if codec is not None:
+            rows.append(codec)
+        wall_ms = self._wall_ms(s)
+        if self.proc_stats is not None:
+            # 采样实际间隔常远大于名义值（GIL/调度），按真实间隔算 CPU 占比，
+            # 否则 cpu 恒等于 0（或虚高 6 倍）
+            delta = wall_ms - self._metric_wall_ms
+            self._metric_wall_ms = wall_ms
+            try:
+                step = self.proc_stats.step(delta if delta > 0 else self.interval_ms)
+            except Exception:                    # noqa: BLE001
+                step = None
+            if step:
+                rows.extend(metrics_rows.proc_rows(step, wall_ms))
+        if self.gpu is not None:
+            try:
+                tracks = self.gpu.tracks()
+            except Exception:                    # noqa: BLE001
+                tracks = {}
+            rows.extend(metrics_rows.gpu_rows(tracks))
+        if rows:
+            self.metricRows.emit(rows)
 
     def _emit_media(self, s):
         """把 mpv 的播放位置换算到采样横轴上，前端才能定位。
@@ -175,24 +270,45 @@ class SamplerThread(QThread):
             "pause": bool(snap.get("pause")),
             "speed": snap.get("speed") or 1.0,
             "wall": wall_ms,
+            "codec": snap.get("codec"),
+            "fps": snap.get("fps"),
+            "drop": snap.get("dec_drop"),
+        })
+
+    def _emit_trace(self, tracer, epoch_ns):
+        summary = tracer.summary(epoch_ns=epoch_ns)
+        rows = lanes_model.build_trace(summary, merge_parallel=self.merge_parallel)
+        self.traceRows.emit(rows)
+        self.traceInfo.emit({
+            "connected": bool(summary.get("connected")),
+            "connections": int(summary.get("connections") or 0),
+            "pid": summary.get("pid"),
+            "events": len(summary.get("events") or []),
+            "bad": int(summary.get("bad_lines") or 0),
         })
 
     @staticmethod
-    def _trace(tracer, epoch_ns):
-        tr = tracer.summary(epoch_ns=epoch_ns)
-        rows = sorted((tr.get("lanes") or []),
-                      key=lambda g: (g["name"] != "cut", g["name"] != "dup", g["cat"], g["name"]))
-        return [{
-            "name": g["name"],
-            "cat": g["cat"],
-            "count": g["count"],
-            "median_ms": round(g["median_ms"], 3),
-            "instant": bool(g.get("instant")),
-            # cut/dup 这类瞬时事件把 args 带上，悬停和表里才能看到是哪一帧、凭什么判的
-            "events": [[round(e["t_ms"], 2), 0.0, e.get("args") or {}] if g.get("instant")
-                       else [round(e["t_ms"], 2), round(max(e["dur_ms"], 0.0), 3)]
-                       for e in g["events"]],
-        } for g in rows]
+    def _wall_ms(s):
+        """采样起点的真实毫秒数：dt 是实测每格耗时，不能用 samples*名义间隔。"""
+        return float(sum(s.dt_ms)) if s.dt_ms else 0.0
+
+    def _codec_metric(self, s):
+        """mpv 编解码只占一条泳道、只看耗时：以帧间隔（ms）表示，附 fps 与编码器名。
+
+        mpv 的 IPC 不暴露单帧解码耗时，所以这条泳道画的是"每帧的节拍"，真正
+        的解码负载看 metric 组里的 NVDEC %（来自 dmon）。丢帧数放 info 里。
+        """
+        if self.media is None:
+            return None
+        try:
+            snap = self.media.snapshot()
+        except Exception:                        # noqa: BLE001
+            return None
+        fps = snap.get("fps")
+        if not fps:
+            return None
+        return metrics_rows.codec_row(fps, snap.get("codec"),
+                                      snap.get("dec_drop"), self._wall_ms(s))
 
 
 # ---------------------------------------------------------------- 主窗口
@@ -205,10 +321,17 @@ class MainWindow(QMainWindow):
         self.thread = None
         self.child = None
         self.trace_cache = []
+        self.metric_cache = []
         self.pending_js = []
         self.page_ready = False
         self.tracer = None          # 命名管道服务端，整个窗口生命周期内只建一次
         self.media = None           # mpvipc 客户端（可选，看播放位置时才建）
+        self.gpu = None             # metrics_gpu.DmonSampler（nvidia-smi 可用才建）
+        self.settings = load_settings()   # 泳道顺序/合并/折叠等，落在 %APPDATA%
+        # 没有 mpv 在跑时慢速轮询：先开调试器等播放，比"先开 mpv 再开调试器"更顺手
+        self.auto_scan = QTimer(self)
+        self.auto_scan.setInterval(3000)
+        self.auto_scan.timeout.connect(self._refresh_procs)
 
         self.view = QWebEngineView(self)
         self.view.loadFinished.connect(self._on_load)
@@ -217,20 +340,48 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_dock()
         self._refresh_procs()
+        # 前端只在 setup 时置脏，这里定时把脏设置取回来写盘：runJavaScript 是单向的，
+        # 由 Python 拉比在 JS 里回调 Python 省掉一整套 WebChannel 协议。
+        self.settings_timer = QTimer(self)
+        self.settings_timer.setInterval(700)
+        self.settings_timer.timeout.connect(self._flush_settings)
+        self.settings_timer.start()
         if pid:
             self._select_pid(pid)
+
+    # ---- 设置持久化 ----
+
+    def _flush_settings(self):
+        """从页面取一次待写盘的设置。没有脏数据时 JS 返回 null。"""
+        if not self.page_ready:
+            return
+
+        def _got(value):
+            if not isinstance(value, str) or not value.strip():
+                return
+            try:
+                obj = json.loads(value)
+            except ValueError:
+                return
+            self.settings = obj
+            if not save_settings(obj):
+                self.statusBar().showMessage("设置写入失败：%s" % settings_path())
+
+        self.view.page().runJavaScript("Timeline.flushSettings && Timeline.flushSettings()",
+                                       _got)
 
     # ---- 界面 ----
 
     def _load_shell(self):
-        with open(TIMELINE_JS, encoding="utf-8") as f:
-            js = f.read()
         empty = {"pid": "?", "samples": 0, "interval_ms": 10, "dt": [],
                  "wall_ms": 0, "ticks_per_ns": 0, "cores": 0,
-                 "lanes": [], "trace": []}
-        html = (PAGE.replace("__TITLE__", "mpv threadwatch")
-                    .replace("__TIMELINE_JS__", js)
-                    .replace("__DATA__", json.dumps(empty)))
+                 "lanes": [], "trace": [], "metrics": [],
+                 "groups": list(lanes_model.DEFAULT_ORDER)}
+        # 桌面端把"设置落到 %APPDATA%"这条后端打开：TW_BRIDGE 让 persist 层不碰
+        # localStorage，改成写内存 + 置脏，由 Python 定时 flush 到磁盘。
+        prelude = ("window.TW_BRIDGE = true;\n"
+                   "window.TW_SETTINGS = %s;" % json.dumps(self.settings, ensure_ascii=False))
+        html = build_page("mpv threadwatch", empty, prelude=prelude)
         self.view.setHtml(html, QUrl("http://localhost/"))
 
     def _build_toolbar(self):
@@ -267,6 +418,13 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.spin_span)
 
         tb.addSeparator()
+        self.chk_merge = QAction("同类合并", self)
+        self.chk_merge.setCheckable(True)
+        self.chk_merge.setToolTip(
+            "同一类打点按并行度拆行：合并后有几条泳道，就说明同时有几路在处理")
+        self.chk_merge.toggled.connect(self._on_merge_toggled)
+        tb.addAction(self.chk_merge)
+
         tb.addWidget(QLabel(" 进度 "))
         self.combo_prog = QComboBox(self)
         # 两种进度：live 像 Chrome 录制面板一直往右滚；playback 跟着 mpv 的时间走
@@ -288,13 +446,14 @@ class MainWindow(QMainWindow):
         tb.addAction(act_json)
 
     def _build_dock(self):
-        """顶部一行：目标进程下拉 + 命令行启动。做成停靠在底部，省屏幕宽度。"""
+        """底部一行：目标进程下拉 + 命令行启动。"""
         box = QWidget(self)
         lay = QHBoxLayout(box)
         lay.setContentsMargins(8, 4, 8, 4)
-        lay.addWidget(QLabel("进程"))
+        lay.addWidget(QLabel("目标"))
         self.combo = QComboBox(box)
-        self.combo.setMinimumWidth(280)
+        self.combo.setMinimumWidth(340)
+        self.combo.setEditable(False)
         lay.addWidget(self.combo)
         btn_refresh = QPushButton("刷新", box)
         btn_refresh.clicked.connect(self._refresh_procs)
@@ -319,6 +478,28 @@ class MainWindow(QMainWindow):
 
     # ---- 数据 ----
 
+    def _on_merge_toggled(self, on):
+        """开关只管"怎么拆行"：改采样线程的标记，下一次推 trace 就按新规则重排。
+
+        JS 侧同步一份是为了刷新底部 meta 的提示文字，以及让导出的 HTML 记住。
+        """
+        on = bool(on)
+        self._js(f"Timeline.setMergeParallel({json.dumps(on)})")
+        th = self.thread
+        if th is not None:
+            th.merge_parallel = on
+        # 立刻重算一次，不用等下一个 0.2 s 周期
+        if th is not None and self.trace_cache is not None and self.tracer is not None:
+            try:
+                rows = lanes_model.build_trace(
+                    self.tracer.summary(getattr(getattr(th, "sampler", None),
+                                                "t_start_ns", None)),
+                    merge_parallel=on)
+                self.trace_cache = rows
+                self._js("Timeline.setTrace(%s)" % json.dumps(rows, ensure_ascii=False))
+            except Exception:                    # noqa: BLE001
+                pass
+
     def _js(self, code):
         if self.page_ready:
             self.view.page().runJavaScript(code)
@@ -327,24 +508,57 @@ class MainWindow(QMainWindow):
 
     def _on_load(self, ok):
         self.page_ready = bool(ok)
+        if self.page_ready and self.settings:
+            # prelude 里已经放了 TW_SETTINGS，这里再主动应用一次：即使 persist 层
+            # 只在 mount 时读一次，也不会因为时序丢掉上次的泳道顺序。
+            self.view.page().runJavaScript(
+                "Timeline.applySettings && Timeline.applySettings(%s)"
+                % json.dumps(self.settings, ensure_ascii=False))
         for code in self.pending_js:
             self.view.page().runJavaScript(code)
         self.pending_js.clear()
 
     def _refresh_procs(self):
+        """只列在跑的 mpv；保持当前选择，没得选就自动选那个正在播的。
+
+        别的进程选中了也没有管道可接，列表里混着只是噪音；标题取窗口文字，
+        这样多个 mpv 实例（不同片子/不同滤镜链）一眼能分开。
+        """
         cur = self.combo.currentData()
+        found = procs.list_mpv()
+        self.combo.blockSignals(True)
         self.combo.clear()
-        for p in procs.list_processes(min_threads=4):
-            self.combo.addItem(f"{p['name']}  ({p['pid']})  {p['threads']} 线程",
-                               p["pid"])
-        if cur is not None:
+        for p in found:
+            # 有标题才补 pid（标题本身能区分实例）；没标题时 label 已经是 mpv[pid N]
+            text = procs.label(p)
+            if p.get("title"):
+                text += "  ·  pid %d" % p["pid"]
+            self.combo.addItem(text, p["pid"])
+            self.combo.setItemData(self.combo.count() - 1,
+                                   "%d 线程  %s" % (p["threads"], p["name"] or "mpv.exe"),
+                                   Qt.ToolTipRole)
+        self.combo.blockSignals(False)
+
+        if cur is not None and self.combo.findData(int(cur)) >= 0:
             self._select_pid(cur)
+        elif self.combo.count():
+            # 默认选第一个：列表已按"有窗口 → 线程多"排过序，通常就是正在播的那个
+            self.combo.setCurrentIndex(0)
+        self._auto_scan_watch(found)
+
+    def _auto_scan_watch(self, found):
+        """一个 mpv 都没有时慢速轮询：先开调试器、后开播放也能自动接上。"""
+        if found:
+            if self.auto_scan.isActive():
+                self.auto_scan.stop()
+        elif not self.auto_scan.isActive():
+            self.auto_scan.start()
 
     def _select_pid(self, pid):
         i = self.combo.findData(int(pid))
         if i < 0:
-            # 列表里没有（刚启动/被过滤），插一条
-            self.combo.insertItem(0, f"pid {pid}", int(pid))
+            # 列表里没有（刚启动/还没枚举到），插一条；下一次刷新会被真实条目替换
+            self.combo.insertItem(0, procs.label({"pid": int(pid)}), int(pid))
             i = 0
         self.combo.setCurrentIndex(i)
 
@@ -363,6 +577,17 @@ class MainWindow(QMainWindow):
             except Exception as e:               # noqa: BLE001
                 self.statusBar().showMessage(f"打点管道启动失败：{e}")
         return self.tracer
+
+    def _ensure_gpu(self):
+        """按需起 nvidia-smi dmon 采样；没有 N 卡就静默跳过（metric 组只剩进程指标）。"""
+        if self.gpu is None and metrics_gpu.available():
+            try:
+                self.gpu = metrics_gpu.DmonSampler()
+                self.gpu.start()
+            except Exception as e:               # noqa: BLE001
+                self.gpu = None
+                self.statusBar().showMessage(f"GPU 采样不可用：{e}")
+        return self.gpu
 
     # ---- 播放进度 ----
 
@@ -417,20 +642,27 @@ class MainWindow(QMainWindow):
         if self.thread is not None:
             self.stop_sampling()
         self.trace_cache = []
+        self.metric_cache = []
         tracer = self._ensure_tracer()
-        media = self._ensure_media()
+        media = self._ensure_media()      # 编解码泳道也要它，不只在 playback 模式
+        gpu = self._ensure_gpu()
         # 清掉上一次采样（或上一次播放）留下的事件，否则时间轴起点对不上
         if tracer is not None:
             tracer.clear()
         self._js("Timeline.live({pid:%d})" % pid)
         self._js(f"Timeline.setSpan({self.spin_span.value() * 1000})")
         self._js(f"Timeline.setProgress({json.dumps(self._progress())})")
+        self._js(f"Timeline.setMergeParallel({json.dumps(self.chk_merge.isChecked())})")
         self.thread = SamplerThread(pid, self.spin_itv.value(), use_trace=True,
-                                    tracer=tracer, media=media, parent=self)
+                                    tracer=tracer, media=media, gpu=gpu,
+                                    merge_parallel=self.chk_merge.isChecked(),
+                                    parent=self)
         self.thread.meta.connect(self._on_meta)
         self.thread.tick.connect(self._on_tick)
         self.thread.traceRows.connect(self._on_trace)
+        self.thread.metricRows.connect(self._on_metrics)
         self.thread.mediaState.connect(self._on_media)
+        self.thread.traceInfo.connect(self._on_trace_info)
         self.thread.failed.connect(self._on_failed)
         self.thread.start()
         self.btn_start.setEnabled(False)
@@ -456,7 +688,7 @@ class MainWindow(QMainWindow):
         import shlex
         argv = shlex.split(cmd, posix=False)
         argv = [a.strip('"') for a in argv]
-        # 跟随播放位置需要 mpv 的 JSON IPC；没写就补上，否则这个模式用不了
+        # 跟随播放位置 + 编解码泳道都靠 mpv 的 JSON IPC；没写就补上
         try:
             import mpvipc
             pipe = mpvipc.DEFAULT_PIPE
@@ -464,24 +696,34 @@ class MainWindow(QMainWindow):
             pipe = None
         if pipe and not any(a.startswith("--input-ipc-server") for a in argv):
             argv.append(f"--input-ipc-server=\\\\.\\pipe\\{pipe}")
-        # 管道先于子进程建好：插件虽然会每 250 ms 惰性重连，但先建好仍最稳
+        # 打点管道与 nvidia-smi 都先于子进程建好：插件按 250 ms 惰性重连，先建最稳
         self._ensure_tracer()
+        self._ensure_gpu()
+        # 插件只在 VDLSSG_TRACE/PLAYKIT_TRACE 存在时才写打点；GUI 启动的子进程
+        # 继承不到用户 shell 里临时设的变量，所以这里显式补上。用户若已设成别的
+        # 值（例如 0/2），尊重原值不改写。
+        env = os.environ.copy()
+        for key in ("VDLSSG_TRACE", "PLAYKIT_TRACE"):
+            env.setdefault(key, "1")
         try:
-            self.child = subprocess.Popen(argv)
+            self.child = subprocess.Popen(argv, env=env)
         except OSError as e:
             QMessageBox.critical(self, "启动失败", str(e))
             return
         # 客户端可以立刻连：连不上会自己退避重试，mpv 起来后自然接上
-        if self._progress() == "playback":
-            self._ensure_media()
-        QTimer.singleShot(600, lambda: self._select_pid(self.child.pid))
+        self._ensure_media()
+        def _pick_child():
+            self._refresh_procs()
+            self._select_pid(self.child.pid)
+        QTimer.singleShot(600, _pick_child)
         QTimer.singleShot(700, self.start_sampling)
         self.statusBar().showMessage(f"已启动 pid {self.child.pid}")
 
     def _on_meta(self, m):
         self._js(f"Timeline.live({{pid:{m['pid']},interval_ms:{m['interval_ms']}}});"
                  f"Timeline.setSpan({self.spin_span.value() * 1000});"
-                 f"Timeline.setProgress({json.dumps(self._progress())})")
+                 f"Timeline.setProgress({json.dumps(self._progress())});"
+                 f"Timeline.setMergeParallel({json.dumps(bool(m.get('merge_parallel')))})")
         if self.trace_cache:
             self._js("Timeline.setTrace(%s)" % json.dumps(self.trace_cache,
                                                           ensure_ascii=False))
@@ -499,9 +741,28 @@ class MainWindow(QMainWindow):
         self._js("Timeline.setTrace(%s)" % json.dumps(rows, ensure_ascii=False,
                                                       separators=(",", ":")))
 
+    def _on_metrics(self, rows):
+        self.metric_cache = rows
+        self._js("Timeline.setMetrics(%s)" % json.dumps(rows, ensure_ascii=False,
+                                                        separators=(",", ":")))
+
     def _on_media(self, m):
         self._js("Timeline.setMedia(%s)" % json.dumps(m, ensure_ascii=False,
                                                       separators=(",", ":")))
+
+    def _on_trace_info(self, info):
+        """打点管道是否连上、收到多少事件——"没有 vsfg 泳道"时这是第一现场。"""
+        if not info.get("connected"):
+            self.statusBar().showMessage(
+                "打点管道未连接：请确认 mpv 由本窗口启动，或已设 VDLSSG_TRACE=1")
+            return
+        if not info.get("events"):
+            self.statusBar().showMessage(
+                "打点已连接，等待事件…（插件需带 mpv_threadwatch 打点版本）")
+            return
+        self.statusBar().showMessage(
+            "打点 %d 条  pid %s  坏行 %d" % (info.get("events") or 0,
+                                            info.get("pid"), info.get("bad") or 0))
 
     def _on_failed(self, msg):
         self.stop_sampling()
@@ -534,14 +795,15 @@ class MainWindow(QMainWindow):
             summary = json.loads(data) if data else {}
         except Exception:                        # noqa: BLE001
             summary = {}
-        with open(TIMELINE_JS, encoding="utf-8") as f:
-            js = f.read()
-        html = (PAGE.replace("__TITLE__", "mpv threadwatch")
-                    .replace("__TIMELINE_JS__", js)
-                    .replace("__DATA__", json.dumps(summary, ensure_ascii=False,
-                                                    separators=(",", ":"))))
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(html)
+            self.statusBar().showMessage("页面数据解析失败，导出为空视图")
+        try:
+            # 导出页是静态文件：设置走 localStorage，所以这里关掉桌面桥。
+            html = build_page("mpv threadwatch", summary)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(html)
+        except Exception as e:                   # noqa: BLE001
+            QMessageBox.warning(self, "保存失败", str(e))
+            return
         self.statusBar().showMessage(f"已保存 {path}")
 
     def export_json(self):
@@ -550,15 +812,38 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self.view.page().runJavaScript("JSON.stringify(Timeline.data())",
-                                       lambda d: open(path, "w", encoding="utf-8").write(d or "{}"))
+                                       lambda d: self._write_json(path, d))
+
+    def _write_json(self, path, data):
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(data or "{}")
+        except Exception as e:                   # noqa: BLE001
+            QMessageBox.warning(self, "保存失败", str(e))
+            return
+        self.statusBar().showMessage(f"已保存 {path}")
 
     # ---- 关闭 ----
 
     def closeEvent(self, e):
         self.stop_sampling()
-        if self.media is not None:
+        # 关窗前最后再拉一次设置：定时器 700 ms 的可能正好没跑到。
+        if self.settings_timer.isActive():
+            self.settings_timer.stop()
+        if self.auto_scan.isActive():
+            self.auto_scan.stop()
+        # 关窗前最后落一次盘：runJavaScript 是异步的、这里等不到回调，
+        # 所以直接写 self.settings（定时器已经把它更新到最近一次脏状态）。
+        try:
+            if self.settings:
+                save_settings(self.settings)
+        except Exception:                        # noqa: BLE001
+            pass
+        for obj, name in ((self.media, "media"), (self.gpu, "gpu")):
+            if obj is None:
+                continue
             try:
-                self.media.stop()
+                obj.stop()
             except Exception:                    # noqa: BLE001
                 pass
         if self.child is not None and self.child.poll() is None:

@@ -1,15 +1,16 @@
 """
-mpv 的 JSON IPC 客户端：读播放位置，让时间线可以按"媒体时间"走。
+mpv 的 JSON IPC 客户端：读播放位置与编解码状态。
 
 为什么需要它：
   采样器的横轴是墙钟毫秒（QPC），而"跟随播放进度"要的是视频时间。两者在
   不暂停、不变速时是线性的，但一 seek 就整体跳一下，所以必须真的从 mpv 取
   time-pos，再把它和取到它的那一刻的墙钟配成对，前端做分段线性映射。
 
-协议很朴素：一行一个 JSON，命令 {"command":[...]}，事件 {"event":...}。
-先 observe_property 订阅 time-pos / pause / speed / duration / path，之后 mpv
-自己会推送变化，轮询都省了。
+  另外，mpv 编解码在新版时间线里只占**一条泳道、只显示耗时**，所以顺带订阅
+  了 video-params 的帧率与 decoder-frame-drop-count：解码耗时由帧间隔反推，
+  丢帧率用来解释"跑到后面越来越慢"这种症状。
 
+协议很朴素：一行一个 JSON，命令 {"command":[...]}，事件 {"event":...}。
 Windows 上 --input-ipc-server 是一个命名管道，Python 可以直接当文件打开。
 mpv 没起来或已退出时连接会失败，所以这里是"惰性重连"，和插件侧同一个思路。
 """
@@ -20,6 +21,25 @@ import threading
 import time
 
 DEFAULT_PIPE = "mpv-threadwatch-ipc"   # 注意不能叫 mpv-threadwatch：那是打点管道的名字
+
+# observe_property 的 id -> 内部键。id 一旦分配就不要改动，否则会串。
+# 后三项是给"编解码单泳道"用的：mpv 不暴露单帧解码耗时，所以取帧率换算的
+# 帧间隔，加上编码器名与丢帧数，作为解释性的注脚。
+OBSERVED = {
+    1: "time-pos",
+    2: "pause",
+    3: "speed",
+    4: "duration",
+    5: "path",
+    6: "container-fps",
+    7: "decoder-frame-drop-count",
+    8: "video-codec",
+}
+KEY_OF = {"time-pos": "pos", "pause": "pause", "speed": "speed",
+          "duration": "duration", "path": "path",
+          "container-fps": "fps",
+          "decoder-frame-drop-count": "dec_drop",
+          "video-codec": "codec"}
 
 
 def pipe_path(name):
@@ -47,6 +67,9 @@ class MpvIpc(threading.Thread):
             "speed": None,
             "duration": None,
             "path": None,
+            "dec_drop": None,       # decoder-frame-drop-count
+            "codec": None,          # video-codec，如 "h264 (Hardware Decoding)"
+            "fps": None,            # container-fps
             "connected": False,
             "since": None,      # 最后一次收到数据的时间（perf_counter）
         }
@@ -102,9 +125,9 @@ class MpvIpc(threading.Thread):
         with self._lock:
             self._fh = fh
             self._state["connected"] = True
-        for i, prop in enumerate(("time-pos", "pause", "speed", "duration", "path"), 1):
+        for idx, prop in OBSERVED.items():
             try:
-                fh.write((json.dumps({"command": ["observe_property", i, prop]})
+                fh.write((json.dumps({"command": ["observe_property", idx, prop]})
                           + "\n").encode("utf-8"))
             except OSError:
                 return None
@@ -131,8 +154,7 @@ class MpvIpc(threading.Thread):
     def _apply(self, msg):
         name = msg.get("name")
         if "data" in msg and name:
-            key = {"time-pos": "pos", "pause": "pause", "speed": "speed",
-                   "duration": "duration", "path": "path"}.get(name)
+            key = KEY_OF.get(name)
             if key is None:
                 return
             with self._lock:

@@ -1,9 +1,9 @@
 """
 生成可交互的线程时间线 HTML（单个文件，无外部依赖，直接双击打开）。
 
-渲染逻辑在 timeline.js（与桌面 GUI 共用同一份），这里只负责把它的源码
-内联进页面、再把数据序列化进 DATA。这样静态导出和 GUI 实时视图的画法
-不会漂移。
+渲染逻辑在 web/ 下的分模块源码里（按 MANIFEST 顺序拼接，与桌面 GUI 共用同一
+份），这里只负责把拼好的源码内联进页面、再把数据序列化进 DATA。这样静态导出
+和 GUI 实时视图的画法不会漂移。
 
 观感对齐 Chrome DevTools 性能面板：
   - 每条线程一条泳道，横向是时间，泳道高度 = 该刻 CPU 占用率
@@ -16,9 +16,30 @@
 import json
 import html as htmllib
 import os
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TIMELINE_JS = os.path.join(HERE, "timeline.js")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+
+def timeline_source():
+    """渲染器源码：web/ 下的模块按 MANIFEST 拼成一份。
+
+    用按路径加载而不是 `from web import ...`：避免和别的同名包撞。拼不出来就
+    直接抛，不做静默降级 —— 降级会让导出页悄悄用另一份代码，画法就可能漂移。
+    """
+    path = os.path.join(HERE, "web", "inline.py")
+    if not os.path.exists(path):
+        raise RuntimeError("找不到 %s：渲染器模块缺失" % path)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mpvtw_web_inline", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    src = mod.scripts()
+    if not src.strip():
+        raise RuntimeError("web/MANIFEST 没有可拼接的模块")
+    return src
 
 PAGE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -35,8 +56,9 @@ PAGE = """<!DOCTYPE html>
   header{padding:10px 14px;border-bottom:1px solid var(--grid);
          display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
   h1{font-size:14px;margin:0;font-weight:600}
-  .meta{color:#8a8a8a;font-size:12px}
-  .legend{display:flex;gap:12px;font-size:12px;color:#a8a8a8;margin-left:auto}
+  .meta{color:#8a8a8a;font-size:12px;min-width:0;overflow-wrap:anywhere}
+  .legend{display:flex;gap:12px;font-size:12px;color:#a8a8a8;margin-left:auto;
+          flex-wrap:wrap;justify-content:flex-end;row-gap:4px;max-width:100%}
   .sw{display:inline-block;width:11px;height:11px;border-radius:2px;
       vertical-align:-1px;margin-right:5px}
   #wrap{position:relative}
@@ -73,6 +95,9 @@ PAGE = """<!DOCTYPE html>
 <div id="hint">滚轮缩放时间轴 · 拖动平移 · 双击跟随最新 · 悬停看该刻详情（切镜/去重标记在泳道上方的标记带里）</div>
 <table id="tbl"></table>
 <script>
+__PRELUDE__
+</script>
+<script>
 __TIMELINE_JS__
 </script>
 <script>
@@ -84,8 +109,30 @@ Timeline.mount(DATA);
 """
 
 
-def slim(summary, min_share=0.002):
-    """把采样器 summary 裁成画图需要的字段。"""
+def build_page(title, data, prelude="window.TW_BRIDGE = false;", js=None):
+    """把模板、渲染器与数据拼成一页自包含 HTML。
+
+    GUI 空视图 / GUI 导出 / CLI 导出 / 开发预览都走这里：以前每处各写一遍
+    PAGE.replace 的四连替换，漏一个占位符就会让页面静默缺功能。
+    """
+    if js is None:
+        js = timeline_source()
+    return (PAGE
+            .replace("__TITLE__", htmllib.escape(str(title)))
+            .replace("__PRELUDE__", prelude)
+            .replace("__TIMELINE_JS__", js)
+            .replace("__DATA__", json.dumps(data, ensure_ascii=False,
+                                            separators=(",", ":"))))
+
+
+def slim(summary, min_share=0.002, merge_parallel=False):
+    """把采样器 summary 裁成画图需要的字段。
+
+    打点行统一走 lanes_model.build_trace，所以静态导出与 GUI 实时视图的
+    分组/排序/合并规则完全一致。
+    """
+    import lanes_model
+
     lanes = [l for l in summary["lanes"]
              if l["total_busy_ms"] > summary["wall_ms"] * min_share]
     if not lanes:
@@ -98,9 +145,11 @@ def slim(summary, min_share=0.002):
         "wall_ms": summary["wall_ms"],
         "ticks_per_ns": summary["ticks_per_ns"],
         "cores": summary["cores"],
+        "groups": list(lanes_model.DEFAULT_ORDER),
         "lanes": [{
             "tid": l["tid"],
             "name": l["name"],
+            "group": "thread",
             "total_busy_ms": round(l["total_busy_ms"], 3),
             "total_ctx": l["total_ctx"],
             "util": [round(x, 4) for x in l["util"]],
@@ -112,33 +161,16 @@ def slim(summary, min_share=0.002):
             "wait_profile": {k: round(v, 4) for k, v in
                              (l.get("wait_profile") or {}).items()},
         } for l in lanes],
+        "trace": lanes_model.build_trace(summary.get("trace") or {},
+                                         merge_parallel=merge_parallel),
+        "metrics": summary.get("metrics") or [],
     }
-    tr = summary.get("trace") or {}
-    rows = sorted((tr.get("lanes") or []),
-                  key=lambda g: (g["name"] != "cut", g["name"] != "dup", g["cat"], g["name"]))
-    out["trace"] = [{
-        "name": g["name"],
-        "cat": g["cat"],
-        "count": g["count"],
-        "median_ms": round(g["median_ms"], 3),
-        "instant": bool(g.get("instant")),
-        "events": ([[round(e["t_ms"], 3), 0.0, e.get("args") or {}] for e in g["events"]]
-                   if g.get("instant")
-                   else [[round(e["t_ms"], 3), round(max(e["dur_ms"], 0.0), 3)]
-                         for e in g["events"]]),
-    } for g in rows] if rows else []
     return out
 
 
-def render(summary, out_html, title="mpv threads", min_share=0.002):
-    with open(TIMELINE_JS, encoding="utf-8") as f:
-        js = f.read()
-    data = json.dumps(slim(summary, min_share), ensure_ascii=False,
-                      separators=(",", ":"))
-    out = (PAGE
-           .replace("__TITLE__", htmllib.escape(title))
-           .replace("__TIMELINE_JS__", js)
-           .replace("__DATA__", data))
+def render(summary, out_html, title="mpv threads", min_share=0.002,
+           merge_parallel=False):
+    out = build_page(title, slim(summary, min_share, merge_parallel))
     with open(out_html, "w", encoding="utf-8") as f:
         f.write(out)
     return out_html

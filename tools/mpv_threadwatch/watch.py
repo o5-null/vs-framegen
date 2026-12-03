@@ -27,6 +27,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sampler import Sampler, merge_anonymous  # noqa: E402
 
+import lanes_model  # noqa: E402
+import metrics_gpu  # noqa: E402
+import metrics_rows  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(HERE, "out")
 
@@ -76,6 +80,10 @@ def main():
     ap.add_argument("--merge-anon", action="store_true", default=True,
                     help="把无名字的碎线程合并成一条泳道（默认开）")
     ap.add_argument("--no-merge-anon", dest="merge_anon", action="store_false")
+    ap.add_argument("--merge-parallel", action="store_true",
+                    help="同一类打点按并行度拆行（合并后有几条泳道 = 同时几路在跑）")
+    ap.add_argument("--no-gpu", action="store_true",
+                    help="不跑 nvidia-smi dmon（默认有 N 卡就采 GPU/显存/PCIe）")
     ap.add_argument("cmd", nargs="*", help="-- 之后是 mpv 命令")
     args = ap.parse_args()
 
@@ -109,15 +117,64 @@ def main():
     # 预热期间插件可能已经在发事件（尤其是盯着已在跑的 mpv），采样起点必须重新对齐
     if tracer is not None:
         tracer.clear()
+    # GPU / 显存 / PCIe 也是普通泳道，有 nvidia-smi 就一并采
+    gpu = None
+    if not args.no_gpu:
+        if metrics_gpu.available():
+            gpu = metrics_gpu.DmonSampler()
+            gpu.start()
+    proc_stats = None
     s = Sampler(pid, args.interval, args.state_period).prepare()
+    try:
+        import metrics_win
+        proc_stats = metrics_win.ProcStats(pid)
+    except Exception:                            # noqa: BLE001
+        proc_stats = None
     print(f"pid={pid}  TSC={s.ticks_per_ns:.4f} ticks/ns  "
           f"线程数={len(s.tracks)}  状态周期={s.state_period_ms:.0f} ms")
     print(f"按 {args.interval:.0f} ms 采样 {args.seconds:.1f}s …")
 
     start_wall = time.time()
-    s.run(args.seconds)
+    # 逐格推进，顺带把进程 CPU/内存 与 GPU 指标也采下来（和 GUI 同一套逻辑）
+    metric_tracks = {}                 # name -> 行（track 逐次累积）
+    gpu_metric_rows = []
+    last_metric = 0.0
+    last_proc = time.perf_counter()
+    for _ in range(max(1, int(args.seconds * 1000 / max(1.0, args.interval)))):
+        s.step()
+        now = time.perf_counter()
+        if now - last_metric > 0.2:
+            last_metric = now
+            step = None
+            if proc_stats is not None:
+                # 用两次采样的真实间隔算 CPU 占比；用名义 -i 会把占用率放大十几倍
+                delta_ms = max(1.0, (now - last_proc) * 1000.0)
+                last_proc = now
+                try:
+                    step = proc_stats.step(delta_ms)
+                except Exception:                # noqa: BLE001
+                    step = None
+            if step:
+                # 横坐标用实测墙钟：dt 是每格真实耗时，名义间隔会漂
+                for row in metrics_rows.proc_rows(step, round(sum(s.dt_ms), 1)):
+                    old = metric_tracks.get(row["name"])
+                    if old is None:
+                        metric_tracks[row["name"]] = row
+                    else:
+                        old["track"].extend(row["track"])
+            if gpu is not None:
+                try:
+                    gt = gpu.tracks()
+                except Exception:                # noqa: BLE001
+                    gt = {}
+                gpu_metric_rows = metrics_rows.gpu_rows(gt)
+        time.sleep(max(0.0, args.interval / 1000.0))
     wall = time.time() - start_wall
     s.close()
+    if proc_stats is not None:
+        proc_stats.close()
+    if gpu is not None:
+        gpu.stop()
 
     if child is not None and child.poll() is None:
         print("采样结束，mpv 仍在运行；如需关闭请手动处理（pid=%d）" % pid)
@@ -136,6 +193,8 @@ def main():
         summary["lanes"] = merge_anonymous(summary["lanes"], summary["wall_ms"])
     tot = sum(l["total_busy_ms"] for l in summary["lanes"]) or 1
     summary["cores"] = tot / summary["wall_ms"] if summary["wall_ms"] else 0.0
+    summary["metrics"] = list(metric_tracks.values()) + gpu_metric_rows
+    summary["groups"] = list(lanes_model.DEFAULT_ORDER)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.json_out, "w", encoding="utf-8") as f:
