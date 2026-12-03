@@ -1,6 +1,8 @@
 # 安装与使用（vs-framegen）
 
-本文件是**所有 release 共用的安装说明**，release 正文只写这一版改了什么。装法只有两种：
+本文件是**所有 release 共用的安装说明**，release 正文只写这一版改了什么。目录结构按
+vs-framegen 0.3.0 起写（六个 DLL、五个引擎包）；更早的 mpv-playkit 预览包只有四个引擎，
+换用新构建的包后才有 ANR。装法只有两种：
 
 | 场景 | 用哪个 |
 |---|---|
@@ -17,7 +19,7 @@
 
 | 档位 | 包 | 用途 |
 |---|---|---|
-| 默认 | `mpv-playkit-pre-<版本>-windows-x64-vsdlssg.7z`（约 338 MB） | 播放 + 四个帧生成引擎（DLSS-G / XeSS-FG / VFG / FSR-FG），大多数机器选这个 |
+| 默认 | `mpv-playkit-pre-<版本>-windows-x64-vsdlssg.7z`（约 338 MB） | 播放 + 五个帧生成引擎（DLSS-G / XeSS-FG / VFG / FSR4 / ANR），大多数机器选这个 |
 | 完整 | `mpv-playkit-pre-<版本>-windows-x64-vs-aji.7z`（约 510 MB） | 默认档的全部内容 + aji（AnimeJaNai libaji）补帧/超分/时序（含 TensorRT / TensorRT-RTX 运行库与 8 个模型） |
 
 **不再需要叠加补丁包**：每个归档都是完整播放器，解压出来的目录结构一致：
@@ -28,11 +30,11 @@ mpv-playkit-pre-<版本>-windows-x64-vsdlssg\
   portable_config\               ← K7sfunc 预设层、脚本
   Lib\                           ← 嵌入式 Python + VapourSynth + 插件
   vs-plugins\
-    vdlssg.dll  vxessfg.dll  vvfg.dll  vfsr4.dll   ← 所有档位都带，脚本首次使用时 LoadPlugin
-    dlss45\  xessfg\  vfg\  fsr4\  ← 四颗帧生成引擎运行时（默认档）
+    vdlssg.dll  vxessfg.dll  vvfg.dll  vfsr4.dll  vanr.dll  vanrvk.dll   ← 所有档位都带，脚本首次使用时 LoadPlugin
+    dlss45\  xessfg\  vfg\  fsr4\  anr\  ← 五颗帧生成引擎运行时（默认档）
 ```
 
-`vs-aji` 档是**默认档的完整版**：四颗帧生成引擎与上面完全一样，另外在同样结构上多出
+`vs-aji` 档是**默认档的完整版**：五颗帧生成引擎与上面完全一样，另外在同样结构上多出
 `vs-plugins\aji\`（`vsaji.dll` + `aji.dll` / `aji_trt.dll` / `aji_trtrtx.dll`、
 TensorRT 与 TensorRT-RTX 运行库、conf、8 个模型）和
 `Lib\site-packages\vapoursynth\plugins\vsaji.dll`。两个包各自独立，想换档就整个目录换掉。
@@ -42,7 +44,7 @@ TensorRT 与 TensorRT-RTX 运行库、conf、8 个模型）和
 关窗或按 `q` 退出。双击视频文件、把文件拖进窗口照常播放。
 
 `Ctrl+Shift+p` / `Ctrl+Shift+o` 是 PLAYKIT 的超分/插帧预设开关（走 RIFE / RIFE_AJI），
-**不包含这四个帧生成引擎**。帧生成要在 mpv 里单独挂：包里已经带 `portable_config\vs\MEMC_DLSSG_NV.vpy`
+**不包含这五个帧生成引擎**。帧生成要在 mpv 里单独挂：包里已经带 `portable_config\vs\MEMC_DLSSG_NV.vpy`
 这类脚本，加一条滤镜即可，例如
 
 ```ini
@@ -51,7 +53,7 @@ y  vf toggle vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy"
 ```
 
 脚本里的 `Multi` / `Preset` / `Scene` 等默认值可以改文件，也可以用 `vf` 的 user-data 覆盖；
-播放中调参用 `k7f_vpypar.lua`（见第 2 节）。四个 `MEMC_*.vpy` 分别对应 DLSS-G / XeSS-FG / VFG / FSR4。
+播放中调参用 `k7f_vpypar.lua`（见第 2 节）。五个 `MEMC_*.vpy` 依次对应 DLSS-G / XeSS-FG / VFG / FSR4 / ANR。
 
 ## 2. 自行搭建：K7 包
 
@@ -59,7 +61,7 @@ y  vf toggle vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy"
 
 K7 包指 K7sfunc 的 `mpv\portable_config` 覆盖层（`vs\` 下的 `MEMC_*.vpy`、`scripts\` 下的
 `k7f_*.lua`、`script-opts\`）。把它覆盖到自己 mpv 的 `portable_config`，再从本仓库 release 的
-`vs-framegen-<版本>.zip` 取 `vs-plugins\`（四个 DLL + 四个引擎包）。
+`vs-framegen-<版本>.zip` 取 `vs-plugins\`（六个 DLL + 五个引擎包）。
 
 不建议自己从零拼 `vpy`：参数解析、`proxy_dir` 查找、OSD 调参、算力不足降级都在 K7sfunc 的
 `MEMC_DLSSG_NV.vpy` / `k7f_vpypar.lua` / `k7f_memc_guard.lua` 里，直接改那三个文件比复刻省事。
@@ -93,7 +95,8 @@ K7 的 `MEMC_*.vpy` 为了兼容会先试 `vs-plugins\bin\<引擎>` 再试同级
 每个 release 正文里附 sha256。覆盖安装会保留你自己的 `portable_config`，只动 `vs-plugins\`。
 
 `vvfg` / `vfsr4` 的引擎包是 NVIDIA Video Effects 与 AMD FidelityFX 的原厂二进制（体积大，`vfg` 约
-200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。
+200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。`anr` 包来自游戏
+随附的私有运行时，授权见下一段。
 
 ANR（`vanr` / `vanrvk`）的引擎包随附件放在 `vs-plugins\anr\`（`nr_fg.ini` 必须在该目录，
 或通过 `proxy_dir` / `VANR_PROXY_DIR` 指定），插件才会加载；只有 DLL、没有 `anr\` 时该插件会
@@ -104,7 +107,7 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2–6，`vvfg` 2–8（单 context），`vxessfg` 2–4，`vfsr4` 2 |
+| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg` 2-8（单 context），`vxessfg` 2，`vfsr4` 2 |
 | `mv` | 无 | 外部运动矢量 clip（两平面，浮点），不给则由插件自己估 |
 | `scene_threshold` | 0.12 | 切镜检测阈值：两帧梯度方向直方图（HOG）距离，超过就不生成中间帧、整对 hold。与亮度无关，闪光/曝光跳变不会误判 |
 | `duplicate_threshold` | 0.005 | 重复帧检测：两帧块内亮度最大差低于它就复制前一帧、跳过引擎。luma 归一化到 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
@@ -149,15 +152,15 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 
 | 插件 | 引擎 | 倍率 | 依赖 |
 |---|---|---|---|
-| `core.vdlssg.FrameGen` | NVIDIA DLSS-G | 2–6× | RTX 20/30 系（sm86 解锁）；6× 需要本仓库 `dlss45` 包 |
-| `core.vxessfg.FrameGen` | Intel XeSS-FG（model 15） | 2–4× | 无硬件锁定，走同一套代理 |
-| `core.vvfg.FrameGen` | NVIDIA Video Frame Generation | 2–8× | NVIDIA Video Effects 运行库（不随本仓库分发） |
-| `core.vfsr4.FrameGen` | AMD FSR 4 | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库分发） |
-| `core.vanr.FrameGen` | Apex Neural Rendering（D3D12） | 2–6× | 引擎包 `anr\` 随附件提供（上游未附 LICENSE/NOTICE） |
-| `core.vanrvk.FrameGen` | Apex Neural Rendering（Vulkan） | 2–6× | 同上，用同一个 `anr\` 包 |
+| `core.vdlssg.FrameGen` | DLSS-G | 2-6× | RTX 20/30 系（sm86 解锁）；6× 需要本仓库 `dlss45` 包 |
+| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2× | 无硬件锁定，走同一套代理；插件上限 3×，本机 sm86 实测 3× 致命错误，预设固定 2× |
+| `core.vvfg.FrameGen` | VFG（NVIDIA Video Frame Generation） | 2-8× | NVIDIA Video Effects 运行库（不随本仓库源码分发） |
+| `core.vfsr4.FrameGen` | FSR4（AMD FidelityFX Frame Generation） | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库源码分发） |
+| `core.vanr.FrameGen` | ANR（Apex Neural Rendering，D3D12） | 2-6× | 引擎包 `anr\` 随 release 附件提供；上游无 LICENSE/NOTICE，再分发自行确认授权 |
+| `core.vanrvk.FrameGen` | ANR（Apex Neural Rendering，Vulkan） | 2-6× | 同上，两个后端共用一个 `anr\` 包 |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
-一个引擎一个 DLL，`build.bat` 一次编七个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
+五个引擎共六个 DLL（ANR 的 D3D12/Vulkan 两个后端），`build.bat` 一次编七个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
 
 ## 7. 排错
 

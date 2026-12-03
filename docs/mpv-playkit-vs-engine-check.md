@@ -94,7 +94,8 @@ os.path.join(_here, os.pardir, os.pardir, "vs-plugins", "<dll>")
 `MEMC_XESSFG_NV.vpy` 的 `Multi = 3` 改成 `2`，头注释写明「3× 及以上会触发引擎致命
 错误（0xe0d55001，进程直接退出）」；`manifests/config.yml` 里预设标签改成
 `预设 补帧 XeSS-FG 2× (DLC-vsNV)`（`mpv-playkit` commit `0ec9b3c`），
-菜单与 `input_uosc.conf` 快捷键说明同步。
+菜单与 `input_uosc.conf` 快捷键说明同步。（渠道名后来在 `DECISIONS.md` 第 33 条统一改成
+`DLC-vsFG`；本文保留旧名是为了对照当时那次提交。）
 
 ## 还没做的
 

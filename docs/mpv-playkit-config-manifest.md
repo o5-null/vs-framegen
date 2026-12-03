@@ -123,7 +123,7 @@ CI（`.github/workflows/build.yml`）的流程是 `fetch → assemble → smoke 
   ```
   原生滤镜 (&P)
       清空 (&C)	vf clr playkit; set hwdec auto-copy
-      DLSS 帧生成 (&D)	set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45
+      DLSS-G 帧生成 (&D)	set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vdlssg.dll:proxy_dir=vs-plugins/dlss45
   ```
 
   倍率不再做成子菜单（2026-11-27）：每条目只有一条命令，交给 `k7f_multi.lua` 的 `native`

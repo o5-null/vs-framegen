@@ -2,9 +2,71 @@
 .\测试数据 是用来测试实际生成速度和质量的
 .\参考插件 不应该进行更改，只是用于参考
 .\bench 是八引擎帧生成基准（脚本 + 结果快照），原始数据在 .\测试数据\engines
-源码以 .\vs-dlssg\src 为准（一个引擎一个 DLL，build.bat 一次编四个）；.\archive 与 .\ref 只读
+源码以 .\vs-dlssg\src 为准（五个引擎、六个发布 DLL，ANR 有 D3D12/Vulkan 两个后端；build.bat 一次编七个，多出的 sront.dll 只做 SR 对照）；.\archive 与 .\ref 只读
 .\dev 是本地开发用播放器（一次性 mpv 副本，不进 git，见「开发用播放器」）
 构建产物、引擎包、SDK、第三方装包与媒体素材不进 git（见 .gitignore）；提交前跑 git status 确认没有大文件
+
+## 文案与术语（全局）
+
+根目录与 `k7sfunc` / `mpv-playkit` / `vsaji` / wiki 源与静态页的所有用户可见文本共用一套术语：
+菜单、按键提示、OSD、通知、报错、面板、`docs\`、wiki、release 正文。改文案前先读本节；
+新增或改名引擎/预设时，把下面「同步清单」走一遍，不要只改自己碰到的那个表面。
+
+**单一来源**（只改来源，不手改生成物）：
+
+| 表面 | 来源 |
+| --- | --- |
+| mpv 菜单、按键提示 | `mpv-playkit\manifests\config.yml` 的 `presets[].label`；`portable_config\menu.conf` / `input_uosc.conf` 的 `playkit-config:*` 标记区由 `build\config.py` 生成 |
+| 引擎名（日志、报错、面板） | `k7sfunc\src\k7sfunc\mod_framegen.py` 的 `FRAMEGEN_ENGINES[ns]["name"]`、`mod_vpy.py` 的 `_FRAMEGEN_TITLES`、`k7f_vpypar.lua` 的 `ENGINES` / `FRAMEGEN_CHOICES` |
+| 文档术语 | `k7sfunc-wiki\4_FrameGen.md` 的五引擎表 + 本节；参数表在 `docs\install.md` |
+
+**规范术语**：
+
+| 对象 | 唯一写法 | 不要写 |
+| --- | --- | --- |
+| NVIDIA DLSS 帧生成 | `DLSS-G` | `Dlss`、`DLSSG`、`DLSS G`（函数名 `DLSSG_NV`、文件名 `MEMC_DLSSG_NV.vpy`、命名空间 `vdlssg` 不在此列） |
+| Intel 帧生成 | `XeSS-FG` | `XESSFG`、`XeSS FG`（命名空间 `vxessfg` 除外） |
+| NVIDIA Video Frame Generation | `VFG` | `NvVFG`（脚本名 `MEMC_VFG_NV.vpy`、命名空间 `vvfg` 除外） |
+| AMD FidelityFX 帧生成 | `FSR4` | `FSR 4`、`FSR-4`（首次出现可写 `AMD FSR 4`，之后用 `FSR4`） |
+| Apex Neural Rendering | `ANR` | 单独用 `Apex` 指代引擎（首次出现可写 `ANR（Apex Neural Rendering）`） |
+| RIFE 补帧层（vsaji） | `RIFE-AJI` | `RIFE`、`AJI` 单独指代补帧层（算子/模型名可保留原名） |
+| vsaji 超分/时序层 | `AJI` | `Aji`、`AnimeJaNai` 当显示名（首次出现可写 `AJI（AnimeJaNai）`） |
+| MVTools 补帧 | `MVTools` | `MVtools`、`MVT`（菜单项 `MVTools_快速` 是预设名，整体保留） |
+| vs-framegen 引擎包渠道 | `DLC-vsFG` | `DLC-vsNV`、`自备引擎`、`第三方引擎`、`解锁版` |
+
+**写法规则**：
+
+- 预设标签固定为 `预设 <层> <引擎> <倍率>`：层用 `补帧` / `超分` / `时序` / `叠加`；
+  固定倍率也写（`XeSS-FG 2×`、`FSR4 2×`），只有没有倍率概念的层才省略倍率段。
+- 渠道后缀只在外置引擎包时加：vs-framegen 五引擎写 `(DLC-vsFG)`，vsaji 叠加写 `(AJI)`，
+  随包内置的 MVTools 预设不写后缀。后缀是渠道，不是部署状态或引擎全名。
+- 叠加层没有单一引擎与倍率，固定写 `预设 叠加 补帧+超分+时序 (AJI)`。
+- 内置 MVTools 的档位保留既有写法 `预设 补帧 MVTools_快速`：`_` 后是档位，不写倍率与渠道。
+- 倍率用半角连字符加 `×`（U+00D7）：`2-6×`、`2-8×`。不要写 `2-6x`、`2–6×`（en dash）或 `2~6×`。
+- 显示文本的 `×` 与机器解析的小写 `x` 分开：`2x`、`1920x1080` 是参数/规格字符串，不要改成 `×`；
+  反过来，菜单和文档里也不要拿 `2x` 当倍率写法。
+- 标签的括号用半角 `()`、前面留一个空格；中文正文用全角标点。标签里层、引擎、倍率之间各一个空格。
+- **部署状态不进名字**：`自备`、`随包`、`需下载` 是 `requires` / 文档里的说明，不是渠道或引擎的称呼。
+  引擎包是否随 release 分发不影响标签，ANR 仍标 `(DLC-vsFG)`。
+- 历史文档（`docs\*.md` 的变更记录、`DECISIONS.md`、release 正文）引用旧名时可以保留原文，
+  但新写的文本一律用上表写法，不要拿历史旧名当现用名。
+- 代码标识（函数名、命名空间、脚本文件名、环境变量前缀）不随显示名改；显示名改了，
+  旧标识保留，并在注释里对应到新显示名。
+
+**新增或改名引擎时的同步清单**：`FRAMEGEN_ENGINES` → `mod_vpy._FRAMEGEN_TITLES` →
+`k7f_vpypar.lua` 的 `ENGINES` / `FRAMEGEN_CHOICES` → `MEMC_*.vpy` 头部 →
+`manifests\config.yml` 的 label（再生成菜单）→ `docs\install.md` 参数表 →
+`k7sfunc-wiki` 的 `Home.md` / `3_K7sfunc.md` / `4_FrameGen.md` / `5_许可与第三方.md`。
+
+改完在根、`k7sfunc`、`mpv-playkit`、`k7sfunc-wiki` 各自目录自查：
+
+```bash
+git grep -n -E "自备引擎|DLC-vsNV"
+git grep -n -E "预设 (补帧|超分|时序|叠加)"
+```
+
+第二条的输出除 `MVTools_快速`、叠加项这类固定写法外，应全部符合 `预设 <层> <引擎> <倍率>[ (渠道)]`；
+`Dlss` / `Aji` 只应出现在代码标识或历史文档里，`DLSSG` 只应出现在函数名、文件名里。
 
 ## Release 规则
 
@@ -13,9 +75,9 @@
   以后所有 release 都链这一份，不逐版复述目录布局、参数表、推荐装法。
 - `docs\install.md` 的推荐顺序固定为：优先 **mpv-playkit-pre 懒人包**（含 `-pack-framegen` 补丁包），
   自行搭建建议用 **K7 包**（K7sfunc 的 mpv 覆盖层）+ 本仓库 release 的 `vs-plugins` 附件。
-- 正文里不要再列"四引擎插件组"表、不要写版本主线总结、不要写 OSD 参数桥细节（后者归 K7sfunc）。
+- 正文里不要再列"引擎插件组"表、不要写版本主线总结、不要写 OSD 参数桥细节（后者归 K7sfunc）。
 - 构建产物（DLL、引擎包）不入库，只作为 release 附件分发。
-- 附件只有一个：`vs-framegen-<版本>.zip`，含四个插件与四个引擎包；不加 `-mpv-lazy` 之类后缀，
+- 附件只有一个：`vs-framegen-<版本>.zip`，含六个插件与五个引擎包；不加 `-mpv-lazy` 之类后缀，
   也不再拆引擎单包。
 - 附件布局：引擎包与 DLL **同级**（`vs-plugins\dlss45\`、`vs-plugins\xessfg\`）；插件默认就按
   `<DLL 目录>\<引擎>` 找，这是设计意图。0.1.0 资产里的 `vs-plugins\bin\<引擎>` 是多套的一层，
@@ -38,7 +100,7 @@
 - 任务状态与跨仓库排期：GitHub Projects #4 <https://github.com/users/o5-null/projects/4>
   （已挂 vs-framegen / K7sfunc / mpv-playkit-pre / vsaji，字段：优先级、范围）
 - 未来计划与先后顺序：`docs\ROADMAP.md`
-- 本文件保持"现状约束"（目录职责、Release 规则、构建与环境要求），**不写会变的计划**
+- 本文件保持"现状约束"（目录职责、文案与术语、Release 规则、构建与环境要求），**不写会变的计划**
 
 细节见 `docs\multi-repo-workspace.md`。
 
@@ -56,7 +118,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 ## 开发用播放器（`dev\mpv`）
 
 `dev\mpv\` 是根下的一次性测试播放器：某个 mpv-playkit stage 的完整副本（`mpv.exe`、VapourSynth、
-`Lib\site-packages\k7sfunc\`、`vs-plugins\` 里的四个帧生成插件与引擎包），双击 `mpv.exe` 就是
+`Lib\site-packages\k7sfunc\`、`vs-plugins\` 里的五个引擎、六个帧生成插件与五套引擎包），双击 `mpv.exe` 就是
 portable 模式，`~~/` 展开到 `dev\mpv\portable_config\`。它**不进 git**（`.gitignore` 用 `/dev/*`
 挡掉，只保留 `dev\sync.cmd`），随时可以删掉重建：
 
@@ -88,7 +150,7 @@ robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   
 
 - 换 mpv 二进制、VS 插件、帧生成引擎包只能重新装配（`mpv-playkit-build.bat d` 会直接覆盖
   `dev\mpv`；从历史归档重建才手工 `robocopy ... /MIR`——这些文件不来自 k7sfunc。
-- 这份是 `vsdlssg` 档位包，`vs-plugins\` 只有四个帧生成插件；跑 vs-mlrt / TensorRT 车道请另建一份。
+- 这份是 `vsdlssg` 档位包，`vs-plugins\` 只有五个引擎的六个帧生成插件；跑 vs-mlrt / TensorRT 车道请另建一份。
 - 运行期状态在 `dev\mpv\portable_config\_cache\`：`k7f_vpypar.json`（按引擎分桶）、`k7f_multi.json`、
   各脚本的 `<脚本名>.k7f.json` 报告（后者已在 `.gitignore` 里）。
 - 命令行验证脚本时用 `dev\mpv\mpv.com`（同一份程序，控制台有输出），窗口版用 `mpv.exe`。

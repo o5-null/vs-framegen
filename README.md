@@ -1,14 +1,16 @@
 # vs-framegen — 用游戏帧生成给视频插帧
 
-把 NVIDIA DLSS Frame Generation、Intel XeSS-FG、NVIDIA VFG、AMD FSR 4 做成 **VapourSynth 补帧插件**，
+把 NVIDIA DLSS-G、Intel XeSS-FG、NVIDIA VFG、AMD FSR4 与 ANR 做成 **VapourSynth 补帧插件**，
 在 RTX 3080（Ampere sm_86，官方不支持帧生成）上通过 `dlssg_for_sm86` / IAT 代理跑通；
-同一份宿主源码编译出四个 DLL，一个引擎一个插件。仓库里还有一套**八引擎横向基准**（含 RIFE 四个变体）。
+同一份宿主源码编译出六个 DLL（五个引擎，ANR 有 D3D12/Vulkan 两个后端）。仓库里还有一套**八引擎横向基准**（含 RIFE 四个变体）。
 
 ```
 src (vs-dlssg\src) ──┬── vdlssg.dll   DLSS-G       D3D12 + NGX（引擎跑在进程内）
                      ├── vxessfg.dll  XeSS-FG      D3D12 + NGX
-                     ├── vvfg.dll     NVIDIA VFG   CUDA（每中间帧一条 context）
-                     └── vfsr4.dll    AMD FSR 4    Vulkan 导入桥共享纹理
+                     ├── vvfg.dll     VFG          CUDA（每中间帧一条 context）
+                     ├── vfsr4.dll    FSR4         Vulkan 导入桥共享纹理
+                     ├── vanr.dll     ANR          D3D12（OptiScaler 提供者）
+                     └── vanrvk.dll   ANR          Vulkan（同一份 anr\ 引擎包）
 ```
 
 ## 快速开始
@@ -28,9 +30,11 @@ out.set_output()
 其它引擎只是换命名空间与 `multi` 上限（参数完全相同）：
 
 ```python
-out = core.vxessfg.FrameGen(src, multi=4, proxy_dir=r"...\xessfg")  # 2×–4×
-out = core.vvfg.FrameGen(src, multi=6, proxy_dir=r"...\vfg")      # 2×–6×
+out = core.vxessfg.FrameGen(src, multi=2, proxy_dir=r"...\xessfg")  # 2×（sm_86 上更高倍率会崩）
+out = core.vvfg.FrameGen(src, multi=8, proxy_dir=r"...\vfg")      # 2×–8×
 out = core.vfsr4.FrameGen(src, multi=2, proxy_dir=r"...\fsr4")     # 固定 2×
+out = core.vanr.FrameGen(src, multi=4, proxy_dir=r"...\anr")       # 2×–6×，D3D12
+out = core.vanrvk.FrameGen(src, multi=4, proxy_dir=r"...\anr")     # 2×–6×，Vulkan
 ```
 
 参数、输出帧属性、部署（VapourSynth 插件目录 / mpv-lazy）与已知限制见
@@ -52,15 +56,15 @@ warning 一次。
 | | 1080p | 4K | 质量（VMAF） |
 |---|---|---|---|
 | DLSS-G | **8.00 ms/pair** | 29.38 | 58.11（锐度 0.61，最软） |
-| NVIDIA VFG | 19.77 | **22.63**（几乎不随分辨率涨） | 61.43 |
+| VFG | 19.77 | **22.63**（几乎不随分辨率涨） | 61.43 |
 | XeSS-FG | 37.63 | 142.13 | 59.61 |
-| FSR 4 | 38.19 | 143.98 | 56.15 |
+| FSR4 | 38.19 | 143.98 | 56.15 |
 | RIFE 4.6 | 16.20 | 69.97 | 62.37 |
 | RIFE 4.25 lite | 31.42 | 75.58 | 61.86 |
 | RIFE 4.26 | 37.78 | 83.63 | 62.79 |
 | RIFE 4.26 heavy | 37.34 | 105.92 | **63.19**（19 帧赢 13） |
 
-一句话：DLSS-G 最快但最软，VFG 的耗时几乎与分辨率无关（4K 反超 DLSS-G），XeSS-FG/FSR 4 在 sm_86
+一句话：DLSS-G 最快但最软，VFG 的耗时几乎与分辨率无关（4K 反超 DLSS-G），XeSS-FG/FSR4 在 sm_86
 上又慢又差，质量由 RIFE 系列领跑。噪声与异常（同档跨轮 5–40% 漂移）在报告里有清单，别按小数点后
 两位下结论。
 
@@ -68,8 +72,8 @@ warning 一次。
 
 | 目录 | 内容 | 进 git |
 |---|---|---|
-| `vs-dlssg\src\` | **插件源码**：`frame_gen.cpp`（滤镜 + 切镜检测）、`d3d12_ctx.cpp`、每引擎一个 `*_session.cpp`，`profiles.h` 决定一个 DLL 用哪套；`build.bat` 一次编四个 DLL | ✓ |
-| `vs-dlssg\` | 成品包布局：`bin\` 放四个 DLL 和四个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4`），另有 `mpv\` 脚本、`test\`、`docs\` | 源码 ✓，`bin`/`obj` ✗（第三方运行时，见 `THIRD_PARTY_NOTICES.md`） |
+| `vs-dlssg\src\` | **插件源码**：`frame_gen.cpp`（滤镜 + 切镜检测）、`d3d12_ctx.cpp`、每引擎一个 `*_session.cpp`，`profiles.h` 决定一个 DLL 用哪套；`build.bat` 一次编六个 DLL | ✓ |
+| `vs-dlssg\` | 成品包布局：`bin\` 放六个 DLL 和五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），另有 `mpv\` 脚本、`test\`、`docs\` | 源码 ✓，`bin`/`obj` ✗（第三方运行时，见 `THIRD_PARTY_NOTICES.md`） |
 | `bench\` | 八引擎基准：`src\` 脚本、`results\` 报告与图表快照、`docs\method.md` | ✓ |
 | `docs\` | 20 篇实测与设计记录（sm86 解锁、吞吐优化、画质对比、mpv 集成），图表在 `docs\benchmark\` | ✓ |
 | `spike\` | 不依赖 VapourSynth 的验证程序（NGX 调用序列、多帧、运动估计） | ✓ |
@@ -110,8 +114,8 @@ cmd /c E:\code\dlssg-vfi\vs-dlssg\src\build.bat
 
 ## 第三方运行时与许可
 
-引擎包不是本仓库的内容：`.gitignore` 忽略 `/vs-dlssg/bin/`，那里放构建产物与四个包
-（`dlss45` / `xessfg` / `vfg` / `fsr4`）。NVIDIA 运行时以"并入应用的目标码"为准，代理与
+引擎包不是本仓库的内容：`.gitignore` 忽略 `/vs-dlssg/bin/`，那里放构建产物与五个包
+（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`）。NVIDIA 运行时以"并入应用的目标码"为准，代理与
 解锁属于本机自用补丁，都不适合进 git。
 
 | 想做的事 | 做法 |
