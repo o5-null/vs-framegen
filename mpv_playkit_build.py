@@ -223,7 +223,7 @@ def pick_stage() -> Path | None:
 def pick_pack() -> str:
     """dev 用：列出 manifests/packs 下的档位包让用户挑。"""
     packs = _known_packs()
-    default = "vsdlssg" if "vsdlssg" in packs else (packs[0] if packs else "")
+    default = "vs-aji" if "vs-aji" in packs else (packs[0] if packs else "")
     if not packs:
         say("[x] manifests/packs/ 下没有档位包清单")
         return ""
