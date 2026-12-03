@@ -97,9 +97,12 @@
 
 ## 发行
 
-- tag `v0.3.0` 指向本记录所在的 commit；附件 `vs-framegen-0.3.0.zip`：
-  **351,424,616 B**，
-  `sha256 8d1e0d89f59a66083d6835c433e0a092155acf92b3388b605c219dae03ef357e`。
+- tag `v0.3.0` 指向本记录所在的 commit；release
+  <https://github.com/o5-null/vs-framegen/releases/tag/v0.3.0>，附件
+  `vs-framegen-0.3.0.zip`：**351,424,616 B**，
+  `sha256 8d1e0d89f59a66083d6835c433e0a092155acf92b3388b605c219dae03ef357e`
+  （GitHub 侧资产 digest 与本地一致）。
+- 发行时的 tag 指向 `0d549d9`；本条记录随后单独提交，所以 main 会在 tag 之后多一个 docs 提交。
 - release 正文草稿在 `work\release-0.3.0.md`；安装与目录布局见
   <https://github.com/o5-null/vs-framegen/blob/main/docs/install.md>。
 - 下游（不在本仓库）：`mpv-playkit` 的 `sources.lock.json` 升到 0.3.0 与新 sha256，
