@@ -150,6 +150,8 @@ fg::ColorFormat colorOf(const vdlssg_bridge_format& f) {
   c.fullRange = f.full_range != 0;
   c.matrix = f.matrix;
   c.chromaLocation = static_cast<int>(f.chroma_location);
+  c.transfer = f.transfer;
+  c.primaries = f.primaries;
   return c;
 }
 

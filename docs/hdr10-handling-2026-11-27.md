@@ -98,13 +98,22 @@ vvfg 基本等于码值算术中点；vdlssg 更靠近前一帧（自身运动/�
 合成片源与真实素材（TANKCHAIR / Ramparts / PV / HFR / HDR10-4K）上验证通过，4K 检测开销可忽略
 （128.0 vs 128.4 ms/源帧）。
 
-## 若要真 HDR 正确（未实施，仅建议）
+## 本次实现（2026-12-03，HDR10 PQ 线性光补帧）
 
-1. 补帧前把 PQ 解码到线性光、必要时做 BT.2020→BT.2020（同色域）矩阵规范化，补完再编码回 PQ；
-   这样引擎的插值才是物理正确的。
-2. 4:2:0 色度在 PQ 域采样会放大误差，正确顺序是 YUV→RGB（线性）→补帧→降采样回 4:2:0。
-3. HDR10 静态元数据（mastering display / MaxCLL）在容器里，不经过 VapourSynth，无需改动。
-4. 退一步的近似：插值前对 PQ 码值做 γ≈2.2 的线性化，代价小、可减少亮度跳变，但不是严格正确。
+| 路径 | 改动 | 结果 |
+| --- | --- | --- |
+| VS 插件 DLSS（`vdlssg`/`vxessfg`） | `ColorFormat` 增加 `transfer/primaries`；`applySourceColor` 读取 `_Transfer/_Primaries`；`yuvRowToRgb()` 在 YUV→RGB 后做 PQ/HLG EOTF，`YuvRowWriter` 在 RGB→YUV 前做逆变换；CPU/GPU 上传与回读（`yuvRowToRgb`、`kYuvToRgbShader`、紧凑 `kYuv420Shader`）同步 | 合成 100→1000 nit：生成帧 611.6（旧 605.7，码值中点 616，线性光中点 666）；真实静态 HDR10：生成帧 283.9（源 283.4） |
+| VS 插件 VFG（`vvfg`） | 保持码值域，不做线性化/反变换（`vfg_session` 显式传 `transfer=2`） | 真实静态 HDR10 生成帧 283.5（源 283.4，正确）；合成片仍为码值中点 624.7。**VFG 引擎不接受本桥的线性输入**：线性输入+反变换会掉到 205，线性输入不反变换掉到 64.8，PQ 输入+反变换升到 806；因此不能在 VFG 侧做线性光，需引擎提供线性模式或保持现状 |
+| 原生 DLSS 桥 | `bridge_pipeline::colorOf()` 补 `transfer/primaries`；`d3d12_ctx` 的 `kYuvToRgbShader` 解码、`kRgbToYuv420Shader` 与紧凑 `kYuv420Shader(8)` 编码，`ShareParams`/`YuvParams` 增加 `transfer` | 与 VS 插件共用桥实现，待 mpv 原生滤镜实测 |
+| mpv `vf_vapoursynth` | 输出 `_Matrix/_Transfer/_Primaries`，DV 时加 `_DolbyVision` | 插件据此识别 PQ/HLG；DV 检测已具备，但尚未做 DV 旁路 |
+
+关键限制：
+
+1. **杜比视界**：`_DolbyVision` 已下发，但插件目前仍按 YCbCr 处理 IPTPQc2；原生生成帧也没有 `dovi`/HDR10+ side data。DV 应旁路（不补帧/复制源帧），或至少只对 P8.1 的 HDR10 基础层按 PQ 处理。本次未启用 DV 补帧。
+2. **HDR10+ 动态元数据**：mpv 把它放在 `params.color.hdr`；生成帧复制的是相邻源帧的元数据，不是插值后的值。当前未改；HDR10 静态元数据在容器里，不经 VapourSynth。
+3. **4:2:0 色度**：线性化在 YUV→RGB（色度已双线性上采样）之后；回写时色度按 2×2 块平均的是“编码后的 PQ 码值”，与编码器 box filter 一致，但不是严格的“线性域平均后再编码”。影响小于亮度，暂不展开。
+4. **VFG**：`vfg_bridge_gpu` 的 D3D11 VP 仍只做 YUV↔RGB（PQ/G22），没有线性光；与 VS 插件 VFG 的结论一致。
+5. **DLSS 官方 HDR 建议** 是 UINT10/RGB10 + HDR10/BT.2100，不支持 FP16/scRGB；本桥 VS DLSS 仍用 RGBA16F（精度足够），原生桥输出 YUV/紧凑路径也不涉及 FP16 输出。
 
 ## 复现
 

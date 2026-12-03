@@ -33,6 +33,10 @@
 namespace vfg {
 namespace {
 
+// The VFG effect operates in the code-value domain (PQ stays PQ); linearising here makes the
+// generated frame come out too dark. The linear-light path is DLSS-only until the effect exposes
+// a linear input mode.
+
 using CUresult = int;
 using CUdevice = int;
 using CUcontext = void*;
@@ -821,6 +825,7 @@ struct VfgSession::Impl {
       host = packed + static_cast<size_t>(i) * pixels;
       packedIndex[i] = index;
       const bool yuv = format.isYuv();
+      const fg::ColorFormat plain = [&] { fg::ColorFormat f = format; f.transfer = 2; return f; }();
       const fg::YuvQuant yq = fg::yuvQuant(format.bits, format.fullRange);
       const fg::YuvCoefficients co = fg::yuvCoefficients(format.matrix);
       parallelRows(h, [&](uint32_t y0, uint32_t y1) {
@@ -833,7 +838,7 @@ struct VfgSession::Impl {
           const float* g;
           const float* b;
           if (yuv) {
-            fg::yuvRowToRgb(frame, format, int(w), int(h), int(y), yq, co, ycR, ycG, ycB);
+            fg::yuvRowToRgb(frame, plain, int(w), int(h), int(y), yq, co, ycR, ycG, ycB);
             r = ycR;
             g = ycG;
             b = ycB;
@@ -1050,15 +1055,18 @@ struct VfgSession::Impl {
     if (!format.isYuv()) {
       parallelRows(h, [&](uint32_t y0, uint32_t y1) {
         for (unsigned y = y0; y < y1; y++) {
-          unpackRowFn(y, reinterpret_cast<float*>(out.data[0] + static_cast<ptrdiff_t>(y) * out.stride[0]),
-                      reinterpret_cast<float*>(out.data[1] + static_cast<ptrdiff_t>(y) * out.stride[1]),
-                      reinterpret_cast<float*>(out.data[2] + static_cast<ptrdiff_t>(y) * out.stride[2]));
+          float* r = reinterpret_cast<float*>(out.data[0] + static_cast<ptrdiff_t>(y) * out.stride[0]);
+          float* g = reinterpret_cast<float*>(out.data[1] + static_cast<ptrdiff_t>(y) * out.stride[1]);
+          float* b = reinterpret_cast<float*>(out.data[2] + static_cast<ptrdiff_t>(y) * out.stride[2]);
+          unpackRowFn(y, r, g, b);
         }
       });
       return true;
     }
+    fg::ColorFormat plain = format;
+    plain.transfer = 2;
     fg::YuvRowWriter writer;
-    writer.bind(out, format, int(w), int(h));
+    writer.bind(out, plain, int(w), int(h));
     const int subH = format.subH;
     parallelRows(uint32_t(writer.chromaRows()), [&](uint32_t c0, uint32_t c1) {
       std::vector<float> rgb(static_cast<size_t>(w) * 3 * static_cast<size_t>(subH));

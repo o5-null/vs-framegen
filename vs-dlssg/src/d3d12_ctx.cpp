@@ -48,10 +48,38 @@ cbuffer Params : register(b0) {
   uint W, H, CW, CH;
   float kr, kg, kb;
   float lumaOff, lumaScale, chromaOff, chromaScale, maxValue;
+  uint transfer;
 };
 
 Texture2D<float4> Src : register(t0);
 RWStructuredBuffer<uint> Dst : register(u0);
+
+// ST 2084 inverse and BT.2100 HLG OETF. The engine interpolates linear light; the compact readback
+// has to hand the CPU the source curve again, exactly like kRgbToYuv420Shader does.
+float linearToPq(float y) {
+  y = saturate(y);
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  const float p = pow(y, m1);
+  return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float hlgOetf(float y) {
+  y = max(y, 0.0);
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  return y <= 1.0 / 12.0 ? sqrt(3.0 * y) : (a * log(12.0 * y - b) + c);
+}
+
+float encodeTransfer(float v) {
+  if (transfer == 16) return linearToPq(v);
+  if (transfer == 18) return hlgOetf(v);
+  return v;
+}
 
 uint quant(float v) {
   return (uint)(min(max(v, 0.0), maxValue) + 0.5);
@@ -77,6 +105,9 @@ void main(uint3 id : SV_DispatchThreadID) {
       uint x = x0 + dx;
       if (x >= W) break;
       float4 c = Src.Load(int3(x, y, 0));
+      c.r = encodeTransfer(c.r);
+      c.g = encodeTransfer(c.g);
+      c.b = encodeTransfer(c.b);
       float Y = kr * c.r + kg * c.g + kb * c.b;
       uint qy = quant(lumaOff + Y * lumaScale);
       if (dx == 0) lo = qy; else hi = qy;
@@ -109,10 +140,36 @@ cbuffer Params : register(b0) {
   uint W, H, CW, CH;
   float kr, kg, kb;
   float lumaOff, lumaScale, chromaOff, chromaScale, maxValue;
+  uint transfer;
 };
 
 Texture2D<float4> Src : register(t0);
 RWStructuredBuffer<uint> Dst : register(u0);
+
+float linearToPq(float y) {
+  y = saturate(y);
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  const float p = pow(y, m1);
+  return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float hlgOetf(float y) {
+  y = max(y, 0.0);
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  return y <= 1.0 / 12.0 ? sqrt(3.0 * y) : (a * log(12.0 * y - b) + c);
+}
+
+float encodeTransfer(float v) {
+  if (transfer == 16) return linearToPq(v);
+  if (transfer == 18) return hlgOetf(v);
+  return v;
+}
 
 uint quant(float v) {
   return (uint)(min(max(v, 0.0), maxValue) + 0.5);
@@ -136,6 +193,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint packed = 0;
     [unroll] for (uint dx = 0; dx < 4; ++dx) {
       float4 c = Src.Load(int3(x0 + dx, y, 0));
+      c.r = encodeTransfer(c.r);
+      c.g = encodeTransfer(c.g);
+      c.b = encodeTransfer(c.b);
       float Y = kr * c.r + kg * c.g + kb * c.b;
       uint qy = quant(lumaOff + Y * lumaScale);
       packed |= qy << (dx * 8);
@@ -203,11 +263,37 @@ cbuffer Params : register(b0) {
   uint W, H, CW, CH;
   float lumaOff, lumaScale, chromaOff, chromaScale;
   float kr, kg, kb, maxValue;
+  uint transfer;
 };
 
 Texture2D<float> SrcY : register(t0);
 Texture2D<float2> SrcUV : register(t1);
 RWTexture2D<float4> Dst : register(u0);
+
+// ST 2084. 1.0 is 10000 nits, the same normalization as libplacebo and the VS plugin.
+float pqToLinear(float n) {
+  n = saturate(n);
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  const float p = pow(n, 1.0 / m2);
+  return pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+float3 pqToLinear(float3 c) { return float3(pqToLinear(c.r), pqToLinear(c.g), pqToLinear(c.b)); }
+
+// BT.2100 HLG inverse OETF: signal -> scene linear light.
+float hlgToLinear(float n) {
+  n = saturate(n);
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  return n <= 0.5 ? (n * n / 3.0) : ((exp((n - c) / a) + b) / 12.0);
+}
+
+float3 hlgToLinear(float3 c) { return float3(hlgToLinear(c.r), hlgToLinear(c.g), hlgToLinear(c.b)); }
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -221,7 +307,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   float r = y + 2.0 * (1.0 - kr) * cr;
   float b = y + 2.0 * (1.0 - kb) * cb;
   float g = (y - kr * r - kb * b) / max(kg, 1e-5);
-  Dst[id.xy] = float4(saturate(float3(r, g, b)), 1.0);
+  // Decode PQ/HLG here so the engine blends light, not code values.
+  float3 rgb = float3(r, g, b);
+  if (transfer == 16) rgb = pqToLinear(rgb);
+  else if (transfer == 18) rgb = hlgToLinear(rgb);
+  Dst[id.xy] = float4(saturate(rgb), 1.0);
 }
 )";
 
@@ -252,11 +342,43 @@ cbuffer Params : register(b0) {
   uint W, H, CW, CH;
   float lumaOffset, lumaScale, chromaOffset, chromaScale;
   float kr, kg, kb, maxValue;
+  uint transfer;
 };
 
 Texture2D<float4> Src : register(t0);
 RWTexture2D<float> DstY : register(u0);
 RWTexture2D<float2> DstUV : register(u1);
+
+// ST 2084 inverse: linear light -> signal.
+float linearToPq(float y) {
+  y = saturate(y);
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  const float p = pow(y, m1);
+  return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+float3 linearToPq(float3 c) { return float3(linearToPq(c.r), linearToPq(c.g), linearToPq(c.b)); }
+
+// BT.2100 HLG OETF: scene linear light -> signal.
+float hlgOetf(float y) {
+  y = max(y, 0.0);
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  return y <= 1.0 / 12.0 ? sqrt(3.0 * y) : (a * log(12.0 * y - b) + c);
+}
+
+float3 hlgOetf(float3 c) { return float3(hlgOetf(c.r), hlgOetf(c.g), hlgOetf(c.b)); }
+
+float3 encodeTransfer(float3 c) {
+  if (transfer == 16) return linearToPq(c);
+  if (transfer == 18) return hlgOetf(c);
+  return c;
+}
 
 float encode(float v) {
   const float code = clamp(floor(v + 0.5), 0.0, maxValue);
@@ -271,10 +393,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   const int y0 = int(id.y) * 2;
   const int x1 = min(x0 + 1, int(W) - 1);
   const int y1 = min(y0 + 1, int(H) - 1);
-  const float3 c00 = Src.Load(int3(x0, y0, 0)).rgb;
-  const float3 c10 = Src.Load(int3(x1, y0, 0)).rgb;
-  const float3 c01 = Src.Load(int3(x0, y1, 0)).rgb;
-  const float3 c11 = Src.Load(int3(x1, y1, 0)).rgb;
+  // The engine blended linear light; restore the source curve before quantising to YCbCr.
+  const float3 c00 = saturate(encodeTransfer(Src.Load(int3(x0, y0, 0)).rgb));
+  const float3 c10 = saturate(encodeTransfer(Src.Load(int3(x1, y0, 0)).rgb));
+  const float3 c01 = saturate(encodeTransfer(Src.Load(int3(x0, y1, 0)).rgb));
+  const float3 c11 = saturate(encodeTransfer(Src.Load(int3(x1, y1, 0)).rgb));
 
   const float3 block[4] = {c00, c10, c01, c11};
   const int px[4] = {x0, x1, x0, x1};
@@ -669,7 +792,7 @@ bool Gpu::enableYuv420(const fg::ColorFormat& format, std::string& error) {
   yuvChromaHeight_ = height_ / 2;
   yuvParams_ = {width_, height_, yuvChromaWidth_, yuvChromaHeight_, c.kr, c.kg, c.kb,
                 q.lumaOutOffset, q.lumaOutScale, q.chromaOutOffset, q.chromaOutScale,
-                float(q.maxValue)};
+                float(q.maxValue), uint32_t(format.transfer)};
   if (yuvBits_ == 8) {
     // Four luma samples and two chroma samples per uint: 3.1 MB at 1080p.
     yuvReadbackBytes_ = uint64_t(width_) * height_ +
@@ -729,7 +852,7 @@ bool Gpu::enableYuv420(const fg::ColorFormat& format, std::string& error) {
   rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   rp[2].Constants.ShaderRegister = 0;
-  rp[2].Constants.Num32BitValues = 12;
+  rp[2].Constants.Num32BitValues = 13;
   rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
   D3D12_ROOT_SIGNATURE_DESC rd{};
@@ -810,6 +933,10 @@ void Gpu::setYuvColor(const fg::ColorFormat& format) {
   yuvParams_.chromaOffset = q.chromaOutOffset;
   yuvParams_.chromaScale = q.chromaOutScale;
   yuvParams_.maxValue = float(q.maxValue);
+  yuvParams_.transfer = uint32_t(format.transfer);
+  // The GPU YUV path (DLSS-G) reads back through kRgbToYuv420Shader, which uses shareParams_, not
+  // yuvParams_. Refresh the transfer there too: it arrives with the frame, not with the device.
+  shareParams_.transfer = uint32_t(format.transfer);
 }
 
 bool Gpu::createResample(std::string& error) {
@@ -1365,7 +1492,7 @@ bool Gpu::enableSharedTextures(const fg::ColorFormat& format, std::string& error
   yuvParams[1].DescriptorTable.pDescriptorRanges = &yuvRanges[1];
   yuvParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   yuvParams[2].Constants.ShaderRegister = 0;
-  yuvParams[2].Constants.Num32BitValues = 12;
+  yuvParams[2].Constants.Num32BitValues = 13;
 
   D3D12_ROOT_SIGNATURE_DESC yuvRd{};
   yuvRd.NumParameters = 3;
@@ -1480,6 +1607,7 @@ void Gpu::setSharedColor(const fg::ColorFormat& format) {
   shareParams_.kg = c.kg;
   shareParams_.kb = c.kb;
   shareParams_.maxValue = float((1u << shareBits_) - 1);
+  shareParams_.transfer = uint32_t(format.transfer);
 }
 
 bool Gpu::openSharedInput(void* handle, int slot, std::string& error) {
@@ -1603,7 +1731,7 @@ void Gpu::recordConvertInput(int slot) {
   list_->SetComputeRootDescriptorTable(0, g);
   g.ptr += 2 * inc;
   list_->SetComputeRootDescriptorTable(1, g);
-  list_->SetComputeRoot32BitConstants(2, 12, &params, 0);
+  list_->SetComputeRoot32BitConstants(2, 13, &params, 0);
   list_->Dispatch((dstWidth + 7) / 8, (dstHeight + 7) / 8, 1);
 
   D3D12_RESOURCE_BARRIER barrier{};
@@ -1699,7 +1827,7 @@ void Gpu::recordConvertOutput() {
     list_->SetComputeRootDescriptorTable(0, g);
     g.ptr += inc;
     list_->SetComputeRootDescriptorTable(1, g);
-    list_->SetComputeRoot32BitConstants(2, 12, &shareParams_, 0);
+    list_->SetComputeRoot32BitConstants(2, 13, &shareParams_, 0);
     list_->Dispatch((cw + 7) / 8, (ch + 7) / 8, 1);
 
     D3D12_RESOURCE_BARRIER uav[2]{};
@@ -2039,7 +2167,7 @@ void Gpu::recordYuv420Convert() {
   list_->SetComputeRootDescriptorTable(0, g);
   g.ptr += inc;
   list_->SetComputeRootDescriptorTable(1, g);
-  list_->SetComputeRoot32BitConstants(2, 12, &yuvParams_, 0);
+  list_->SetComputeRoot32BitConstants(2, 13, &yuvParams_, 0);
   if (yuvBits_ == 8) {
     // Each thread covers a 4x2 luma block, i.e. one uint of luma per row.
     list_->Dispatch((width_ / 4 + 7) / 8, (yuvChromaHeight_ + 7) / 8, 1);

@@ -135,6 +135,14 @@ ColorFormat applySourceColor(const VSAPI* vsapi, const VSFrame* src, const Color
     if (framePropInt(vsapi, src, "_ColorRange", colorRange)) format.fullRange = colorRange == 0;
   }
   if (framePropInt(vsapi, src, "_ChromaLocation", value)) format.chromaLocation = int(value);
+  // The transfer decides whether the RGB the session hands over is linear light; primaries ride
+  // along so a session can tell BT.2020 apart from BT.709 HDR. Both are metadata-only for the
+  // matrix maths, so a missing property just keeps "unspecified" (code-value blending).
+  if (framePropInt(vsapi, src, "_Transfer", value)) format.transfer = int(value);
+  else if (framePropInt(vsapi, src, "_TransferCharacteristics", value))
+    format.transfer = int(value);
+  if (framePropInt(vsapi, src, "_Primaries", value)) format.primaries = int(value);
+  else if (framePropInt(vsapi, src, "_ColorPrimaries", value)) format.primaries = int(value);
   return format;
 }
 

@@ -76,6 +76,12 @@ struct ColorFormat {
   bool fullRange = false;
   int matrix = 1;     // VapourSynth _Matrix: 1 = BT.709, 4/5/6 = BT.601, 9 = BT.2020 non-constant
   int chromaLocation = 0;  // VapourSynth _ChromaLocation: 0 = left, 1 = center, 2 = top-left, 3 = top
+  // VapourSynth _Transfer / _Primaries (H.273 numbers). They do not change the layout or the
+  // matrix maths, but they decide whether the RGB the session hands to the engine is linear light:
+  // for PQ and HLG the upload decodes the curve and the readback re-encodes it, so the engine blends
+  // in light instead of in code values. 2 (unspecified) keeps the old code-value behaviour.
+  int transfer = 2;
+  int primaries = 2;
   int bytesPerSample() const {
     if (space == ColorSpace::Rgb) return 4;
     return bits > 8 ? 2 : 1;  // VapourSynth stores anything wider than 8 bits in uint16
@@ -91,7 +97,8 @@ struct ColorFormat {
   // session's cached plan both depend on all of them.
   bool matches(const ColorFormat& other) const {
     return sameLayout(other) && fullRange == other.fullRange && matrix == other.matrix &&
-           chromaLocation == other.chromaLocation;
+           chromaLocation == other.chromaLocation && transfer == other.transfer &&
+           primaries == other.primaries;
   }
 };
 

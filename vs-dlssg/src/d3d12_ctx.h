@@ -425,6 +425,7 @@ class Gpu {
     uint32_t width, height, chromaWidth, chromaHeight;
     float kr, kg, kb;
     float lumaOffset, lumaScale, chromaOffset, chromaScale, maxValue;
+    uint32_t transfer;  // H.273 transfer_characteristics; 16 = PQ, 18 = HLG
   } yuvParams_{};
   // Shared-texture bridge (see enableSharedTextures).
   ComPtr<ID3D12Resource> shareIn_[2], shareOut_;
@@ -462,6 +463,7 @@ class Gpu {
     uint32_t width, height, chromaWidth, chromaHeight;
     float lumaOffset, lumaScale, chromaOffset, chromaScale;
     float kr, kg, kb, maxValue;
+    uint32_t transfer;  // H.273 transfer_characteristics; 16 = PQ, 18 = HLG, else code values
   } shareParams_{};
 
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT colorFootprint_{};

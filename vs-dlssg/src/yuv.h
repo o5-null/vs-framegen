@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "fg_types.h"
+#include "transfer.h"
 
 namespace fg {
 
@@ -156,9 +157,18 @@ inline void yuvRowToRgb(const PlaneView& src, const ColorFormat& format, int wid
     const float rv = Y + crK * V;
     // Green comes out of the same identity: Y = Kr R + Kg G + Kb B.
     const float gv = (Y - co.kr * rv - co.kb * bv) / co.kg;
-    r[x] = rv;
-    g[x] = gv;
-    b[x] = bv;
+    // Decode the transfer here, at the end of the YUV -> RGB step, so every engine receives linear
+    // light for PQ/HLG and plain code values for everything else. This is the reason blending a
+    // pair of HDR frames gives the light half-way point instead of the code half-way point.
+    if (transferIsHdr(format.transfer)) {
+      r[x] = toLinear(format.transfer, rv);
+      g[x] = toLinear(format.transfer, gv);
+      b[x] = toLinear(format.transfer, bv);
+    } else {
+      r[x] = rv;
+      g[x] = gv;
+      b[x] = bv;
+    }
   }
 }
 
@@ -176,6 +186,8 @@ class YuvRowWriter {
     co_ = yuvCoefficients(format.matrix);
     bytes_ = format.bytesPerSample();
     chromaWidth_ = (width + format.subW - 1) / format.subW;
+    hdr_ = transferIsHdr(format.transfer);
+    transfer_ = format.transfer;
   }
 
   // y0/y1 must be row ranges aligned to subH; callers iterate chroma rows and expand.
@@ -189,7 +201,11 @@ class YuvRowWriter {
       const float* g = rows[dy * 3 + 1];
       const float* b = rows[dy * 3 + 2];
       for (int x = 0; x < width_; ++x) {
-        const float Y = co_.kr * r[x] + co_.kg * g[x] + co_.kb * b[x];
+        // The engine blended in linear light; put the curve back before quantising to YCbCr.
+        const float rr = hdr_ ? fromLinear(transfer_, r[x]) : r[x];
+        const float gg = hdr_ ? fromLinear(transfer_, g[x]) : g[x];
+        const float bb = hdr_ ? fromLinear(transfer_, b[x]) : b[x];
+        const float Y = co_.kr * rr + co_.kg * gg + co_.kb * bb;
         yuvStoreSample(dst_.data[0], dst_.stride[0], x, y, bytes_,
                        yuvWriteClamp(quant_.lumaOutOffset + Y * quant_.lumaOutScale,
                                      quant_.maxValue));
@@ -208,9 +224,9 @@ class YuvRowWriter {
         for (int dx = 0; dx < subW; ++dx) {
           const int x = cx * subW + dx;
           if (x >= width_) break;
-          sr += r[x];
-          sg += g[x];
-          sb += b[x];
+          sr += hdr_ ? fromLinear(transfer_, r[x]) : r[x];
+          sg += hdr_ ? fromLinear(transfer_, g[x]) : g[x];
+          sb += hdr_ ? fromLinear(transfer_, b[x]) : b[x];
           ++count;
         }
       }
@@ -239,6 +255,8 @@ class YuvRowWriter {
   YuvQuant quant_{};
   YuvCoefficients co_{};
   int width_ = 0, height_ = 0, bytes_ = 1, chromaWidth_ = 0;
+  bool hdr_ = false;
+  int transfer_ = 2;
 };
 
 }  // namespace fg

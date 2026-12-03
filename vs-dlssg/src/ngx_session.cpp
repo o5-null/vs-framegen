@@ -15,6 +15,9 @@
 #include "nvof_motion.h"
 #include "yuv.h"
 
+using fg::fromLinear;
+using fg::toLinear;
+using fg::transferIsHdr;
 using fg::YuvCoefficients;
 using fg::YuvQuant;
 using fg::YuvRowWriter;
@@ -967,6 +970,10 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
   const bool yuv = format.isYuv();
   const YuvQuant quant = yuvQuant(format.bits, format.fullRange);
   const YuvCoefficients co = yuvCoefficients(format.matrix);
+  const bool hdr = transferIsHdr(format.transfer);
+  const int transfer = format.transfer;
+  // yuvRowToRgb already decoded the curve; only RGBS arrives still encoded.
+  const auto lin = [&](float v) { return (!yuv && hdr) ? toLinear(transfer, v) : v; };
   if (yuv && (srcWidth != width || srcHeight != height)) {
     // The YUV converter maps a whole picture, so it cannot serve a size change.
     error = "vdlssg: a super resolution upload cannot rescale planar YUV input";
@@ -996,11 +1003,22 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
       }
       if (tenBit) {
         auto* dst = reinterpret_cast<uint32_t*>(base + size_t(y) * pitch);
-        for (uint32_t x = 0; x < srcWidth; ++x) dst[x] = packRgb10(r[x], g[x], b[x]);
+        for (uint32_t x = 0; x < srcWidth; ++x)
+          dst[x] = packRgb10(lin(r[x]), lin(g[x]), lin(b[x]));
         continue;
       }
       auto* dst = reinterpret_cast<uint16_t*>(base + size_t(y) * pitch);
       uint32_t x = 0;
+      if (hdr && !yuv) {
+        // RGBS reaches us still PQ/HLG-encoded; decode before the engine sees it.
+        for (; x < srcWidth; ++x) {
+          dst[size_t(x) * 4 + 0] = floatToHalfFast(toLinear(transfer, r[x]));
+          dst[size_t(x) * 4 + 1] = floatToHalfFast(toLinear(transfer, g[x]));
+          dst[size_t(x) * 4 + 2] = floatToHalfFast(toLinear(transfer, b[x]));
+          dst[size_t(x) * 4 + 3] = 0x3c00u;  // half(1.0)
+        }
+        continue;
+      }
       for (; x + 4 <= srcWidth; x += 4) packRgba4(r + x, g + x, b + x, dst + size_t(x) * 4);
       for (; x < srcWidth; ++x) {
         dst[size_t(x) * 4 + 0] = floatToHalfFast(r[x]);
@@ -1204,11 +1222,21 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
   };
 
   if (!format.isYuv()) {
+    const bool hdr = transferIsHdr(format.transfer);
+    const int transfer = format.transfer;
     parallelRows(height, [&](uint32_t y0, uint32_t y1) {
       for (uint32_t y = y0; y < y1; ++y) {
-        unpackRow(int(y), reinterpret_cast<float*>(out.data[0] + y * out.stride[0]),
-                  reinterpret_cast<float*>(out.data[1] + y * out.stride[1]),
-                  reinterpret_cast<float*>(out.data[2] + y * out.stride[2]));
+        float* r = reinterpret_cast<float*>(out.data[0] + y * out.stride[0]);
+        float* g = reinterpret_cast<float*>(out.data[1] + y * out.stride[1]);
+        float* b = reinterpret_cast<float*>(out.data[2] + y * out.stride[2]);
+        unpackRow(int(y), r, g, b);
+        if (hdr) {
+          for (uint32_t x = 0; x < width; ++x) {
+            r[x] = fromLinear(transfer, r[x]);
+            g[x] = fromLinear(transfer, g[x]);
+            b[x] = fromLinear(transfer, b[x]);
+          }
+        }
       }
     });
     if (sr) {
@@ -1256,6 +1284,9 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
   // conversion. Chroma stays a box average of the subW x subH block, matching YuvRowWriter.
   const YuvQuant quant = yuvQuant(format.bits, format.fullRange);
   const YuvCoefficients co = yuvCoefficients(format.matrix);
+  const bool hdr = transferIsHdr(format.transfer);
+  const int transfer = format.transfer;
+  const auto enc = [&](float v) { return hdr ? fromLinear(transfer, v) : v; };
   const int subW = format.subW, subH = format.subH;
   const int chromaWidth = (width + subW - 1) / subW;
   const int chromaHeight = (height + subH - 1) / subH;
@@ -1275,7 +1306,7 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
             float p[8];
             loadRgba2(src + size_t(x0) * 4, p);
             for (uint32_t i = 0; i < 2; ++i) {
-              const float r = p[i * 4 + 0], g = p[i * 4 + 1], b = p[i * 4 + 2];
+              const float r = enc(p[i * 4 + 0]), g = enc(p[i * 4 + 1]), b = enc(p[i * 4 + 2]);
               const float Y = co.kr * r + co.kg * g + co.kb * b;
               yuvStoreSample(out.data[0], out.stride[0], int(x0 + i), int(y), bytes,
                              yuvWriteClamp(quant.lumaOutOffset + Y * quant.lumaOutScale,
@@ -1287,9 +1318,9 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
           } else {
             for (uint32_t dx = 0; dx < cols; ++dx) {
               const auto* s = src + size_t(x0 + dx) * 4;
-              const float r = halfToFloatFast(s[0]);
-              const float g = halfToFloatFast(s[1]);
-              const float b = halfToFloatFast(s[2]);
+              const float r = enc(halfToFloatFast(s[0]));
+              const float g = enc(halfToFloatFast(s[1]));
+              const float b = enc(halfToFloatFast(s[2]));
               const float Y = co.kr * r + co.kg * g + co.kb * b;
               yuvStoreSample(out.data[0], out.stride[0], int(x0 + dx), int(y), bytes,
                              yuvWriteClamp(quant.lumaOutOffset + Y * quant.lumaOutScale,
