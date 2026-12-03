@@ -21,6 +21,8 @@
 /测试数据/
 # 代理运行目录与中间产物（TRT engine 缓存、日志）
 /work/
+# 本地实验目录（临时脚本 / 日志 / 二进制，从未入库）
+/.work/
 # 开发用播放器（根下一次性 mpv 副本，见 AGENT.md「开发用播放器」；只保留同步脚本）
 /dev/*
 !/dev/sync.cmd
@@ -84,6 +86,10 @@ __pycache__/
 
 # 测试套件产物（保留目录，忽略每次运行的结果）
 /test/artifacts/
+# 探针输出帧（数十 MB 的原始像素）
+/vs-dlssg/test/probe/*.bin
+# 一次性的测速结果快照
+/anr_speed_4k2x_check.json
 
 # 线程采样器产物（HTML/JSON 每个 0.5 MB，样例已放 tools/mpv_threadwatch/samples）
 /tools/mpv_threadwatch/out*/
