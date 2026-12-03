@@ -98,3 +98,23 @@ dev\mpv\mpv.com --no-config --vo=gpu-next --gpu-api=d3d11 --hwdec=d3d11va --ao=n
   生成会暂停、只输出源帧，引擎恢复后自动接上。
 - 引擎卡死时 `vdlssg_bridge_close` 仍可能等待 dispatch 线程；本次没有改 close 的等待策略。
 - `set_wakeup` 是可选导出：只更新 mpv 而不更新 DLL 时，滤镜自动退回阻塞路径，不会坏。
+
+## 5. 本地构建验证（2026-12-03）
+
+`mpv-src` 在 `c084b26` 之后补了两个提交：
+
+- `cf14bbf feat(playkit): 异步回收与超时丢对，ABI 5 设置下发`
+- `d916710 fix(playkit): 跳过不存在的 version.dll，不再打印 error 126`
+
+用 `python build_dev.py vsdlssg vs-aji --keep-stage --no-player --version 2026.12.03-localmpv2`
+重编 mpv 与本地 DLL，产物：
+
+| 包 | 大小 | SHA-256 |
+|---|---|---|
+| `mpv-playkit-pre-2026.12.03-localmpv2-windows-x64-vsdlssg.zip` | 612.5 MB | `312015f64e4d813fe97e225eab282fadc5f3d2f199b8c06fa22df4337cd8850f` |
+| `mpv-playkit-pre-2026.12.03-localmpv2-windows-x64-vs-aji.zip` | 796.4 MB | `87e96929ccc5e16941b819365108bd499307ea04937ceb8f5d55146c58cb650a` |
+
+`mpv.exe --version` 为 `v0.42.0-dev-gd916710bb-dirty`。VFG / DLSS 各跑 10 帧：
+`bridge ABI 5 engine=3` / `engine=1`，均 `generated=5`；VFG/ANR 的
+`version.dll not loaded (126)` 日志已消失。`BUILD_INFO.json` 的 `mpv.version` 仍记 lock 的
+`2026.11.28-gc084b26`（`overridden: true`），以二进制 `--version` 为准。
