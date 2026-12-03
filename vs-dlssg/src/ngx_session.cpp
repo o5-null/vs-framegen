@@ -1102,11 +1102,11 @@ inline uint16_t expand10To(uint32_t v, int bits) {
 // at a different size than the engine's colour texture.
 bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t height,
                        const ColorFormat& format, std::string& error, const SrTarget* sr) {
-  // DLSS-G only: the engine's RGBA16F was already converted to packed planar 4:2:0 on the GPU, so
-  // the PCIe transfer is 3.1 MB (8-bit) or 6.2 MB (10-bit) instead of 16.6 MB. The host only
-  // unpacks the words and, when the output is wider than the packed depth, expands the samples.
-  if (!sr && gpu.yuv420Enabled() && format.isYuv() &&
-      gpu.colorFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+  // DLSS-G only: the engine's RGBA16F or RGB10 HDR buffer was already converted to packed planar
+  // 4:2:0 on the GPU, so the PCIe transfer is 3.1 MB (8-bit) or 6.2 MB (10-bit) instead of 16.6 MB.
+  // The host only unpacks the words and, when the output is wider than the packed depth, expands
+  // the samples; RGB10 HDR samples are already PQ/HLG code, so no curve is applied here.
+  if (!sr && gpu.yuv420Enabled() && format.isYuv()) {
     const uint8_t* packed = gpu.mapYuvReadback(error);
     if (!packed) return false;
     const auto* ysrc = reinterpret_cast<const uint32_t*>(packed);

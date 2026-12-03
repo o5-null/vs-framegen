@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -773,8 +774,13 @@ bool Gpu::enableYuv420(const fg::ColorFormat& format, std::string& error) {
     error = "GPU YUV readback needs planar 4:2:0 packed at 8 or 10 bits";
     return false;
   }
-  if (colorFormat_ != DXGI_FORMAT_R16G16B16A16_FLOAT) {
-    error = "GPU YUV readback needs an RGBA16F colour texture (DLSS-G)";
+  // RGB10 is the official DLSS-G HDR format. Its buffer holds PQ/HLG code, not linear light; the
+  // compact shader is told transfer=2 so it only matrixes and quantises the code values. Keep this
+  // tied to the RGB10 experiment so the validated RGBA16F default and XeSS are untouched.
+  const bool rgb10Code = colorFormat_ == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                         std::getenv("VDLSSG_HDR_RGB10") != nullptr;
+  if (colorFormat_ != DXGI_FORMAT_R16G16B16A16_FLOAT && !rgb10Code) {
+    error = "GPU YUV readback needs an RGBA16F colour texture (DLSS-G) or RGB10 HDR";
     return false;
   }
   if ((height_ & 1u) || (format.bits == 10 && (width_ & 1u)) ||
@@ -933,10 +939,13 @@ void Gpu::setYuvColor(const fg::ColorFormat& format) {
   yuvParams_.chromaOffset = q.chromaOutOffset;
   yuvParams_.chromaScale = q.chromaOutScale;
   yuvParams_.maxValue = float(q.maxValue);
-  yuvParams_.transfer = uint32_t(format.transfer);
+  const bool rgb10Code = colorFormat_ == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                         std::getenv("VDLSSG_HDR_RGB10") != nullptr;
+  const uint32_t transfer = rgb10Code ? 2u : uint32_t(format.transfer);
+  yuvParams_.transfer = transfer;
   // The GPU YUV path (DLSS-G) reads back through kRgbToYuv420Shader, which uses shareParams_, not
   // yuvParams_. Refresh the transfer there too: it arrives with the frame, not with the device.
-  shareParams_.transfer = uint32_t(format.transfer);
+  shareParams_.transfer = transfer;
 }
 
 bool Gpu::createResample(std::string& error) {
