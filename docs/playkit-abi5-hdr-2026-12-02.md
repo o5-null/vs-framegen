@@ -2,6 +2,8 @@
 
 2026-12-02 · 相关提交：本文件所在提交（ABI 5）
 
+> 2026-12-03 更新：`quality` 已统一改名为 `mode`（滤镜选项 `mode=`、desc 字段 `mode`@156），下文保留当时的命名作为历史记录。
+
 ## 1. 为什么升 ABI
 
 ABI 4 里切镜/去重阈值只能靠 `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量，VFG 的 quality 只能靠

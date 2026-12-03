@@ -88,22 +88,28 @@ K7 的 `MEMC_*.vpy` 为了兼容会先试 `vs-plugins\bin\<引擎>` 再试同级
 
 | 文件 | 内容 |
 |---|---|
-| `vs-framegen-<版本>.zip` | 四个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4`）+ 四个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4`），都在 `vs-plugins\` 下、与 DLL 同级 |
+| `vs-framegen-<版本>.zip` | 六个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk`）+ 四个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4`），都在 `vs-plugins\` 下、与 DLL 同级 |
 
 每个 release 正文里附 sha256。覆盖安装会保留你自己的 `portable_config`，只动 `vs-plugins\`。
 
 `vvfg` / `vfsr4` 的引擎包是 NVIDIA Video Effects 与 AMD FidelityFX 的原厂二进制（体积大，`vfg` 约
 200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。
 
+ANR（`vanr` / `vanrvk`）的引擎包上游没有 LICENSE/NOTICE，**不随附件分发**：把 Apex Neural
+Rendering FG 包自备到 `vs-plugins\anr\`（`nr_fg.ini` 必须在该目录，或通过 `proxy_dir` /
+`VANR_PROXY_DIR` 指定），插件才会加载；只有 DLL、没有 `anr\` 时该插件会报错退出。`vanr`
+走 D3D12，`vanrvk` 走 Vulkan，两者用同一个 `anr\` 包。
+
 ## 4. 参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `multi` | 2 | 生成倍率；`vdlssg`/`vvfg` 2–6，`vxessfg` 2–4，`vfsr4` 2 |
+| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2–6，`vvfg` 2–8（单 context），`vxessfg` 2–4，`vfsr4` 2 |
 | `mv` | 无 | 外部运动矢量 clip（两平面，浮点），不给则由插件自己估 |
 | `scene_threshold` | 0.12 | 切镜检测阈值：两帧梯度方向直方图（HOG）距离，超过就不生成中间帧、整对 hold。与亮度无关，闪光/曝光跳变不会误判 |
 | `duplicate_threshold` | 0.005 | 重复帧检测：两帧块内亮度最大差低于它就复制前一帧、跳过引擎。luma 归一化到 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
-| `proxy_dir` | `dlss45` | 引擎包目录名，相对 DLL 所在目录 |
+| `proxy_dir` | 见下 | 引擎包目录名，相对 DLL 所在目录（`vdlssg`→`dlss45`、`vxessfg`→`xessfg`、`vvfg`→`vfg`、`vfsr4`→`fsr4`、`vanr`/`vanrvk`→`anr`） |
+| `mode` | 1 | 仅 `vvfg`：模型档 `0` low / `1` medium / `2` high；`VFG_MODE` 环境变量可覆盖 |
 | `gpu` | 无 | 指定适配器；多卡机器建议不填，插件跟随代理 install 记录里的卡 |
 | `camera` | 0 | 0 自动 / 1–3 强制某种相机模型；一般不动 |
 | `log` | 0 | 1 时每帧在 stderr 打计时与槽位 |
@@ -145,11 +151,13 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 |---|---|---|---|
 | `core.vdlssg.FrameGen` | NVIDIA DLSS-G | 2–6× | RTX 20/30 系（sm86 解锁）；6× 需要本仓库 `dlss45` 包 |
 | `core.vxessfg.FrameGen` | Intel XeSS-FG（model 15） | 2–4× | 无硬件锁定，走同一套代理 |
-| `core.vvfg.FrameGen` | NVIDIA Video Frame Generation | 2–6× | NVIDIA Video Effects 运行库（不随本仓库分发） |
+| `core.vvfg.FrameGen` | NVIDIA Video Frame Generation | 2–8× | NVIDIA Video Effects 运行库（不随本仓库分发） |
 | `core.vfsr4.FrameGen` | AMD FSR 4 | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库分发） |
+| `core.vanr.FrameGen` | Apex Neural Rendering（D3D12） | 2–6× | 自备 `anr\` 引擎包；无许可证，不随附件分发 |
+| `core.vanrvk.FrameGen` | Apex Neural Rendering（Vulkan） | 2–6× | 同上，用同一个 `anr\` 包 |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
-一个引擎一个 DLL，`build.bat` 一次编四个。
+一个引擎一个 DLL，`build.bat` 一次编七个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
 
 ## 7. 排错
 

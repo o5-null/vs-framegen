@@ -123,6 +123,8 @@ PCIe），重叠省不下带宽。
 记在 CUDA context 上而不是 effect 上（同一 context 里第二个 effect 仍走 pass-through），
 这正是每 lane 一个 context 的设计原因。
 
+> 2026-12-02 更正：此结论已被证伪。每次 Run 重绑输入会让 SDK 判为「新的一对」；绑定一对后只改 FrameIndex 即可在同一 context/effect 出齐 5 张，逐位相同。见 `docs/benchmark/vfg-single-context-2026-12-02.md` §7.1、§8。
+
 ## 五、当前形态与剩余空间
 
 已落地（本地 commit `2156189`、`b763bd5`，未 push）：
@@ -181,7 +183,7 @@ GPU 约 3.0 ms（模型 ~2.3 + D2H ~0.7），CPU 解包 1.9 ms 与之完全串�
 
 ### 6.3 显存账本与默认档
 
-每 lane 一个 `cuCtxCreate` context，`NvVFX_Load` 在 context 内整份加载权重：
+每 lane 一个 `cuCtxCreate` context，`NvVFX_Load` 在 context 内整份加载权重（2026-12-02 起已改为单 context，下表为旧设计的每 lane 账本）：
 
 | 分辨率 | high | medium | low |
 | --- | --- | --- | --- |

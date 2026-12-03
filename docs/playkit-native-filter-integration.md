@@ -26,8 +26,8 @@
    滤镜端 `--untimed` 600 帧输出约 3.5 s（≈171 fps 输出），60 fps 输入在 2–6× 都有余量。
 6. 切镜/去重与 VS 同口径（0.12 / 0.005）：compute shader 算 HOG 与 32×32 块差，只回读 96 字节；
    BT.2020 通过 `ID3D11VideoContext1` 的 ColorSpace1 支持（旧 API 无 2020，且 709 也有偏差）。
-7. ABI 5 把阈值与 quality 放进 `desc`（`scene_threshold`/`duplicate_threshold`/`quality`），
-   滤镜新增 `cut=` / `dup=` / `quality=` / `log=` 选项（`log=0` 静默：desc.flags 的 bit8
+7. ABI 5 把阈值与模型档放进 `desc`（`scene_threshold`/`duplicate_threshold`/`mode`），
+   滤镜新增 `cut=` / `dup=` / `mode=` / `log=` 选项（`log=0` 静默：desc.flags 的 bit8
    `VDLSSG_DESC_QUIET` 会连引擎每对调试行一起关掉）；PQ/HLG 通过 ColorSpace1 的 G2084/GHLG 变体直通。
 8. DLSS-G 与 VFG 共用同一套阈值语义：`cut` 判切镜（只发源帧），`dup` 判静止对（直接拷 prev，不调引擎）。
 
@@ -49,10 +49,12 @@ mpv filter graph（单线程 pull）
    └ 引擎执行体（dispatch 单线程）：等输入 fence → 推理 → 写输出纹理
 ```
 
-两条硬事实，决定了引擎实现能假设什么：
+三条硬事实，决定了引擎实现能假设什么：
 
 - **滤镜提交是主线程同步的**：两次 `CopySubresourceRegion`（prev/cur 进滤镜自己的共享纹理）→ 共享 fence `Signal`
-  → `vdlssg_bridge_submit` 返回 ticket。真正的推理在引擎的 dispatch 线程里。
+  → `vdlssg_bridge_submit` 返回 ticket。提交本身仍不等待推理完成。
+- **结果取回可以是非阻塞的**（ABI 5 可选导出 `vdlssg_bridge_set_wakeup`）：滤镜注册回调后只 `poll` 队首，
+  未完成就返回并在回调里 `mp_filter_wakeup` 重新驱动；没有该导出的旧 DLL 仍走 `wait` 阻塞路径。
 - **引擎侧一次只执行一个 ticket**（`Dispatcher` 容量 2 只是排队，见 `vs-dlssg/src/dispatch.h`）。
   所以执行体可以当串行代码写，不用自己加锁；但**必须自己完成跨 API 同步**（见 §2.4）。
 
@@ -66,7 +68,7 @@ mpv filter graph（单线程 pull）
 
 ### 2.1 导出符号
 
-`pk_bridge.c` 解析 12 个必需导出（`abi` 只用于日志，可省，但建议一并导出）：
+`pk_bridge.c` 解析 12 个必需导出（`abi` 只用于日志，可省，但建议一并导出；另有可选导出 `set_wakeup`）：
 
 | 导出 | 语义 |
 | --- | --- |
@@ -82,7 +84,8 @@ mpv filter graph（单线程 pull）
 | `int vdlssg_bridge_reset(void*, char*, uint32_t)` | seek：停入队、作废未开始、等执行中返回（≤5 s）、清历史、`stream++` |
 | `int vdlssg_bridge_stream(void*, uint64_t* stream_id)` | 新 stream 号 |
 | `const char* vdlssg_bridge_last_error(void*)` | 最近一次失败文本（仅诊断，不参与判定） |
-| `void vdlssg_bridge_close(void*)` | 释放；不得 `CloseHandle` 滤镜的句柄 |
+| `void vdlssg_bridge_set_wakeup(void*, vdlssg_wakeup_fn cb, void* ud)` | **可选**：ticket 完成时在 dispatch 线程回调 `cb(ud)`，供滤镜 `mp_filter_wakeup`；`cb=NULL` 摘除。无此导出时滤镜退回 `wait` |
+| `void vdlssg_bridge_close(void*)` | 释放；不得 `CloseHandle` 滤镜的句柄；close 内部先摘 `set_wakeup` 回调 |
 
 ### 2.2 能力协商：滤镜的最低要求
 
@@ -103,7 +106,7 @@ caps.out_format_mask & （输入位深对应位：8bit→NV12，10bit→P010）
 | --- | --- | --- |
 | `caps` | 48 | `engine`（1 DLSS / 2 XeSS / 3 **VFG** / 4 FSR4）、`max_multi`（含源帧）、`max_outstanding`、`out_format_mask`、`flags` |
 | `format` | 56 | `width/height`、`dxgi_format`（NV12=103 / P010=104）、`bits`、`sub_w/sub_h`=2、`full_range`、`matrix`（1/5/6/7/9/10）、`primaries/transfer/chroma_location` |
-| `desc` | 168 | `abi`、`proxy_dir`、`luid_low/high`、`adapter_index`（0xFFFFFFFF=按 LUID）、`in`、`out`、`max_multi`、`flags`（bit8=`VDLSSG_DESC_QUIET`）、`scene_threshold`@148、`duplicate_threshold`@152、`quality`@156 |
+| `desc` | 168 | `abi`、`proxy_dir`、`luid_low/high`、`adapter_index`（0xFFFFFFFF=按 LUID）、`in`、`out`、`max_multi`、`flags`（bit8=`VDLSSG_DESC_QUIET`）、`scene_threshold`@148、`duplicate_threshold`@152、`mode`@156 |
 | `input` | 80 | `prev_handle`、`cur_handle`、`out_handles`、`out_count = multi-1`、`multi`、`pair_index`、`stream_id`、`flags`（ABI 5 必含 `VDLSSG_IN_FENCE`）、`fence_handle`、`fence_value` |
 | `result` | 48 | `status`、`frames_written`、`scene_cut`、`cut_diff`、`wall_ms/gpu_ms/evaluate_ms` |
 
@@ -124,12 +127,13 @@ caps.out_format_mask & （输入位深对应位：8bit→NV12，10bit→P010）
 ### 2.5 结果与错误码
 
 - `frames_written` 成功时必须等于 `out_count`；`scene_cut=1` 时滤镜丢弃全部生成帧、只发源帧。
-- 滤镜把错误码分成三类（`vf_playkit.c:123-144`）：
+- 滤镜把错误码分成四类（`vf_playkit.c` 的 `pk_pair_failed()`）：
 
 | 返回 | 滤镜行为 |
 | --- | --- |
 | `E_ABI` / `E_FORMAT` / `E_ADAPTER` | 立刻永久旁路（配置性问题，重试无意义） |
-| `E_DEVICE_REMOVED` / `E_TIMEOUT` | 永久旁路 + 关 bridge（设备级故障） |
+| `E_DEVICE_REMOVED` | 永久旁路 + 关 bridge（设备级故障） |
+| `E_TIMEOUT` | 丢当前在飞的对（cancel + zombie 回收），桥保持打开；OSD/`MP_WARN` 提示，后续帧继续尝试 |
 | 其他（如 `E_ENGINE`、`E_UNSUPPORTED`、`E_OOM`） | 这一对失败、发源帧；连续 8 次后永久旁路 |
 
 - 引擎内部失败要区分设备丢失与推理失败（`bridge_pipeline.cpp:336-343` 用 `GetDeviceRemovedReason()` 判断）。
@@ -303,7 +307,7 @@ execute(work):
 
 ### 5.7 会话与内存
 
-- `VfgSession::acquire` 是进程级单例：一进程只允许一种尺寸/布局/quality，不同会直接报
+- `VfgSession::acquire` 是进程级单例：一进程只允许一种尺寸/布局/模型档（`mode`），不同会直接报
   `"vvfg: only one frame size, pixel layout and model tier per process is supported"`（`vfg_session.cpp:1060`）。
   所以滤镜的「跨布局」路径必须是 close + open，而不是 configure（与 ABI 契约一致）。
 - mpv seek 会重建滤镜，但 `VfgSession::release` 默认 `keep`（`VSFG_KEEP`），会话复用；桥 close 时按需
@@ -507,7 +511,7 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 5. 不要假设 output 是 D3D12 资源（滤镜是 D3D11）；跨 API 打开同一 NT 句柄没问题，类型不要搞错。
 6. NV12/P010 是交错 UV，`yuv.h` 只支持 planar；桥内必须显式 deinterleave/interleave，否则色度错位。
 7. `hwdec=auto-copy` 会让原生滤镜静默直通；`vf` 参数里的路径必须用正斜杠（反斜杠会被当分隔符）。
-8. VFG 单例限制尺寸/布局/quality；变化必须 close+open，configure 只能改颜色元数据。
+8. VFG 单例限制尺寸/布局/模型档（`mode`）；变化必须 close+open，configure 只能改颜色元数据。
 9. `VfgSession::generate` 不填 `valid/sceneCut`；不要把它们当有效值用。
 10. `build/config.py` 在 `file` 不存在时直接构建失败——先确认 vvfg.dll 进了 stage 再加条目。
 11. 同一进程同时加载两个 vvfg 模块（VS 插件 + 桥）会有两套 CUDA context；不要同时开。
@@ -533,7 +537,7 @@ set hwdec d3d11va; script-message-to k7f_multi native playkit:dll=vs-plugins/vvf
 - **HDR 的线性化/色调映射**：当前只保证颜色空间直通；VFG 在 PQ/HLG 码值上插值，严格来说应在
   线性光空间做。要做需要给桥加 PQ/HLG 的 EOTF/OETF LUT 与 16-bit 中转格式。
 - **切镜/去重的阈值**：已由 ABI 5 的 `cut=` / `dup=` 选项提供（默认 0.12 / 0.005，与 VS 一致），
-  `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量仍可覆盖；`quality=` 同样走 desc，VFG 支持 0/1/2。
+  `VDLSSG_CUT` / `VDLSSG_DUP` 环境变量仍可覆盖；`mode=` 同样走 desc，VFG 支持 0/1/2。
 - **日志静默**：`log=0` 只关日志、不改行为。每对日志默认已在调试开关之后（`PLAYKIT_DEBUG=0x40`
   或 `VDLSSG_HASH_OUT`），正常播放没有逐对输出；`log=0` 额外把打开摘要与引擎侧调试行一起关掉，
   启动时仍保留一行 adapter 与引擎模型加载摘要。耗时统计走 `PLAYKIT_DEBUG=0x2`，不受影响。

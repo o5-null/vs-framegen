@@ -141,7 +141,7 @@ ms/pair，2 倍速，每档跑 5 遍取最小值（RIFE 3 遍交错取最小）�
   Ada 显卡上数字会明显不同（尤其 XeSS-FG 的 4K）。详见 [`vdlssg-adapter.md`](vdlssg-adapter.md)。
 - **DLSS-G 无运动矢量**：本插件的 `mv` 输入可选，基准里四个引擎都不喂运动矢量（公平起见），
   所以 DLSS-G 的「偏软」有一部分来自没有运动矢量的光学流估计。
-- **VFG 显存**：4K + `multi=6` 需要 >10 GB，3080 10GB 该组合会失败；基准固定 `multi=2`。
+- **VFG 显存**：2026-12-02 单 context 改造前，4K + `multi=6` 需要 5×~2 GB、超过 10 GB；改造后 4K high 6×/8× 均可在 3080 10GB 上运行（空闲约 8669 MiB），旧结论只作为历史记录。基准固定 `multi=2` 的口径不变。
 - **RIFE 的 TensorRT engine 是可丢弃缓存**：`work\engines\*.engine` 删掉会重建，
   但动态 engine 在非 opt 形状上慢 3–12%（均值 1.049×）；profile 的 min 形状必须 tile 对齐（`360 != 384` 这类会被拒）。
 - **11 通道布局**：vs-mlrt 的 RIFE ONNX 需要 ch6=t、ch7/8=meshgrid、ch9=2/(W-1)、ch10=2/(H-1)，
