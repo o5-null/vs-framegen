@@ -83,6 +83,26 @@ git grep -n -E "预设 (补帧|超分|时序|叠加)"
   `<DLL 目录>\<引擎>` 找，这是设计意图。0.1.0 资产里的 `vs-plugins\bin\<引擎>` 是多套的一层，
   K7 脚本会兼容，但不要当成本仓库的发行布局，也不要据此改打包脚本。
 
+## 发布流程（跨仓库）
+
+mpv-playkit / k7sfunc / vs-framegen 发版时按这个顺序做，避免正文、commit、附件对不上：
+
+1. **先找上次 release**：`gh release list` / `git tag --sort=-creatordate` 记下 tag 与 commit；
+   再逐个上游仓库列 `git log --oneline <上次>..HEAD`。不能只看当前仓库，vsfg、k7、mpv fork 都要看。
+2. **正文照上一版 release 的版式**：标题 `# <项目> <版本> (<短提交>)`；开头两包/附件互斥与内容表；
+   附件体积表；sha256 代码块；`## 本次更新`；`## 已知问题`；末尾构建来源。
+   新增功能、性能优化排前面，bug 修复放最后。
+3. **正文必须回答“自上次 release 后做了什么”**：先按仓库列提交数，再写用户能感知的变化；
+   安装步骤、目录布局、参数表不逐版复述，统一链 `docs/install.md`。
+4. **附件名与正文一致**：发布前把产物改成 `<项目>-<版本>-windows-x64-<包>.7z`，重新算体积与
+   sha256 并回填正文；不要直接上传带 `localmpv2`、`dev`、日期戳的构建名。
+5. **提交和标签先落地**：要发的仓库先 push，tag 指向已推送的提交；正文末尾“本地提交/尚未推送”
+   只属于草稿，正式 release 不保留。`vs-framegen` 的 tag 与附件必须同一版本。
+6. **发布**：`gh release create <tag> --title ... --notes-file ... --draft`，上传附件后
+   `gh release edit <tag> --draft=false`；发布后 `gh release view <tag>` 核对资产名、体积、sha。
+7. **issue 收尾**：正文写关联 issue；发布后关闭并留评论说明对应提交与验证。没有 issue 的仓库
+   （如 k7sfunc）不要为发版强行开 issue。
+
 ## 邻近仓库（在仓库根下的同级目录，各自独立 .git，已被 .gitignore 忽略）
 
 - k7sfunc：K7sfunc 的 fork（o5-null/K7sfunc），PLAYKIT 预设层与 RIFE_AJI 算子在这里；改动 push 后由 mpv-playkit 按 commit 钉版本
