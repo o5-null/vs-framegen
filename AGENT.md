@@ -1,4 +1,4 @@
-这是一个dlss帧生成尝试迁移到视频的项目仓库（vs-framegen）。
+这是一个dlss帧生成尝试迁移到视频的项目仓库（vs-framegen；本地目录名是 vs-dlssg，两者指同一个仓库）
 .\测试数据 是用来测试实际生成速度和质量的
 .\参考插件 不应该进行更改，只是用于参考
 .\bench 是八引擎帧生成基准（脚本 + 结果快照），原始数据在 .\测试数据\engines
@@ -61,10 +61,12 @@ portable 模式，`~~/` 展开到 `dev\mpv\portable_config\`。它**不进 git**
 挡掉，只保留 `dev\sync.cmd`），随时可以删掉重建：
 
 ```
-robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR
+mpv-playkit-build.bat dev vsdlssg --no-archive    :: 装配结果直接镜像覆盖 dev\mpv
+robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   :: 从历史归档重建
 ```
 
-（当前这份来自 `mpv-playkit-pre-2026.11.20-5f1aa34-windows-x64-vsdlssg`。）
+`dev` 构建按 stage 内容整体覆盖 `dev\mpv`（镜像语义，上一版残留的文件会删掉），
+构建期间 `dev\mpv\mpv.exe` 被占用会直接报错，先关掉播放器再跑。
 
 为什么不用 `测试环境\mpv-lazy`：那是上游 K7 包（Python 3.8、没有 k7sfunc 的补帧桥与 `k7f_*.lua`），
 `dev\mpv` 是本仓库自维护包的布局，能直接跑 `MEMC_*.vpy` + OSD 调参。
@@ -84,8 +86,8 @@ robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR
    这条会用基准 `portable_config` 重铺一遍（含 `vs\` 的裁剪），所以**先跑它再跑 `dev\sync.cmd`**，
    否则 `k7f_*.lua` 会被基准版本盖回去。
 
-- 换 mpv 二进制、VS 插件、帧生成引擎包只能重新 assemble/pack 一个 stage 再 `/MIR` 覆盖——
-  这些文件不来自 k7sfunc。
+- 换 mpv 二进制、VS 插件、帧生成引擎包只能重新装配（`mpv-playkit-build.bat d` 会直接覆盖
+  `dev\mpv`；从历史归档重建才手工 `robocopy ... /MIR`——这些文件不来自 k7sfunc。
 - 这份是 `vsdlssg` 档位包，`vs-plugins\` 只有四个帧生成插件；跑 vs-mlrt / TensorRT 车道请另建一份。
 - 运行期状态在 `dev\mpv\portable_config\_cache\`：`k7f_vpypar.json`（按引擎分桶）、`k7f_multi.json`、
   各脚本的 `<脚本名>.k7f.json` 报告（后者已在 `.gitignore` 里）。
@@ -155,8 +157,11 @@ uv pip install --python .venv\Scripts\python.exe vapoursynth==74 numpy vsrepo
 3. VS 输出帧数不能短于输入（mpv 按输入时间轴请求帧）；冻结画面用 `std.Loop(video_in[0:1], 400)`。
 4. VS 的 `_Matrix`/`_ColorRange` 属性不参与 mpv 的 VO 转换，色彩标签用 `--vf=format=...`
    （`colormatrix` 没有 `bt.2020`，用 `bt.2020-ncl`）。
-5. VS 脚本失败是**静默降级**（mpv 退出码仍 0，只在日志留 `Script evaluation failed` /
-   `Could not get script output node` / `Disabling filter`）——调试先 grep 这三句。
+5. VS 脚本失败是**静默降级**（mpv 退出码仍 0）——但 k7sfunc 现在会主动打
+   `[k7sfunc] ✗ … 初始化失败` 错误块（阶段/参数/原因/traceback）并写 `ok:false` 的
+   `<脚本>.k7f.json`，`k7f_vpypar.lua` 还会弹 OSD；上游插件自身的失败打
+   `[vdlssg] error: …` / `[vsaji] error: …`。仍要看 mpv 侧时再 grep
+   `Script evaluation failed` / `Could not get script output node` / `Disabling filter`。
 6. `--vf=vapoursynth=` 的参数里不能出现反斜杠或盘符（`:` 是参数分隔符）。
 7. `mpv --version` 不打印构建选项，判断 VS 支持用 `mpv --no-config --vf=help`。
 8. 想把「真正显示的画面」抓成图：走 JSON IPC（`--input-ipc-server=\\.\pipe\<名>`）
