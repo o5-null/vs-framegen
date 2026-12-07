@@ -36,7 +36,8 @@
 
 ## 已落地文件
 
-- `src/vsgpu_pilot.cpp`、`src/build_pilot.bat` → `bin/vsgpucopy.dll`
+- `src/vsgpu_pilot.cpp`、`src/vsgpu_cu.{h,cpp}`、`src/yuv_kernels.cu`、`src/build_pilot.bat`
+  → `bin/vsgpucopy.dll` 与 `bin/vsgpu_kernels.cubin`
 - `src/build_r82.bat` → `bin/vdlssg_r82.dll`（R82 头文件重编的 vdlssg，源码零改动）
 - `work/vk-interop/`：R82 构建、`vs_gpu_consume` 探针、各测试脚本与日志
 
@@ -53,3 +54,25 @@
 - Windows 上 VS 扩展模块按 pyd 所在目录解析依赖，包目录必须放齐依赖 DLL（本次复制了
   `/clang64/bin/*.dll`）；`vapoursynth.toml` 的库路径键必须是 `GetModuleFileNameW` 原样的
   反斜杠小写路径，否则 `vspipe`/`mpv` 找不到 Python。
+
+## 转换核与模块拆分
+
+`vsgpu_cu.{h,cpp}` 收口 CUDA 入口表、平面/信号量导入缓存与 cubin 加载；`yuv_kernels.cu` 只放
+`yuv_to_rgb`、`rgb_to_yuv` 两个核（`nvcc -cubin -arch=sm_86`，RTX 3080 是 sm_86）；
+`vsgpu_pilot.cpp` 只做编排。
+
+- `vsgpucopy.ToRGB(clip, matrix=1|2|3)` → `RGBS`。VS 没有整数平面 RGB，浮点平面的量纲正好是
+  VFG 内部用的那套。
+- `vsgpucopy.FromRGB(clip, subsampling=0|1|2, depth=8..16, matrix=...)` → YUV，色度按
+  子采样块左上角取值（最近邻）。
+
+验证（640×360 阶梯图）：ToRGB 与 CPU 公式最大误差 1e-5；ToRGB→FromRGB 往返三平面逐样本差 0；
+10 bit 黑（Y=64）→0.0009、白（Y=940）→0.998，说明 VS 的 16 bit 容器存的是 `2^bits-1` 原值，
+不是左移过的值。
+
+两个实现坑：导出平面带 `offset`，核里必须用 `base+offset`（漏掉会读到垃圾，表现为 G 变负）；
+G 的系数是 Cb 用 `-2*kb*(1-kb)/kg`、Cr 用 `-2*kr*(1-kr)/kg`，写反会让绿色整体偏移。
+
+性能（30 帧均值）：720p Copy 1.03 / ToRGB 0.87 ms；1080p Copy 1.83 / ToRGB 13.5 ms（均值 8.06，
+峰值 89.7）。1080p 的波动来自 VS 对 25 MB 浮点 RGB 平面逐帧 export 的显存记账
+（`VS_GPU_IMPORT_CHARGED_AGAIN 1`），不是核本身；VFG 自己持有 surface 时没有这笔开销。

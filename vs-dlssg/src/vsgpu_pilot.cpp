@@ -1,100 +1,34 @@
-// VapourSynth R82 GPU 驻留零拷贝试点。
+// VapourSynth R82 GPU 驻留试点插件。
 //
-// 过滤器 vsgpucopy.Copy：输入 GPU 驻留帧，逐平面通过 Vulkan/CUDA 外部内存互操作复制到一个新的
-// GPU 驻留帧，两端都不下载到 CPU。
+// 事件：vsgpucopy.Copy 逐平面零拷贝复制；ToRGB 把 GPU 上的 YUV 帧转成平面 RGB（gbrp）；
+// FromRGB 反向转回 YUV。三者都在 GPU 上完成，帧始终是 GPU 驻留帧（ffGPUOutput），
+// 不经过 CPU 回读。
 //
-// 与首版的差别（性能向）：
-//   * 按 memoryId 缓存 CUDA 外部内存导入，不再每帧 import/CloseHandle；
-//   * 输入平面用 VS 的 readySemaphore（导出成 CUDA 外部信号量）在流上等待，不再用
-//     waitGPUFrame 做主机往返；
-//   * 输出用自建 GPUTimeline，CUDA 在同一个流上 signal 之后才 setGPUPlaneProducer，
-//     core 侧等的是真正的 GPU 完成点。
+// CUDA 绑定、导入缓存与 cubin 加载在 vsgpu_cu.{h,cpp}，算子在 yuv_kernels.cu。
 #include <windows.h>
 #include <cuda.h>
 #include <vulkan/vulkan.h>
-
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
-#include <unordered_map>
-
 #include "VapourSynth4.h"
 #include "VSConstants4.h"
 #include "VSHelper4.h"
 #include "VSVulkan4.h"
+#include "vsgpu_cu.h"
 
 namespace {
 
 #define PKG_NS "vsgpucopy"
-#define MAX_IMPORTS 48
 
-struct Cu {
-  HMODULE lib = nullptr;
-  CUresult (*init)(unsigned) = nullptr;
-  CUresult (*deviceGetCount)(int*) = nullptr;
-  CUresult (*deviceGet)(CUdevice*, int) = nullptr;
-  CUresult (*deviceGetUuid)(CUuuid*, CUdevice) = nullptr;
-  CUresult (*primaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
-  CUresult (*ctxSetCurrent)(CUcontext) = nullptr;
-  CUresult (*streamCreate)(CUstream*, unsigned) = nullptr;
-  CUresult (*streamDestroy)(CUstream) = nullptr;
-  CUresult (*importExternalMemory)(CUexternalMemory*, const CUDA_EXTERNAL_MEMORY_HANDLE_DESC*) = nullptr;
-  CUresult (*externalMemoryGetMappedBuffer)(CUdeviceptr*, CUexternalMemory,
-                                            const CUDA_EXTERNAL_MEMORY_BUFFER_DESC*) = nullptr;
-  CUresult (*destroyExternalMemory)(CUexternalMemory) = nullptr;
-  CUresult (*importExternalSemaphore)(CUexternalSemaphore*,
-                                      const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC*) = nullptr;
-  CUresult (*destroyExternalSemaphore)(CUexternalSemaphore) = nullptr;
-  CUresult (*signalExternalSemaphoresAsync)(const CUexternalSemaphore*,
-                                            const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS*, unsigned,
-                                            CUstream) = nullptr;
-  CUresult (*waitExternalSemaphoresAsync)(const CUexternalSemaphore*,
-                                          const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS*, unsigned,
-                                          CUstream) = nullptr;
-  CUresult (*memcpy2DAsync)(const CUDA_MEMCPY2D*, CUstream) = nullptr;
-  CUresult (*getErrorName)(CUresult, const char**) = nullptr;
+enum class Mode { Copy, ToRgb, FromRgb };
 
-  bool load() {
-    if (lib) return true;
-    lib = LoadLibraryW(L"nvcuda.dll");
-    if (!lib) return false;
-    auto sym = [&](auto& fn, const char* name, const char* alt = nullptr) {
-      FARPROC p = GetProcAddress(lib, name);
-      if (!p && alt) p = GetProcAddress(lib, alt);
-      fn = reinterpret_cast<std::decay_t<decltype(fn)>>(p);
-      return fn != nullptr;
-    };
-    bool ok = true;
-    ok &= sym(init, "cuInit");
-    ok &= sym(deviceGetCount, "cuDeviceGetCount");
-    ok &= sym(deviceGet, "cuDeviceGet");
-    ok &= sym(deviceGetUuid, "cuDeviceGetUuid", "cuDeviceGetUuid_v2");
-    ok &= sym(primaryCtxRetain, "cuDevicePrimaryCtxRetain");
-    ok &= sym(ctxSetCurrent, "cuCtxSetCurrent", "cuCtxSetCurrent_v2");
-    ok &= sym(streamCreate, "cuStreamCreate");
-    ok &= sym(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
-    ok &= sym(importExternalMemory, "cuImportExternalMemory");
-    ok &= sym(externalMemoryGetMappedBuffer, "cuExternalMemoryGetMappedBuffer");
-    ok &= sym(destroyExternalMemory, "cuDestroyExternalMemory");
-    ok &= sym(importExternalSemaphore, "cuImportExternalSemaphore");
-    ok &= sym(destroyExternalSemaphore, "cuDestroyExternalSemaphore");
-    ok &= sym(signalExternalSemaphoresAsync, "cuSignalExternalSemaphoresAsync");
-    ok &= sym(waitExternalSemaphoresAsync, "cuWaitExternalSemaphoresAsync");
-    ok &= sym(memcpy2DAsync, "cuMemcpy2DAsync_v2", "cuMemcpy2DAsync");
-    ok &= sym(getErrorName, "cuGetErrorName");
-    return ok;
-  }
-
-  const char* err(CUresult rc) {
-    const char* name = nullptr;
-    return (getErrorName && getErrorName(rc, &name) == 0 && name) ? name : "CUDA error";
-  }
-};
-
-struct PlaneImport {
-  CUexternalMemory mem = nullptr;
-  CUdeviceptr ptr = 0;
-  size_t size = 0;
+// 一个平面的导入结果：基址 + 本平面在导出块里的偏移与行跨度。
+struct PlaneRef {
+  CUdeviceptr base = 0;
+  size_t offset = 0;
+  int pitch = 0;
 };
 
 struct Data {
@@ -102,18 +36,27 @@ struct Data {
   const VSVULKANAPI* vk = nullptr;
   VSCore* core = nullptr;
   VSNode* src = nullptr;
-  VSVideoInfo vi{};
-  Cu cu;
+  VSVideoInfo vi{};     // 输出信息
+  VSVideoInfo srcVi{};  // 输入信息
+  Mode mode = Mode::Copy;
+  int subX = 1, subY = 1;
+  int matrix = 1;  // 1=BT.709 2=BT.2020 3=BT.601
+
+  vsgpu::Cu cu;
   CUcontext ctx = nullptr;
   CUstream stream = nullptr;
   VSGPUTimeline* timeline = nullptr;
   CUexternalSemaphore outSem = nullptr;
   uint64_t timelineValue = 0;
-  std::unordered_map<uint64_t, PlaneImport> imports;       // key: memoryId
-  std::unordered_map<uint64_t, CUexternalSemaphore> sems;  // key: (uintptr_t)VkSemaphore
+  vsgpu::Imports imports;
+  vsgpu::Semaphores sems;
+  vsgpu::Kernels kernels;
+
   bool ready = false;
   char initError[512] = {};
 };
+
+HMODULE g_self = nullptr;
 
 bool cudaDeviceFor(Data& d, VkPhysicalDevice phys, CUdevice& out, std::string& error) {
   VkPhysicalDeviceIDProperties ids{};
@@ -140,76 +83,6 @@ bool cudaDeviceFor(Data& d, VkPhysicalDevice phys, CUdevice& out, std::string& e
   }
   error = "no CUDA device matches the Vulkan device UUID";
   return false;
-}
-
-/* 把 VS 的时间线信号量导入 CUDA，按 VkSemaphore 指针缓存 */
-bool importSemaphore(Data& d, VkSemaphore sem, CUexternalSemaphore& out, std::string& error) {
-  const uint64_t key = reinterpret_cast<uintptr_t>(sem);
-  auto it = d.sems.find(key);
-  if (it != d.sems.end()) {
-    out = it->second;
-    return true;
-  }
-  if (d.sems.size() >= MAX_IMPORTS) {
-    for (auto& kv : d.sems) d.cu.destroyExternalSemaphore(kv.second);
-    d.sems.clear();
-  }
-  VSVulkanExportedSemaphore exp{};
-  char msg[512] = {};
-  if (d.vk->exportGPUSemaphore(d.core, sem, &exp, msg, sizeof msg)) {
-    error = msg[0] ? msg : "exportGPUSemaphore failed";
-    return false;
-  }
-  CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC hd{};
-  hd.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32;
-  hd.handle.win32.handle = reinterpret_cast<void*>(exp.handle);
-  hd.flags = 0;
-  CUresult rc = d.cu.importExternalSemaphore(&out, &hd);
-  CloseHandle(reinterpret_cast<HANDLE>(exp.handle));
-  if (rc != CUDA_SUCCESS) {
-    error = std::string("cuImportExternalSemaphore: ") + d.cu.err(rc);
-    return false;
-  }
-  d.sems.emplace(key, out);
-  return true;
-}
-
-/* 导入平面显存（按 memoryId 缓存） */
-bool planePtr(Data& d, const VSVulkanExportedMemory& e, PlaneImport& out, std::string& error) {
-  auto it = d.imports.find(e.memoryId);
-  if (it != d.imports.end() && it->second.size >= e.size) {
-    out = it->second;
-    return true;
-  }
-  if (d.imports.size() >= MAX_IMPORTS) {
-    for (auto& kv : d.imports) d.cu.destroyExternalMemory(kv.second.mem);
-    d.imports.clear();
-  }
-  PlaneImport pi{};
-  CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
-  hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
-  hd.handle.win32.handle = reinterpret_cast<void*>(e.handle);
-  hd.size = e.memorySize;
-  hd.flags = 0;
-  CUresult rc = d.cu.importExternalMemory(&pi.mem, &hd);
-  if (rc != CUDA_SUCCESS) {
-    error = std::string("cuImportExternalMemory: ") + d.cu.err(rc);
-    return false;
-  }
-  CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
-  bd.offset = 0;
-  bd.size = e.memorySize;
-  bd.flags = 0;
-  rc = d.cu.externalMemoryGetMappedBuffer(&pi.ptr, pi.mem, &bd);
-  if (rc != CUDA_SUCCESS) {
-    error = std::string("cuExternalMemoryGetMappedBuffer: ") + d.cu.err(rc);
-    d.cu.destroyExternalMemory(pi.mem);
-    return false;
-  }
-  pi.size = e.memorySize;
-  d.imports.emplace(e.memoryId, pi);
-  out = pi;
-  return true;
 }
 
 bool initCuda(Data& d, std::string& error) {
@@ -241,7 +114,6 @@ bool initCuda(Data& d, std::string& error) {
     error = "cuStreamCreate failed";
     return false;
   }
-
   d.timeline = d.vk->createGPUTimeline(d.core, msg, sizeof msg);
   if (!d.timeline) {
     error = msg[0] ? msg : "createGPUTimeline failed";
@@ -263,7 +135,240 @@ bool initCuda(Data& d, std::string& error) {
     error = std::string("import timeline semaphore: ") + d.cu.err(rc);
     return false;
   }
+  if (d.mode != Mode::Copy) {
+    if (!d.kernels.load(d.cu, vsgpu::moduleDirectory(g_self) + L"\\vsgpu_kernels.cubin", error))
+      return false;
+  }
   d.ready = true;
+  return true;
+}
+
+/* 导入一个导出的平面，并按平面高度反推行跨度（导出尺寸即本平面大小）。 */
+bool planeRef(Data& d, const VSVulkanExportedMemory& e, int planeHeight, PlaneRef& out,
+              std::string& error) {
+  vsgpu::PlaneImport pi{};
+  if (!d.imports.get(d.cu, e, pi, error)) return false;
+  out.base = pi.ptr;
+  out.offset = e.offset;
+  out.pitch = planeHeight > 0 ? static_cast<int>(e.size / planeHeight) : 0;
+  return true;
+}
+
+/* 等输入帧的每个平面就绪（VS 用时间线信号量发布 readyValue）。 */
+bool waitInput(Data& d, const VSFrame* in, int planes, std::string& error) {
+  for (int p = 0; p < planes; p++) {
+    VSVulkanPlaneInfo pi{};
+    if (d.vk->getGPUPlane(in, p, &pi)) {
+      error = "getGPUPlane(input) failed";
+      return false;
+    }
+    if (!pi.readySemaphore) continue;
+    CUexternalSemaphore sem = nullptr;
+    if (!d.sems.get(d.cu, d.vk, d.core, pi.readySemaphore, sem, error)) return false;
+    CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wp{};
+    wp.params.fence.value = pi.readyValue;
+    wp.flags = 0;
+    CUexternalSemaphore list[1] = {sem};
+    if (d.cu.waitExternalSemaphoresAsync(list, &wp, 1, d.stream) != CUDA_SUCCESS) {
+      error = std::string("cuWaitExternalSemaphoresAsync: ") + d.cu.err(CUDA_ERROR_UNKNOWN);
+      return false;
+    }
+  }
+  return true;
+}
+
+/* 流上 signal 一次，再把这个值发布给输出帧的所有平面。 */
+bool publishOutput(Data& d, VSFrame* out, int planes, std::string& error) {
+  const uint64_t value = ++d.timelineValue;
+  CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sp{};
+  sp.params.fence.value = value;
+  sp.flags = 0;
+  CUexternalSemaphore list[1] = {d.outSem};
+  if (d.cu.signalExternalSemaphoresAsync(list, &sp, 1, d.stream) != CUDA_SUCCESS) {
+    error = std::string("cuSignalExternalSemaphoresAsync: ") + d.cu.err(CUDA_ERROR_UNKNOWN);
+    return false;
+  }
+  for (int p = 0; p < planes; p++) d.vk->setGPUPlaneProducer(out, p, d.timeline, value);
+  return true;
+}
+
+/* 逐平面拷贝（Copy 模式）。 */
+bool copyPlanes(Data& d, const VSFrame* in, VSFrame* out, std::string& error) {
+  const VSVideoInfo& vi = d.vi;
+  char msg[512] = {};
+  for (int p = 0; p < vi.format.numPlanes; p++) {
+    VSVulkanExportedMemory ein{}, eout{};
+    if (d.vk->exportGPUPlane(in, p, &ein, msg, sizeof msg)) {
+      error = msg[0] ? msg : "exportGPUPlane(input) failed";
+      return false;
+    }
+    if (d.vk->exportGPUPlane(out, p, &eout, msg, sizeof msg)) {
+      CloseHandle(reinterpret_cast<HANDLE>(ein.handle));
+      error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      return false;
+    }
+    const int h = p == 0 ? vi.height : (vi.height + 1) / 2;
+    PlaneRef pin{}, pout{};
+    const bool ok = planeRef(d, ein, h, pin, error) && planeRef(d, eout, h, pout, error);
+    CloseHandle(reinterpret_cast<HANDLE>(ein.handle));
+    CloseHandle(reinterpret_cast<HANDLE>(eout.handle));
+    if (!ok) return false;
+
+    CUDA_MEMCPY2D cp{};
+    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    cp.srcDevice = pin.base + static_cast<CUdeviceptr>(ein.offset);
+    cp.srcPitch = pin.pitch;
+    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    cp.dstDevice = pout.base + static_cast<CUdeviceptr>(eout.offset);
+    cp.dstPitch = pout.pitch;
+    cp.WidthInBytes = pin.pitch < pout.pitch ? pin.pitch : pout.pitch;
+    cp.Height = static_cast<size_t>(h);
+    if (d.cu.memcpy2DAsync(&cp, d.stream) != CUDA_SUCCESS) {
+      error = std::string("cuMemcpy2DAsync: ") + d.cu.err(CUDA_ERROR_UNKNOWN);
+      return false;
+    }
+  }
+  return true;
+}
+
+/* 颜色系数：1=BT.709 2=BT.2020 3=BT.601。 */
+void matrixCoef(int matrix, float& kr, float& kb) {
+  switch (matrix) {
+    case 2:
+      kr = 0.2627f;
+      kb = 0.0593f;
+      break;
+    case 3:
+      kr = 0.299f;
+      kb = 0.114f;
+      break;
+    default:
+      kr = 0.2126f;
+      kb = 0.0722f;
+      break;
+  }
+  if (kr < 0.0f) kr = 0.2126f;
+  if (kb < 0.0f) kb = 0.0722f;
+}
+
+bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error) {
+  const VSVideoInfo& svi = d.srcVi;
+  const VSVideoInfo& ovi = d.vi;
+  char msg[512] = {};
+
+  const int inPlanes = svi.format.numPlanes;
+  const int outPlanes = ovi.format.numPlanes;
+  if (inPlanes < 3 || outPlanes < 3) {
+    error = "convert needs a 3-plane source and output";
+    return false;
+  }
+
+  PlaneRef pin[3]{}, pout[3]{};
+  for (int p = 0; p < 3; p++) {
+    VSVulkanExportedMemory e{};
+    if (d.vk->exportGPUPlane(in, p, &e, msg, sizeof msg)) {
+      error = msg[0] ? msg : "exportGPUPlane(input) failed";
+      return false;
+    }
+    if (std::getenv("VSGPU_DEBUG"))
+      fprintf(stderr, "[vsgpu] in p%d off=%llu size=%llu mem=%llu pitch=%llu\n", p,
+              (unsigned long long)e.offset, (unsigned long long)e.size,
+              (unsigned long long)e.memorySize, (unsigned long long)(e.size / svi.height));
+    const int h = svi.format.colorFamily == cfRGB
+                      ? svi.height
+                      : (p == 0 ? svi.height : (svi.height + (1 << d.subY) - 1) >> d.subY);
+    const bool ok = planeRef(d, e, h, pin[p], error);
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
+    if (!ok) return false;
+  }
+  for (int p = 0; p < 3; p++) {
+    VSVulkanExportedMemory e{};
+    if (d.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {
+      error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      return false;
+    }
+    if (std::getenv("VSGPU_DEBUG"))
+      fprintf(stderr, "[vsgpu] out p%d off=%llu size=%llu mem=%llu pitch=%llu\n", p,
+              (unsigned long long)e.offset, (unsigned long long)e.size,
+              (unsigned long long)e.memorySize, (unsigned long long)(e.size / ovi.height));
+    const int h = ovi.format.colorFamily == cfRGB
+                      ? ovi.height
+                      : (p == 0 ? ovi.height : (ovi.height + (1 << d.subY) - 1) >> d.subY);
+    const bool ok = planeRef(d, e, h, pout[p], error);
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
+    if (!ok) return false;
+  }
+
+  // 8 bit 容器之外都按 16 bit 容器存放，实际数值范围是 2^bits-1；浮点平面是 0..1。
+  const int inBytesPer = svi.format.bytesPerSample;
+  const int outBytesPer = ovi.format.bytesPerSample;
+  const int64_t inMax = inBytesPer == 1 ? 255 : ((int64_t)1 << svi.format.bitsPerSample) - 1;
+  const int64_t outMax = outBytesPer == 1 ? 255 : ((int64_t)1 << ovi.format.bitsPerSample) - 1;
+  const float inTo8 = inBytesPer == 4 ? 1.0f
+                      : inBytesPer == 1 ? 1.0f
+                                       : 255.0f / static_cast<float>(inMax);
+  const float outFrom8 = outBytesPer == 4 ? 1.0f
+                         : outBytesPer == 1 ? 1.0f
+                                           : static_cast<float>(outMax) / 255.0f;
+
+  float kr = 0.2126f, kb = 0.0722f;
+  matrixCoef(d.matrix, kr, kb);
+  const float kg = 1.0f - kr - kb;
+
+  const int w = ovi.width, h = ovi.height;
+  const unsigned bx = 32, by = 8;
+  const unsigned gx = (static_cast<unsigned>(w) + bx - 1) / bx;
+  const unsigned gy = (static_cast<unsigned>(h) + by - 1) / by;
+
+  int rc = 0;
+  // 平面上可能带偏移，核里直接用平面首地址。
+  for (int p = 0; p < 3; p++) {
+    if (pin[p].offset) pin[p].base += static_cast<CUdeviceptr>(pin[p].offset);
+    if (pout[p].offset) pout[p].base += static_cast<CUdeviceptr>(pout[p].offset);
+  }
+  if (d.mode == Mode::ToRgb) {
+    const bool limited = true;
+    const float yOff = limited ? 16.0f : 0.0f;
+    const float yScale = limited ? 1.0f / 219.0f : 1.0f / 255.0f;
+    const float cOff = 128.0f;
+    const float cScale = limited ? 1.0f / 224.0f : 1.0f / 255.0f;
+    const float rv = 2.0f * (1.0f - kr);
+    const float bu = 2.0f * (1.0f - kb);
+    // G 的 Cb 系数跟 kb 走、Cr 系数跟 kr 走（写反会让绿色整体偏掉）
+    const float gu = -2.0f * kb * (1.0f - kb) / kg;
+    const float gv = -2.0f * kr * (1.0f - kr) / kg;
+    void* args[] = {(void*)&pin[0].base, (void*)&pin[0].pitch, (void*)&pin[1].base,
+                    (void*)&pin[1].pitch, (void*)&pin[2].base, (void*)&pin[2].pitch,
+                    (void*)&pout[2].base, (void*)&pout[2].pitch,  // R
+                    (void*)&pout[0].base, (void*)&pout[0].pitch,  // G
+                    (void*)&pout[1].base, (void*)&pout[1].pitch,  // B
+                    (void*)&w, (void*)&h, (void*)&d.subX, (void*)&d.subY,
+                    (void*)&svi.format.bytesPerSample, (void*)&ovi.format.bytesPerSample,
+                    (void*)&inTo8, (void*)&outFrom8, (void*)&yOff, (void*)&yScale, (void*)&cOff,
+                    (void*)&cScale, (void*)&rv, (void*)&gu, (void*)&gv, (void*)&bu};
+    rc = static_cast<int>(d.cu.launchKernel(d.kernels.yuvToRgb, gx, gy, 1, bx, by, 1, 0, d.stream,
+                                            args, nullptr));
+  } else {
+    const bool limited = true;
+    const float yGain = limited ? 219.0f : 255.0f;
+    const float yOff = limited ? 16.0f : 0.0f;
+    const float cGain = limited ? 224.0f : 255.0f;
+    void* args[] = {(void*)&pin[2].base, (void*)&pin[2].pitch,  // R
+                    (void*)&pin[0].base, (void*)&pin[0].pitch,  // G
+                    (void*)&pin[1].base, (void*)&pin[1].pitch,  // B
+                    (void*)&pout[0].base, (void*)&pout[0].pitch,
+                    (void*)&pout[1].base, (void*)&pout[1].pitch,
+                    (void*)&pout[2].base, (void*)&pout[2].pitch, (void*)&w, (void*)&h,
+                    (void*)&d.subX, (void*)&d.subY, (void*)&svi.format.bytesPerSample,
+                    (void*)&ovi.format.bytesPerSample, (void*)&inTo8, (void*)&outFrom8, (void*)&kr,
+                    (void*)&kb, (void*)&yGain, (void*)&yOff, (void*)&cGain};
+    rc = static_cast<int>(d.cu.launchKernel(d.kernels.rgbToYuv, gx, gy, 1, bx, by, 1, 0, d.stream,
+                                            args, nullptr));
+  }
+  if (rc != 0) {
+    error = std::string("cuLaunchKernel: ") + d.cu.err(static_cast<CUresult>(rc));
+    return false;
+  }
   return true;
 }
 
@@ -282,110 +387,33 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     vsapi->setFilterError(d->initError, frameCtx);
     return nullptr;
   }
-  /* CUDA 上下文是线程局部的：VS 工作线程不固定，每次取帧都要绑一次 */
+  // CUDA 上下文是线程局部的：VS 工作线程不固定，每次取帧都要绑一次。
   if (d->cu.ctxSetCurrent(d->ctx) != CUDA_SUCCESS) {
     vsapi->setFilterError("cuCtxSetCurrent failed", frameCtx);
     return nullptr;
   }
 
-  const VSVideoInfo& vi = d->vi;
   char msg[512] = {};
-
-  const VSFrame* in =
-      d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
+  const VSFrame* in = d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
   if (!in) {
     vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter failed", frameCtx);
     return nullptr;
   }
-
-  VSFrame* out = d->vk->newGPUVideoFrame(&vi.format, vi.width, vi.height, in, core);
+  VSFrame* out = d->vk->newGPUVideoFrame(&d->vi.format, d->vi.width, d->vi.height, in, core);
   if (!out) {
     vsapi->setFilterError("newGPUVideoFrame failed", frameCtx);
     return nullptr;
   }
 
-  /* 输入：导出 -> 导入 -> 流上等 readyValue */
-  for (int p = 0; p < vi.format.numPlanes; p++) {
-    VSVulkanPlaneInfo pi{};
-    if (d->vk->getGPUPlane(in, p, &pi)) {
-      vsapi->setFilterError("getGPUPlane(input) failed", frameCtx);
-      return nullptr;
-    }
-    if (pi.readySemaphore) {
-      CUexternalSemaphore sem = nullptr;
-      std::string error;
-      if (!importSemaphore(*d, pi.readySemaphore, sem, error)) {
-        vsapi->setFilterError(error.c_str(), frameCtx);
-        return nullptr;
-      }
-      CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wp{};
-      wp.params.fence.value = pi.readyValue;
-      wp.flags = 0;
-      CUexternalSemaphore waitList[1] = {sem};
-      CUresult rc = d->cu.waitExternalSemaphoresAsync(waitList, &wp, 1, d->stream);
-      if (rc != CUDA_SUCCESS) {
-        vsapi->setFilterError((std::string("cuWaitExternalSemaphoresAsync: ") + d->cu.err(rc)).c_str(),
-                              frameCtx);
-        return nullptr;
-      }
-    }
-  }
-
-  /* 逐平面拷贝，输出平面导入后缓存起来 */
-  for (int p = 0; p < vi.format.numPlanes; p++) {
-    VSVulkanExportedMemory ein{}, eout{};
-    if (d->vk->exportGPUPlane(in, p, &ein, msg, sizeof msg)) {
-      vsapi->setFilterError(msg[0] ? msg : "exportGPUPlane(input) failed", frameCtx);
-      return nullptr;
-    }
-    if (d->vk->exportGPUPlane(out, p, &eout, msg, sizeof msg)) {
-      CloseHandle(reinterpret_cast<HANDLE>(ein.handle));
-      vsapi->setFilterError(msg[0] ? msg : "exportGPUPlane(output) failed", frameCtx);
-      return nullptr;
-    }
-
-    PlaneImport pin{}, pout{};
-    std::string error;
-    bool ok = planePtr(*d, ein, pin, error) && planePtr(*d, eout, pout, error);
-    CloseHandle(reinterpret_cast<HANDLE>(ein.handle));
-    CloseHandle(reinterpret_cast<HANDLE>(eout.handle));
-    if (!ok) {
-      vsapi->setFilterError(error.c_str(), frameCtx);
-      return nullptr;
-    }
-
-    const int planeHeight = p == 0 ? vi.height : (vi.height + 1) / 2;
-    const size_t inPitch = static_cast<size_t>(ein.size / planeHeight);
-    const size_t outPitch = static_cast<size_t>(eout.size / planeHeight);
-    CUDA_MEMCPY2D cp{};
-    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.srcDevice = pin.ptr + static_cast<CUdeviceptr>(ein.offset);
-    cp.srcPitch = inPitch;
-    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.dstDevice = pout.ptr + static_cast<CUdeviceptr>(eout.offset);
-    cp.dstPitch = outPitch;
-    cp.WidthInBytes = inPitch < outPitch ? inPitch : outPitch;
-    cp.Height = static_cast<size_t>(planeHeight);
-    CUresult rc = d->cu.memcpy2DAsync(&cp, d->stream);
-    if (rc != CUDA_SUCCESS) {
-      vsapi->setFilterError((std::string("cuMemcpy2DAsync: ") + d->cu.err(rc)).c_str(), frameCtx);
-      return nullptr;
-    }
-  }
-
-  /* 一个信号量值覆盖本帧所有平面：signal 在流上排队，然后按值发布 */
-  const uint64_t value = ++d->timelineValue;
-  CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sp{};
-  sp.params.fence.value = value;
-  sp.flags = 0;
-  CUexternalSemaphore signalList[1] = {d->outSem};
-  CUresult rc = d->cu.signalExternalSemaphoresAsync(signalList, &sp, 1, d->stream);
-  if (rc != CUDA_SUCCESS) {
-    vsapi->setFilterError((std::string("cuSignalExternalSemaphoresAsync: ") + d->cu.err(rc)).c_str(),
-                          frameCtx);
+  std::string error;
+  if (!waitInput(*d, in, d->srcVi.format.numPlanes, error) ||
+      (d->mode == Mode::Copy ? !copyPlanes(*d, in, out, error)
+                             : !launchConvert(*d, in, out, error)) ||
+      !publishOutput(*d, out, d->vi.format.numPlanes, error)) {
+    vsapi->freeFrame(out);
+    vsapi->setFilterError(error.c_str(), frameCtx);
     return nullptr;
   }
-  for (int p = 0; p < vi.format.numPlanes; p++) d->vk->setGPUPlaneProducer(out, p, d->timeline, value);
   return out;
 }
 
@@ -393,26 +421,33 @@ void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
   (void)core;
   auto* d = static_cast<Data*>(instanceData);
   if (d->cu.lib) {
-    for (auto& kv : d->imports) d->cu.destroyExternalMemory(kv.second.mem);
-    for (auto& kv : d->sems) d->cu.destroyExternalSemaphore(kv.second);
+    d->imports.clear(d->cu);
+    d->sems.clear(d->cu);
     if (d->outSem) d->cu.destroyExternalSemaphore(d->outSem);
     if (d->stream) d->cu.streamDestroy(d->stream);
     if (d->timeline) d->vk->freeGPUTimeline(d->timeline);
+    d->kernels.unload(d->cu);
   }
   vsapi->freeNode(d->src);
   delete d;
 }
 
-void VS_CC create(const VSMap* in, VSMap* out, void* userData, VSCore* core, const VSAPI* vsapi) {
-  (void)userData;
+int mapInt(const VSMap* in, const VSAPI* vsapi, const char* key, int def) {
+  int err = 0;
+  const int64_t v = vsapi->mapGetInt(in, key, 0, &err);
+  return err ? def : static_cast<int>(v);
+}
+
+void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
+                        const VSAPI* vsapi) {
   int err = 0;
   VSNode* node = vsapi->mapGetNode(in, "clip", 0, &err);
   if (err || !node) {
     vsapi->mapSetError(out, PKG_NS ": clip is required");
     return;
   }
-  VSVideoInfo vi = *vsapi->getVideoInfo(node);
-  if (vi.format.colorFamily == cfUndefined || vi.width <= 0 || vi.height <= 0) {
+  const VSVideoInfo& svi = *vsapi->getVideoInfo(node);
+  if (svi.format.colorFamily == cfUndefined || svi.width <= 0 || svi.height <= 0) {
     vsapi->freeNode(node);
     vsapi->mapSetError(out, PKG_NS ": constant format required");
     return;
@@ -423,15 +458,71 @@ void VS_CC create(const VSMap* in, VSMap* out, void* userData, VSCore* core, con
   d->vk = vsapi->getVulkanAPI();
   d->core = core;
   d->src = node;
-  d->vi = vi;
+  d->srcVi = svi;
+  d->vi = svi;
+  d->mode = mode;
+  d->matrix = mapInt(in, vsapi, "matrix", 1);
+
+  if (mode == Mode::Copy) {
+    d->subX = svi.format.subSamplingW;
+    d->subY = svi.format.subSamplingH;
+  } else if (mode == Mode::ToRgb) {
+    if (svi.format.colorFamily != cfYUV || svi.format.numPlanes != 3) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, PKG_NS ": ToRGB needs a 3-plane YUV source");
+      return;
+    }
+    d->subX = svi.format.subSamplingW;
+    d->subY = svi.format.subSamplingH;
+    // 输出用 VS 的浮点 RGB（RGBS）：VS 没有整数平面 RGB，浮点平面正好也是 VFG 内部用的量纲。
+    d->vi.format = {};
+    d->vi.format.colorFamily = cfRGB;
+    d->vi.format.sampleType = stFloat;
+    d->vi.format.bitsPerSample = 32;
+    d->vi.format.bytesPerSample = 4;
+    d->vi.format.numPlanes = 3;
+    d->vi.width = svi.width;
+    d->vi.height = svi.height;
+    d->vi.numFrames = svi.numFrames;
+    d->vi.fpsNum = svi.fpsNum;
+    d->vi.fpsDen = svi.fpsDen;
+  } else {
+    if (svi.format.colorFamily != cfRGB || svi.format.numPlanes != 3) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, PKG_NS ": FromRGB needs a 3-plane RGB source");
+      return;
+    }
+    // subsampling: 1=4:2:0 2=4:2:2 0=4:4:4
+    const int ss = mapInt(in, vsapi, "subsampling", 1);
+    const int depth = mapInt(in, vsapi, "depth", 8);
+    d->subX = ss == 0 ? 0 : 1;
+    d->subY = ss == 1 ? 1 : 0;
+    d->vi.format = {};
+    d->vi.format.colorFamily = cfYUV;
+    d->vi.format.sampleType = stInteger;
+    d->vi.format.bitsPerSample = depth;
+    d->vi.format.bytesPerSample = depth > 8 ? 2 : 1;
+    d->vi.format.subSamplingW = d->subX;
+    d->vi.format.subSamplingH = d->subY;
+    d->vi.format.numPlanes = 3;
+    d->vi.width = svi.width;
+    d->vi.height = svi.height;
+    d->vi.numFrames = svi.numFrames;
+    d->vi.fpsNum = svi.fpsNum;
+    d->vi.fpsDen = svi.fpsDen;
+  }
 
   std::string error;
   if (!initCuda(*d, error))
     snprintf(d->initError, sizeof d->initError, PKG_NS ": %s", error.c_str());
 
   VSFilterDependency deps[1] = {{node, rpStrictSpatial}};
-  VSNode* outNode = vsapi->createVideoFilterEx2(PKG_NS ".Copy", &d->vi, getFrame, freeFilter,
-                                                fmParallel, ffGPUOutput, deps, 1, d, core);
+  const char* name = mode == Mode::Copy ? PKG_NS ".Copy"
+                                        : (mode == Mode::ToRgb ? PKG_NS ".ToRGB" : PKG_NS ".FromRGB");
+  VSNode* outNode = vsapi->createVideoFilterEx2(name, &d->vi, getFrame, freeFilter, fmParallel,
+                                                ffGPUOutput, deps, 1, d, core);
   if (!outNode) {
     vsapi->freeNode(node);
     delete d;
@@ -441,10 +532,33 @@ void VS_CC create(const VSMap* in, VSMap* out, void* userData, VSCore* core, con
   vsapi->mapSetNode(out, "clip", outNode, 0);
 }
 
+void VS_CC createCopy(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) {
+  createCommon(in, out, Mode::Copy, core, vsapi);
+}
+
+void VS_CC createToRgb(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) {
+  createCommon(in, out, Mode::ToRgb, core, vsapi);
+}
+
+void VS_CC createFromRgb(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) {
+  createCommon(in, out, Mode::FromRgb, core, vsapi);
+}
+
 }  // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                     reinterpret_cast<LPCWSTR>(&VapourSynthPluginInit2), &g_self);
+  const int coreApi = vspapi->getAPIVersion();
+  const int apiVersion =
+      coreApi < VAPOURSYNTH_API_VERSION ? coreApi : VAPOURSYNTH_API_VERSION;
   vspapi->configPlugin("com.example.vsgpucopy", PKG_NS, "VS R82 GPU zero-copy pilot",
-                       VS_MAKE_VERSION(1, 0), VAPOURSYNTH_API_VERSION, 0, plugin);
-  vspapi->registerFunction("Copy", "clip:vnode:gpu;", "clip:vnode:gpu;", create, nullptr, plugin);
+                       VS_MAKE_VERSION(1, 1), apiVersion, 0, plugin);
+  vspapi->registerFunction("Copy", "clip:vnode:gpu;", "clip:vnode:gpu;", createCopy, nullptr,
+                           plugin);
+  vspapi->registerFunction("ToRGB", "clip:vnode:gpu;matrix:int:opt;", "clip:vnode:gpu;", createToRgb,
+                           nullptr, plugin);
+  vspapi->registerFunction("FromRGB",
+                           "clip:vnode:gpu;subsampling:int:opt;depth:int:opt;matrix:int:opt;",
+                           "clip:vnode:gpu;", createFromRgb, nullptr, plugin);
 }

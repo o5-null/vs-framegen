@@ -1,0 +1,100 @@
+// YUV ⇄ 平面 RGB 的 CUDA 核，由 nvcc 编成 cubin 交给插件按名字加载。
+//
+// 所有运算先换算成「8 bit 单位」（0..255）再按 BT.601/709/2020 的系数做矩阵，
+// 这样 8/10/12/16 bit 与 limited/full 只影响传进来的几个标量，核本身不用分支。
+#include <cuda_runtime.h>
+
+namespace {
+
+__device__ __forceinline__ float load8(const unsigned char* p, int pitch, int x, int y, int bytes,
+                                       float to8) {
+  const unsigned char* row = p + static_cast<size_t>(y) * pitch;
+  if (bytes == 1) return static_cast<float>(row[x]) * to8;
+  if (bytes == 4) return reinterpret_cast<const float*>(row)[x] * 255.0f;
+  return static_cast<float>(reinterpret_cast<const unsigned short*>(row)[x]) * to8;
+}
+
+__device__ __forceinline__ void store8(unsigned char* p, int pitch, int x, int y, float v,
+                                       float from8) {
+  int i = __float2int_rn(v * from8);
+  i = i < 0 ? 0 : (i > 255 ? 255 : i);
+  p[static_cast<size_t>(y) * pitch + x] = static_cast<unsigned char>(i);
+}
+
+__device__ __forceinline__ void store16(unsigned char* p, int pitch, int x, int y, float v,
+                                        float from8) {
+  int i = __float2int_rn(v * from8);
+  i = i < 0 ? 0 : (i > 65535 ? 65535 : i);
+  reinterpret_cast<unsigned short*>(p + static_cast<size_t>(y) * pitch)[x] =
+      static_cast<unsigned short>(i);
+}
+
+__device__ __forceinline__ void store32(unsigned char* p, int pitch, int x, int y, float v) {
+  reinterpret_cast<float*>(p + static_cast<size_t>(y) * pitch)[x] = v / 255.0f;
+}
+
+__device__ __forceinline__ void storeOut(unsigned char* p, int pitch, int x, int y, int bytes,
+                                         float v, float from8) {
+  if (bytes == 1)
+    store8(p, pitch, x, y, v, from8);
+  else if (bytes == 4)
+    store32(p, pitch, x, y, v);
+  else
+    store16(p, pitch, x, y, v, from8);
+}
+
+}  // namespace
+
+// yuv -> 平面 RGB（gbrp 的平面顺序由主机传指针决定）
+extern "C" __global__ void yuv_to_rgb(const unsigned char* yp, int ypitch,
+                                      const unsigned char* up, int upitch,
+                                      const unsigned char* vp, int vpitch, unsigned char* rp,
+                                      int rpitch, unsigned char* gp, int gpitch,
+                                      unsigned char* bp, int bpitch, int width, int height,
+                                      int subX, int subY, int inBytes, int outBytes, float inTo8,
+                                      float outFrom8, float yOff, float yScale, float cOff,
+                                      float cScale, float rv, float gu, float gv, float bu) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height) return;
+
+  const float yn = (load8(yp, ypitch, x, y, inBytes, inTo8) - yOff) * yScale;
+  const float cb = (load8(up, upitch, x >> subX, y >> subY, inBytes, inTo8) - cOff) * cScale;
+  const float cr = (load8(vp, vpitch, x >> subX, y >> subY, inBytes, inTo8) - cOff) * cScale;
+
+  const float R = yn + rv * cr;
+  const float G = yn + gu * cb + gv * cr;
+  const float B = yn + bu * cb;
+  storeOut(rp, rpitch, x, y, outBytes, R * 255.0f, outFrom8);
+  storeOut(gp, gpitch, x, y, outBytes, G * 255.0f, outFrom8);
+  storeOut(bp, bpitch, x, y, outBytes, B * 255.0f, outFrom8);
+}
+
+// 平面 RGB -> yuv。色度按子采样块左上角的像素取值（最近邻），足够快且可逆性够用。
+extern "C" __global__ void rgb_to_yuv(const unsigned char* rp, int rpitch,
+                                      const unsigned char* gp, int gpitch,
+                                      const unsigned char* bp, int bpitch, unsigned char* yp,
+                                      int ypitch, unsigned char* up, int upitch,
+                                      unsigned char* vp, int vpitch, int width, int height,
+                                      int subX, int subY, int inBytes, int outBytes, float inTo8,
+                                      float outFrom8, float kr1, float kb1, float yGain,
+                                      float yOffset, float cGain) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height) return;
+
+  const float kg = 1.0f - kr1 - kb1;
+  const bool chroma = (x & ((1 << subX) - 1)) == 0 && (y & ((1 << subY) - 1)) == 0;
+
+  const float R = load8(rp, rpitch, x, y, inBytes, inTo8);
+  const float G = load8(gp, gpitch, x, y, inBytes, inTo8);
+  const float B = load8(bp, bpitch, x, y, inBytes, inTo8);
+  const float Y = kr1 * R + kg * G + kb1 * B;
+
+  storeOut(yp, ypitch, x, y, outBytes, Y / 255.0f * yGain + yOffset, outFrom8);
+  if (!chroma) return;
+  const float U = (B - Y) / (2.0f * (1.0f - kb1));
+  const float V = (R - Y) / (2.0f * (1.0f - kr1));
+  storeOut(up, upitch, x >> subX, y >> subY, outBytes, U / 255.0f * cGain + 128.0f, outFrom8);
+  storeOut(vp, vpitch, x >> subX, y >> subY, outBytes, V / 255.0f * cGain + 128.0f, outFrom8);
+}
