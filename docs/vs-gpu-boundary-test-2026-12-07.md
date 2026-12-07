@@ -2,8 +2,10 @@
 
 ## 结论
 
-1. **VS 可以在该 fork 里跑起来**（VapourSynth R65，脚本 API 0x30002），`--vf=vapoursynth=...` 可与 `--hwdec=nvdec`、`--vo=gpu-next --gpu-api=vulkan` 并存。
-2. **但 GPU 内计算做不到**：VS API 只有 CPU 帧类型（`VideoFrame/RawFrame/FramePtr`），mpv 侧 `video/filter/vf_vapoursynth.c` 只映射 `mp_regular_imgfmt`（124-166、614、779-784 行）。进入 VS 必然 `HW-downloading`，离开 VS 是普通 `yuv420p` 再上传。
+> 版本更正：本机 MSYS2 只有 `mingw-w64-clang-x86_64-vapoursynth 65-8`（R65），而 VS 最新为 **R82**。R82 已支持 GPU 驻留帧（`ffGPUOutput`、`getNodeResidency`、`VSVULKANAPI`、VSScript `sgfAllowGPUResident`），R65 没有。因此下列"VS 没有 GPU 帧"只适用于 R65 实测环境；对 R82 的正确表述见本节第 2 条。
+
+1. **VS 可以在该 fork 里跑起来**（实测为 VapourSynth R65，脚本 API 0x30002；与最新 R82 有差距），`--vf=vapoursynth=...` 可与 `--hwdec=nvdec`、`--vo=gpu-next --gpu-api=vulkan` 并存。
+2. **mpv 侧仍是 CPU 边界**：mpv 的 `vf_vapoursynth.c`（本 fork 与 mpv master 均如此，883 行）用 `getOutputNode()`；R82 头文件明确写它"automatically inserted GPUDownload, so the frames these nodes produce are always CPU readable"。要保留 GPU 帧必须改用 `getOutputNodeEx(index, sgfAllowGPUResident)`，且 mpv 得能消费 Vulkan 帧——当前只映射 `mp_regular_imgfmt`（124-166、614、779-784 行）。所以 R65 下是 `HW-downloading`，R82 下默认行为也是下载。
 3. 即使插件内部在 GPU 上算（`vdlssg.FrameGen` 走 D3D12 + NGX），每帧数据仍要 CPU 往返：
    - `[autoconvert] HW-downloading from cuda` → `Converting nv12 -> yuv420p`
    - 插件自报 `GPU YUV readback: 8-bit packed, 2350080 bytes/frame`（1920×816×1.5）
