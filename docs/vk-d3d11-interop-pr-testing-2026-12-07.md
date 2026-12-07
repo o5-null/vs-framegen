@@ -90,3 +90,35 @@ PASSED: 0 failure(s)
 2. 评估是否让输出侧优先走 **d3d11→vulkan 直传进 VO**（省掉 d3d11→cuda→libplacebo 的第二次转换），需要改 autoconvert 候选顺序或给 Vulkan VO 增加 IMGFMT_D3D11 的 hwdec 映射。
 3. 若管线需要 **D3D12**（DLSS-G），这些 PR 不够：需要在 FFmpeg 侧补 D3D12 ↔ Vulkan 的 transfer/derive（D3D12 资源是 placed resource，不能直接共享句柄给 Vulkan，需经 D3D11on12 或堆共享 + 适配转换）。这是当前方案最大的未知。
 4. 上游状态：作者账号停用、评审停滞；长期应把这套改动维护成自己的 patch series 并锁定 FFmpeg/MPV 版本，而不是等上游合并。
+
+## 后续验证（同日）：warning 修正与 d3d11→vulkan 直达 VO
+
+本地在 mpv 分支上追加补丁（commit `2e72ab7ab`，patch 存于 `work/vk-interop/patches/0001-vf_d3d11vpp-warn-only-on-fallback.patch`）：把 “No D3D11 video output … copied through system memory” 的 warning 移入真正的 standalone fallback 分支，派生成功时不再误报。复跑 `mpv-fix-nvdec.log`：派生成功且 warning 消失，链路仍为 nvdec → d3d11vpp → cuda → VO。
+
+**直连 d3d11→vulkan 进 VO 的验证**（`06-e2e-swdc.sh`，软解 + d3d11vpp）：
+
+```
+[1.254][i][d3d11vpp] Derived a D3D11 device from the VO Vulkan device
+[1.272][i][autoconvert] HW-uploading to d3d11
+[1.278][i][hwupload] upload nv12 -> d3d11[nv12]
+[1.310][i][autoconvert] HW-uploading to vulkan
+[1.310][i][hwupload] upload d3d11 -> vulkan[nv12]
+[1.314][v][vf] [out] 1920x816 vulkan[nv12]
+[1.319][i][cplayer] VO: [gpu-next] 1920x816 vulkan[nv12]
+```
+
+结论：**转移产生的 IMGFMT_VULKAN 帧可以被 Vulkan VO 正常接收和渲染**，PR 的 d3d11→vulkan transfer 在 VO 消费端成立。
+
+**但“d3d11va 解码 → vpp → VO”单体链路仍不通**：`--hwdec=d3d11va --gpu-api=vulkan` 时 ra_hwdec 的 d3d11va 驱动在 Vulkan RA 上下文里加载失败（`Loading failed.`），`vd_lavc.c:584 hwdec_create_dev()` 在非 copying 路径下只查 `hwdec_devs`，查不到就直接放弃 → `[vd] Could not create device.` → 退化为软解。要打通该链路需要两处新改动（PR 未包含）：
+
+1. `vd_lavc`：非 copying 的 hwdec 在 `hwdec_devs` 查不到 ctx 时，允许从 VO 的 Vulkan ctx 派生 D3D11 设备（复用 vf_d3d11vpp 的派生逻辑抽成公共 helper），或在显式指定 hwdec 时退回 `create_dev`。
+2. `vo_gpu_next query_format()`：对 `IMGFMT_D3D11` 返回支持（当存在可派生的 Vulkan ctx），否则解码器选择阶段就拒绝 d3d11va。
+3. 还要保证解码器设备与 vf_d3d11vpp/VO 使用同一 D3D11 设备（同源派生），否则 d3d11 帧跨设备无法直接处理；解码器目前不向 `hwdec_devs` 注册自己的设备，可能需要新增注册。
+
+收益：可省掉 nvdec 链里 cuda→d3d11 与 d3d11→cuda 两次直传中的一次（实测每次 0.27–0.55ms），并让 d3d11vpp 直接吃解码帧。
+
+## 最终判定
+
+- 现状可用基座：`nvdec → cuda→d3d11 → d3d11vpp → d3d11→cuda → Vulkan VO`（或 d3d11→vulkan，当 cuda interop 未加载时），全程 GPU 直传、字节正确。
+- 一次性直传链路需要额外 mpv 侧改动（见上），PR 本身不提供。
+- Vulkan Video 解码在本机不可用；D3D12 未覆盖。
