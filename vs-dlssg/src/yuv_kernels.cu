@@ -98,3 +98,76 @@ extern "C" __global__ void rgb_to_yuv(const unsigned char* rp, int rpitch,
   storeOut(up, upitch, x >> subX, y >> subY, outBytes, U / 255.0f * cGain + 128.0f, outFrom8);
   storeOut(vp, vpitch, x >> subX, y >> subY, outBytes, V / 255.0f * cGain + 128.0f, outFrom8);
 }
+
+// yuv -> 打包 RGBA（VFG 的输入面）：10 bit 模式是 R10G10B10A2，8 bit 模式是 RGBA8。
+extern "C" __global__ void yuv_to_rgba(const unsigned char* yp, int ypitch,
+                                       const unsigned char* up, int upitch,
+                                       const unsigned char* vp, int vpitch, unsigned int* out,
+                                       int outPitchPixels, int width, int height, int subX, int subY,
+                                       int inBytes, float inTo8, float yOff, float yScale,
+                                       float cOff, float cScale, float rv, float gu, float gv,
+                                       float bu, int eightBit) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height) return;
+
+  const float yn = (load8(yp, ypitch, x, y, inBytes, inTo8) - yOff) * yScale;
+  const float cb = (load8(up, upitch, x >> subX, y >> subY, inBytes, inTo8) - cOff) * cScale;
+  const float cr = (load8(vp, vpitch, x >> subX, y >> subY, inBytes, inTo8) - cOff) * cScale;
+
+  const float R = yn + rv * cr;
+  const float G = yn + gu * cb + gv * cr;
+  const float B = yn + bu * cb;
+
+  int r = __float2int_rn(R * 255.0f);
+  int g = __float2int_rn(G * 255.0f);
+  int b = __float2int_rn(B * 255.0f);
+  r = r < 0 ? 0 : (r > 255 ? 255 : r);
+  g = g < 0 ? 0 : (g > 255 ? 255 : g);
+  b = b < 0 ? 0 : (b > 255 ? 255 : b);
+
+  unsigned int px;
+  if (eightBit) {
+    px = static_cast<unsigned int>(r) | (static_cast<unsigned int>(g) << 8) |
+         (static_cast<unsigned int>(b) << 16) | (255u << 24);
+  } else {
+    px = (static_cast<unsigned int>(r * 1023 / 255)) |
+         (static_cast<unsigned int>(g * 1023 / 255) << 10) |
+         (static_cast<unsigned int>(b * 1023 / 255) << 20) | (3u << 30);
+  }
+  out[static_cast<size_t>(y) * outPitchPixels + x] = px;
+}
+
+// 打包 RGBA -> yuv。色度同样取子采样块左上角的像素。
+extern "C" __global__ void rgba_to_yuv(const unsigned int* in, int inPitchPixels,
+                                       unsigned char* yp, int ypitch, unsigned char* up,
+                                       int upitch, unsigned char* vp, int vpitch, int width,
+                                       int height, int subX, int subY, int outBytes,
+                                       float outFrom8, float krY, float kbY, float yGain,
+                                       float yOffset, float cGain, int eightBit) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height) return;
+
+  const unsigned int px = in[static_cast<size_t>(y) * inPitchPixels + x];
+  float R, G, B;
+  if (eightBit) {
+    R = static_cast<float>(px & 0xFFu);
+    G = static_cast<float>((px >> 8) & 0xFFu);
+    B = static_cast<float>((px >> 16) & 0xFFu);
+  } else {
+    R = static_cast<float>((px >> 0) & 0x3FFu) * 255.0f / 1023.0f;
+    G = static_cast<float>((px >> 10) & 0x3FFu) * 255.0f / 1023.0f;
+    B = static_cast<float>((px >> 20) & 0x3FFu) * 255.0f / 1023.0f;
+  }
+
+  const float kg = 1.0f - krY - kbY;
+  const bool chroma = (x & ((1 << subX) - 1)) == 0 && (y & ((1 << subY) - 1)) == 0;
+  const float Y = krY * R + kg * G + kbY * B;
+  storeOut(yp, ypitch, x, y, outBytes, Y / 255.0f * yGain + yOffset, outFrom8);
+  if (!chroma) return;
+  const float U = (B - Y) / (2.0f * (1.0f - kbY));
+  const float V = (R - Y) / (2.0f * (1.0f - krY));
+  storeOut(up, upitch, x >> subX, y >> subY, outBytes, U / 255.0f * cGain + 128.0f, outFrom8);
+  storeOut(vp, vpitch, x >> subX, y >> subY, outBytes, V / 255.0f * cGain + 128.0f, outFrom8);
+}

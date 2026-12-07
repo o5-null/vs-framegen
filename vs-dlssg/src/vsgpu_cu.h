@@ -76,6 +76,8 @@ struct Kernels {
   CUmodule module = nullptr;
   CUfunction yuvToRgb = nullptr;
   CUfunction rgbToYuv = nullptr;
+  CUfunction yuvToRgba = nullptr;
+  CUfunction rgbaToYuv = nullptr;
   bool load(Cu& cu, const std::wstring& cubinPath, std::string& error);
   void unload(Cu& cu);
 };

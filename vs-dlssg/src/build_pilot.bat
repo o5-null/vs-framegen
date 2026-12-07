@@ -21,7 +21,7 @@ rem Kernels: RTX 3080 is sm_86, so the cubin has to be built for it.
 if errorlevel 1 (popd & exit /b 1)
 
 call "%VCVARS%" >nul
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DVS_USE_LATEST_API /I"%VS_INCLUDE%" /I"%VULKAN_SDK%\Include" /I"%CUDA_INC%" /Fo:"%ROOT%..\obj\pilot\\" /Fe:"%ROOT%..\bin\vsgpucopy.dll" vsgpu_pilot.cpp vsgpu_cu.cpp /link /DLL /SUBSYSTEM:WINDOWS /LIBPATH:"%VULKAN_SDK%\Lib" vulkan-1.lib advapi32.lib
+cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DVS_USE_LATEST_API /I"%VS_INCLUDE%" /I"%VULKAN_SDK%\Include" /I"%CUDA_INC%" /Fo:"%ROOT%..\obj\pilot\\" /Fe:"%ROOT%..\bin\vsgpucopy.dll" vsgpu_pilot.cpp vsgpu_cu.cpp vfg_session.cpp /link /DLL /SUBSYSTEM:WINDOWS /LIBPATH:"%VULKAN_SDK%\Lib" vulkan-1.lib advapi32.lib
 
 set RC=%errorlevel%
 popd

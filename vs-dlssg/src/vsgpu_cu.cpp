@@ -126,8 +126,10 @@ bool Kernels::load(Cu& cu, const std::wstring& cubinPath, std::string& error) {
     return false;
   }
   if (cu.moduleGetFunction(&yuvToRgb, module, "yuv_to_rgb") != CUDA_SUCCESS ||
-      cu.moduleGetFunction(&rgbToYuv, module, "rgb_to_yuv") != CUDA_SUCCESS) {
-    error = "cubin is missing yuv_to_rgb / rgb_to_yuv";
+      cu.moduleGetFunction(&rgbToYuv, module, "rgb_to_yuv") != CUDA_SUCCESS ||
+      cu.moduleGetFunction(&yuvToRgba, module, "yuv_to_rgba") != CUDA_SUCCESS ||
+      cu.moduleGetFunction(&rgbaToYuv, module, "rgba_to_yuv") != CUDA_SUCCESS) {
+    error = "cubin is missing yuv_to_rgb / rgb_to_yuv / yuv_to_rgba / rgba_to_yuv";
     unload(cu);
     return false;
   }
@@ -140,6 +142,8 @@ void Kernels::unload(Cu& cu) {
   module = nullptr;
   yuvToRgb = nullptr;
   rgbToYuv = nullptr;
+  yuvToRgba = nullptr;
+  rgbaToYuv = nullptr;
 }
 
 std::wstring moduleDirectory(HMODULE self) {

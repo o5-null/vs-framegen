@@ -76,3 +76,19 @@ G 的系数是 Cb 用 `-2*kb*(1-kb)/kg`、Cr 用 `-2*kr*(1-kr)/kg`，写反会�
 性能（30 帧均值）：720p Copy 1.03 / ToRGB 0.87 ms；1080p Copy 1.83 / ToRGB 13.5 ms（均值 8.06，
 峰值 89.7）。1080p 的波动来自 VS 对 25 MB 浮点 RGB 平面逐帧 export 的显存记账
 （`VS_GPU_IMPORT_CHARGED_AGAIN 1`），不是核本身；VFG 自己持有 surface 时没有这笔开销。
+
+## 接入 VFG：GPU 驻留插帧
+
+`vsgpucopy.Interp(clip)` 做 2× 插帧：偶数帧原样拷贝，奇数帧把前后两帧用核转成打包 RGBA 写进
+`VfgSession::deviceSrcSlot(0/1)`，调 `generateDevice(1)` 插一张，再从 `deviceDstSlot(0)` 用核转回 YUV。
+全程 GPU 帧，没有 CPU 回读（测试里只有 `GPUDownload` 读数那一层）。
+
+验证：两帧亮度 40 / 100 的合成片段，输出三帧亮度 `[40, 77, 100]`，中间值由引擎自己插出来。
+
+耗时（会话表面复用后）：720p 4.84 ms/插帧帧，1080p 7.38 ms/插帧帧，随面积近似线性——之前
+`ToRGB` 在 1080p 的 13.5 ms/89 ms 尖峰没有再出现，说明那是浮点 RGB 平面逐帧 export 的记账，
+不是核或引擎的成本。
+
+两个坑：`VfgSession::acquire` 之后必须 `prepare()`，否则 `deviceSrcSlot` 返回 0、核直接踩空
+（表现为 `cuStreamSynchronize failed`）；会话会在本线程切换当前 CUDA 上下文，每次走自己的流之前
+都要 `cuCtxSetCurrent`，`generateDevice` 回来后也要重新绑。

@@ -11,18 +11,20 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include "VapourSynth4.h"
 #include "VSConstants4.h"
 #include "VSHelper4.h"
 #include "VSVulkan4.h"
 #include "vsgpu_cu.h"
+#include "vfg_session.h"
 
 namespace {
 
 #define PKG_NS "vsgpucopy"
 
-enum class Mode { Copy, ToRgb, FromRgb };
+enum class Mode { Copy, ToRgb, FromRgb, Interp };
 
 // 一个平面的导入结果：基址 + 本平面在导出块里的偏移与行跨度。
 struct PlaneRef {
@@ -51,6 +53,10 @@ struct Data {
   vsgpu::Imports imports;
   vsgpu::Semaphores sems;
   vsgpu::Kernels kernels;
+
+  vfg::VfgSession* session = nullptr;
+  bool eightBit = false;
+  std::mutex lock;  // 插帧要在同一对源面/插值面上串行执行
 
   bool ready = false;
   char initError[512] = {};
@@ -372,6 +378,120 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
   return true;
 }
 
+/* 把一帧 YUV（GPU）转成 VFG 的打包 RGBA 源面。 */
+bool toSessionSlot(Data& d, const VSFrame* f, int slot, std::string& error) {
+  const VSVideoInfo& svi = d.srcVi;
+  // 会话可能在本线程上换过当前上下文，核要用自己的上下文和流。
+  if (d.cu.ctxSetCurrent(d.ctx) != CUDA_SUCCESS) {
+    error = "cuCtxSetCurrent failed";
+    return false;
+  }
+  char msg[512] = {};
+  PlaneRef pin[3]{};
+  for (int p = 0; p < 3; p++) {
+    VSVulkanExportedMemory e{};
+    if (d.vk->exportGPUPlane(f, p, &e, msg, sizeof msg)) {
+      error = msg[0] ? msg : "exportGPUPlane(input) failed";
+      return false;
+    }
+    const int h = p == 0 ? svi.height : (svi.height + (1 << d.subY) - 1) >> d.subY;
+    const bool ok = planeRef(d, e, h, pin[p], error);
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
+    if (!ok) return false;
+    pin[p].base += static_cast<CUdeviceptr>(pin[p].offset);
+  }
+
+  float kr = 0.2126f, kb = 0.0722f;
+  matrixCoef(d.matrix, kr, kb);
+  const float kg = 1.0f - kr - kb;
+  int inBytes = svi.format.bytesPerSample;
+  const int64_t inMax = inBytes == 1 ? 255 : ((int64_t)1 << svi.format.bitsPerSample) - 1;
+  float inTo8 = inBytes == 1 || inBytes == 4 ? 1.0f : 255.0f / static_cast<float>(inMax);
+  float yOff = 16.0f, yScale = 1.0f / 219.0f, cOff = 128.0f, cScale = 1.0f / 224.0f;
+  const float rv = 2.0f * (1.0f - kr);
+  const float bu = 2.0f * (1.0f - kb);
+  const float gu = -2.0f * kb * (1.0f - kb) / kg;
+  const float gv = -2.0f * kr * (1.0f - kr) / kg;
+
+  CUdeviceptr out = static_cast<CUdeviceptr>(d.session->deviceSrcSlot(slot));
+  if (std::getenv("VSGPU_DEBUG"))
+    fprintf(stderr, "[vsgpu] srcSlot(%d)=0x%llx size=%dx%d\n", slot,
+            static_cast<unsigned long long>(out), svi.width, svi.height);
+  if (!out) {
+    error = "VFG source slot is null (session not prepared)";
+    return false;
+  }
+  int outPitch = static_cast<int>(svi.width);  // 像素数：frameBytes = w*h*4
+  int w = svi.width, h = svi.height, subX = d.subX, subY = d.subY;
+  int eight = d.eightBit ? 1 : 0;
+  const unsigned bx = 32, by = 8;
+  void* args[] = {&pin[0].base, &pin[0].pitch, &pin[1].base, &pin[1].pitch, &pin[2].base,
+                  &pin[2].pitch, &out, &outPitch, &w, &h, &subX, &subY, &inBytes, &inTo8,
+                  &yOff, &yScale, &cOff, &cScale, (void*)&rv, (void*)&gu, (void*)&gv, (void*)&bu,
+                  &eight};
+  const CUresult rc = d.cu.launchKernel(d.kernels.yuvToRgba,
+                                        (static_cast<unsigned>(w) + bx - 1) / bx,
+                                        (static_cast<unsigned>(h) + by - 1) / by, 1, bx, by, 1, 0,
+                                        d.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(yuv_to_rgba): ") + d.cu.err(rc);
+    return false;
+  }
+  if (d.cu.streamSynchronize(d.stream) != CUDA_SUCCESS) {
+    error = "cuStreamSynchronize failed";
+    return false;
+  }
+  return true;
+}
+
+/* 把 VFG 的一帧输出面转回 YUV，写进新的 GPU 帧。 */
+bool fromSessionSlot(Data& d, VSFrame* out, int slot, std::string& error) {
+  const VSVideoInfo& ovi = d.vi;
+  if (d.cu.ctxSetCurrent(d.ctx) != CUDA_SUCCESS) {
+    error = "cuCtxSetCurrent failed";
+    return false;
+  }
+  char msg[512] = {};
+  PlaneRef pout[3]{};
+  for (int p = 0; p < 3; p++) {
+    VSVulkanExportedMemory e{};
+    if (d.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {
+      error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      return false;
+    }
+    const int h = p == 0 ? ovi.height : (ovi.height + (1 << d.subY) - 1) >> d.subY;
+    const bool ok = planeRef(d, e, h, pout[p], error);
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
+    if (!ok) return false;
+    pout[p].base += static_cast<CUdeviceptr>(pout[p].offset);
+  }
+
+  float kr = 0.2126f, kb = 0.0722f;
+  matrixCoef(d.matrix, kr, kb);
+  int outBytes = ovi.format.bytesPerSample;
+  const int64_t outMax = outBytes == 1 ? 255 : ((int64_t)1 << ovi.format.bitsPerSample) - 1;
+  float outFrom8 = outBytes == 1 ? 1.0f : static_cast<float>(outMax) / 255.0f;
+  float yGain = 219.0f, yOffset = 16.0f, cGain = 224.0f;
+
+  CUdeviceptr in = static_cast<CUdeviceptr>(d.session->deviceDstSlot(slot));
+  int inPitch = static_cast<int>(ovi.width);
+  int w = ovi.width, h = ovi.height, subX = d.subX, subY = d.subY;
+  int eight = d.eightBit ? 1 : 0;
+  const unsigned bx = 32, by = 8;
+  void* args[] = {&in, &inPitch, &pout[0].base, &pout[0].pitch, &pout[1].base, &pout[1].pitch,
+                  &pout[2].base, &pout[2].pitch, &w, &h, &subX, &subY, &outBytes, &outFrom8,
+                  (void*)&kr, (void*)&kb, (void*)&yGain, (void*)&yOffset, (void*)&cGain, &eight};
+  const CUresult rc = d.cu.launchKernel(d.kernels.rgbaToYuv,
+                                        (static_cast<unsigned>(w) + bx - 1) / bx,
+                                        (static_cast<unsigned>(h) + by - 1) / by, 1, bx, by, 1, 0,
+                                        d.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(rgba_to_yuv): ") + d.cu.err(rc);
+    return false;
+  }
+  return true;
+}
+
 const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, void** frameData,
                               VSFrameContext* frameCtx, VSCore* core, const VSAPI* vsapi) {
   auto* d = static_cast<Data*>(instanceData);
@@ -417,6 +537,81 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   return out;
 }
 
+/* 插帧：偶数帧原样拷贝，奇数帧用 VFG 在两帧之间插一张。 */
+const VSFrame* VS_CC getFrameInterp(int n, int activationReason, void* instanceData, void** frameData,
+                                    VSFrameContext* frameCtx, VSCore* core, const VSAPI* vsapi) {
+  auto* d = static_cast<Data*>(instanceData);
+  (void)frameData;
+  (void)core;
+
+  if (activationReason == arInitial) {
+    const int k = n / 2;
+    vsapi->requestFrameFilter(k, d->src, frameCtx);
+    if (n % 2 == 1) vsapi->requestFrameFilter(k + 1, d->src, frameCtx);
+    return nullptr;
+  }
+  if (activationReason != arAllFramesReady) return nullptr;
+  if (!d->ready) {
+    vsapi->setFilterError(d->initError, frameCtx);
+    return nullptr;
+  }
+  if (d->cu.ctxSetCurrent(d->ctx) != CUDA_SUCCESS) {
+    vsapi->setFilterError("cuCtxSetCurrent failed", frameCtx);
+    return nullptr;
+  }
+
+  char msg[512] = {};
+  const int k = n / 2;
+  // 会话的两张源面与插值面只有一份，同一时刻只能有一帧在用。
+  std::lock_guard<std::mutex> guard(d->lock);
+
+  const VSFrame* a = d->vk->getExportableFrameFilter(k, d->src, frameCtx, msg, sizeof msg);
+  if (!a) {
+    vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter(k) failed", frameCtx);
+    return nullptr;
+  }
+  VSFrame* out = d->vk->newGPUVideoFrame(&d->vi.format, d->vi.width, d->vi.height, a, core);
+  if (!out) {
+    vsapi->setFilterError("newGPUVideoFrame failed", frameCtx);
+    return nullptr;
+  }
+
+  std::string error;
+  if (n % 2 == 0) {
+    if (!waitInput(*d, a, d->srcVi.format.numPlanes, error) || !copyPlanes(*d, a, out, error) ||
+        !publishOutput(*d, out, d->vi.format.numPlanes, error)) {
+      vsapi->freeFrame(out);
+      vsapi->setFilterError(error.c_str(), frameCtx);
+      return nullptr;
+    }
+    return out;
+  }
+
+  const VSFrame* b = d->vk->getExportableFrameFilter(k + 1, d->src, frameCtx, msg, sizeof msg);
+  if (!b) {
+    vsapi->freeFrame(out);
+    vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter(k+1) failed", frameCtx);
+    return nullptr;
+  }
+  if (!waitInput(*d, a, d->srcVi.format.numPlanes, error) ||
+      !waitInput(*d, b, d->srcVi.format.numPlanes, error) ||
+      !toSessionSlot(*d, a, 0, error) || !toSessionSlot(*d, b, 1, error) ||
+      !d->session->generateDevice(1, error)) {
+    vsapi->freeFrame(out);
+    vsapi->setFilterError(error.c_str(), frameCtx);
+    return nullptr;
+  }
+  // generateDevice 在会话自己的上下文里跑，回来要重新绑本线程的上下文。
+  if (d->cu.ctxSetCurrent(d->ctx) != CUDA_SUCCESS ||
+      !fromSessionSlot(*d, out, 0, error) ||
+      !publishOutput(*d, out, d->vi.format.numPlanes, error)) {
+    vsapi->freeFrame(out);
+    vsapi->setFilterError(error.empty() ? "cuCtxSetCurrent failed" : error.c_str(), frameCtx);
+    return nullptr;
+  }
+  return out;
+}
+
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
   (void)core;
   auto* d = static_cast<Data*>(instanceData);
@@ -428,6 +623,7 @@ void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
     if (d->timeline) d->vk->freeGPUTimeline(d->timeline);
     d->kernels.unload(d->cu);
   }
+  if (d->session) vfg::VfgSession::release(d->session);
   vsapi->freeNode(d->src);
   delete d;
 }
@@ -487,7 +683,7 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
     d->vi.numFrames = svi.numFrames;
     d->vi.fpsNum = svi.fpsNum;
     d->vi.fpsDen = svi.fpsDen;
-  } else {
+  } else if (mode == Mode::FromRgb) {
     if (svi.format.colorFamily != cfRGB || svi.format.numPlanes != 3) {
       vsapi->freeNode(node);
       delete d;
@@ -512,6 +708,40 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
     d->vi.numFrames = svi.numFrames;
     d->vi.fpsNum = svi.fpsNum;
     d->vi.fpsDen = svi.fpsDen;
+  } else {
+    // Interp：YUV 进、YUV 出，帧数翻倍（2×）。
+    if (svi.format.colorFamily != cfYUV || svi.format.numPlanes != 3) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, PKG_NS ": Interp needs a 3-plane YUV source");
+      return;
+    }
+    d->subX = svi.format.subSamplingW;
+    d->subY = svi.format.subSamplingH;
+    d->vi = svi;
+    if (svi.numFrames > 0) d->vi.numFrames = svi.numFrames * 2 - 1;
+
+    fg::Config cfg;
+    cfg.width = svi.width;
+    cfg.height = svi.height;
+    cfg.engine = fg::Engine::Vfg;
+    cfg.proxyDir = vsgpu::moduleDirectory(g_self) + L"\\vfg";
+    cfg.log = std::getenv("VSGPU_DEBUG") != nullptr;
+    std::string serr;
+    d->session = vfg::VfgSession::acquire(cfg, serr);
+    if (!d->session) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, (std::string(PKG_NS ": ") + serr).c_str());
+      return;
+    }
+    if (!d->session->prepare(serr)) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, (std::string(PKG_NS ": prepare failed: ") + serr).c_str());
+      return;
+    }
+    d->eightBit = d->session->eightBit();
   }
 
   std::string error;
@@ -519,9 +749,12 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
     snprintf(d->initError, sizeof d->initError, PKG_NS ": %s", error.c_str());
 
   VSFilterDependency deps[1] = {{node, rpStrictSpatial}};
-  const char* name = mode == Mode::Copy ? PKG_NS ".Copy"
-                                        : (mode == Mode::ToRgb ? PKG_NS ".ToRGB" : PKG_NS ".FromRGB");
-  VSNode* outNode = vsapi->createVideoFilterEx2(name, &d->vi, getFrame, freeFilter, fmParallel,
+  const char* name = mode == Mode::Copy     ? PKG_NS ".Copy"
+                     : mode == Mode::ToRgb  ? PKG_NS ".ToRGB"
+                     : mode == Mode::FromRgb ? PKG_NS ".FromRGB"
+                                             : PKG_NS ".Interp";
+  VSFilterGetFrame get = mode == Mode::Interp ? getFrameInterp : getFrame;
+  VSNode* outNode = vsapi->createVideoFilterEx2(name, &d->vi, get, freeFilter, fmParallel,
                                                 ffGPUOutput, deps, 1, d, core);
   if (!outNode) {
     vsapi->freeNode(node);
@@ -544,6 +777,10 @@ void VS_CC createFromRgb(const VSMap* in, VSMap* out, void*, VSCore* core, const
   createCommon(in, out, Mode::FromRgb, core, vsapi);
 }
 
+void VS_CC createInterp(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) {
+  createCommon(in, out, Mode::Interp, core, vsapi);
+}
+
 }  // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
@@ -558,6 +795,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                            plugin);
   vspapi->registerFunction("ToRGB", "clip:vnode:gpu;matrix:int:opt;", "clip:vnode:gpu;", createToRgb,
                            nullptr, plugin);
+  vspapi->registerFunction("Interp", "clip:vnode:gpu;", "clip:vnode:gpu;", createInterp, nullptr,
+                           plugin);
   vspapi->registerFunction("FromRGB",
                            "clip:vnode:gpu;subsampling:int:opt;depth:int:opt;matrix:int:opt;",
                            "clip:vnode:gpu;", createFromRgb, nullptr, plugin);
