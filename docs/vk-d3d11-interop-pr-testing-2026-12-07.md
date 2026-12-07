@@ -117,7 +117,11 @@ PASSED: 0 failure(s)
 
 收益：可省掉 nvdec 链里 cuda→d3d11 与 d3d11→cuda 两次直传中的一次（实测每次 0.27–0.55ms），并让 d3d11vpp 直接吃解码帧。
 
-## 最终判定
+## 最终判定（决策：接受现状）
+
+用户决定（2026-12-07）：**接受现状链路**，不再投入解码侧一段式直连。基线定为 `nvdec → cuda→d3d11 → d3d11vpp → d3d11→cuda（或 d3d11→vulkan）→ Vulkan VO`，全 GPU、字节正确、无需额外 mpv 内部改动；解码侧补丁（vd_lavc 派生/创建设备、VO query_format 接受 D3D11、设备同源）作为**备选方案仅记录**，不实施。
+
+## 判定细节
 
 - 现状可用基座：`nvdec → cuda→d3d11 → d3d11vpp → d3d11→cuda → Vulkan VO`（或 d3d11→vulkan，当 cuda interop 未加载时），全程 GPU 直传、字节正确。
 - 一次性直传链路需要额外 mpv 侧改动（见上），PR 本身不提供。
