@@ -24,9 +24,15 @@
 | `getOutputNodeEx(sgfAllowGPUResident)` | 3.33 | 1 = GPU |
 | 纯 CPU 同参数 BoxBlur | 18.76 | 0 |
 
-试点插件 `vsgpucopy.Copy`（`src/vsgpu_pilot.cpp`）：GPU 帧 → CUDA 拷贝 → 新 GPU 帧，
-1920×1080 输出与源逐平面字节一致，5.11 ms/帧；同链路不做拷贝 1.23 ms/帧。
-这 5 ms 全是试点自身的开销：每帧重新导入/导出、`waitGPUFrame` 主机往返、默认流同步。
+试点插件 `vsgpucopy.Copy`（`src/vsgpu_pilot.cpp`）：GPU 帧 → CUDA 拷贝 → 新 GPU 帧，输出与源逐平面字节一致。
+优化后（按 `memoryId` 缓存导入、VS 时间线信号量代替 `waitGPUFrame`、自建非阻塞流）：
+
+| 分辨率 | Copy 链 | 同链路不做拷贝 | 增量 |
+|---|---|---|---|
+| 1280×720 | 2.19 ms/帧 | 1.80 ms/帧 | 0.39 ms |
+| 1920×1080 | 3.26 ms/帧 | 2.74 ms/帧 | 0.52 ms |
+
+增量即零拷贝层自身成本（逐帧 export + 三平面拷贝 + 时间线信号），远低于原先 5.11 ms 的方案。
 
 ## 已落地文件
 
