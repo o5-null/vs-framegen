@@ -392,3 +392,33 @@ copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
 **现在 A 是默认路径**（`VSI_NO_COPYOUT=1` 关闭），`VSI_COPYOUT_DL=1` 仍可强制走 VS 内部下载的回退路径。轮转 8 槽、2 路并发下 `--frames=40` rc=0；校验层 20 帧 0 `SYNC-HAZARD`、0 device lost、0 VUID。
 
 **仍然合理的保留**：`VSI_ILV` 交织分支默认关（3 平面图像不需要，已证伪，仅作实验）。
+
+## 2026-12-08 22:27 — P010（10 bit 420）导入打通
+
+**结论：P010 现在也走零拷贝导入，`80` 两个样本同时 MATCH。**
+
+| 项 | 值 |
+|---|---|
+| `80-mpv-gpu-in.sh` | `RESULT nv12_bt709_tv MATCH  rc_cpu=0 rc_gpu=0(ok) import_lines=25 fallback=0` / `RESULT p010_bt709_tv MATCH  … import_lines=25 fallback=0` |
+| P010 120 帧长跑 | rc=0，0 `device lost`、0 `decoder frame not ready`、0 `Filter error`，导入 120 帧 |
+| 校验层 20 帧（P010） | 0 `SYNC-HAZARD`、0 device lost；剩 10 条 `VUID-vkBindBufferMemory-bufferDeviceAddress-03339` 来自 ffmpeg/VO（我们的分配已带 `VkMemoryAllocateFlagsInfo`） |
+| 每帧导入耗时 | P010 **0.44–0.66 ms**（1920×816，3 平面 shader），NV12 0.5–1.1 ms |
+
+### 10 bit 位序（两侧不一样，必须分开对待）
+
+- **解码帧（导入侧）**：ffmpeg 的 P010 平面视图是 `R16_UNORM`，10 bit 值在**高 6 位**。写进 VS 的 `yuv420p10`（0..1023，低位）前要 `(v + 32) >> 6`：
+  - 亮度：`p010_luma.comp`（已补写，R16 sampler → `r16ui` buffer）；
+  - 色度：`p010_deint.comp`（同一 shift + U/V 去交织）。
+- **呈现帧（导出侧）**：VO 的图像不是 P010 的 x6 打包。`vf_vapoursynth_gpu.c` 用 `sw_format = AV_PIX_FMT_YUV420P10LE` 建 frames ctx，ffmpeg `libavutil/hwcontext_vulkan.c:560` 把它映射成 `VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM`——**普通 16 位 UNORM 三分平面，没有 x6 移位**，所以样本按原值逐平面拷贝即可。
+  - 曾按 P010 的 x6 假设加了 `p010_shift.comp`（左移 6），实测反而把 R/B 打爆（`R=255/B=255`）；该分支留在 `VSI_SHIFT10=1` 后面仅作实验，默认关闭。
+- **导出侧真 bug（本轮修的）**：`VkBufferImageCopy.bufferRowLength` 之前写的是 `plane->bufferSize / plane->height`，8 bit 下恰好等于纹素数，10 bit 下是**字节数**（3840 而非 1920），行宽翻倍导致隔行取样错乱。改为 `plane->width`。
+
+### stride 语义（VS 侧，实测打印）
+
+`getStride(frame, 0)` 返回**字节数**：P010 亮度 `stride=3840 bytes`，`width=1920 samples`，即 2 字节/样本。VS 交过来的平面是**紧打包**的：`bufferSize = w*h*2`（亮度 3133440、色度 960*408*2 = 783360），因此导入/导出都用 `bufferSize / height / 2` 得样本行宽。
+
+### 其它
+
+- `vf_vapoursynth.c` 的 gpu-in 门禁从“只放 NV12”改为 NV12/P010，深度按 `sw == IMGFMT_P010 ? 10 : 8` 取 `queryVideoFormat(cfYUV, stInteger, depth, 1, 1)`。
+- 只支持 420 的 NV12/P010，其它 sw 格式仍 `MP_WARN` 一次回退 CPU 上传；任一步失败仍让 VS 节点报错停止（播放继续），不回吐 CPU 帧。
+
