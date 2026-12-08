@@ -254,9 +254,15 @@ RESULT p010_bt709_tv DIFF  rc_cpu=0 rc_gpu=0(ok) import_lines=0 fallback=1
 
 - 按 VS 头文件契约改成：提交 signal 自建时间线值 V（只增不减、一次提交一次 signal），随后对**目标三个平面**和**源三个平面**都 `setGPUPlaneProducer(..., c->tl, V)`（提交 `819579aa2`）。
 - 拷贝正确性仍然成立：`VSI_COPYOUT=1 VSI_COPYOUT_DL=1` 截图 md5 = `83ca709d…` == CPU 参考。
-- **直接交 VO 仍错**：`VSI_COPYOUT=1` 现在是 `3c5d4d9fc43e35fb59fa43e5658322b6`（纯白，之前未发布完成对时是 `1815b9cc…`）——发布完成对改变了导出内容，但方向是"变成白帧"，说明 VO 读到的不是我们写的那块。
+- **直接交 VO 仍错**，两种发布方式的实测：
+  | 发布方式 | 截图 md5 | 图像 |
+  | --- | --- | --- |
+  | 只发布目标平面（当前，提交 `647503349`） | `1815b9ccd82b8c0143b24a41b9927115` | 结构对齐但内容部分错（见 pngdiff 数据） |
+  | 目标 + 源平面都发布 | `3c5d4d9fc43e35fb59fa43e5658322b6` | 整幅黑（块均值全 0） |
+  | 拷贝后再 GPUDownload（对照） | `83ca709d140aef1f7b3fdabbcc0fa995` | 与 CPU 参考一致 |
+- `pngdiff.py` 对 `1815b9cc…` 的量化：同序平均差 27.93、上下翻转 47.62、行均值最佳纵向位移 0 行（相关 0.9999）；块网格显示**下半部差 0、上半部差异随细节增大**（亮度略高，如 123/110、146/122）⇒ 结构完全对齐，像"同一块内存被后续写入覆盖了一半"，不是翻转/错位/常量图。
 - 校验层（`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`，40 帧，`VSI_COPYOUT=1`）：**0 SYNC-HAZARD、0 device lost、66 帧拷贝、rc=0**；136 条 `Validation Error` 全部来自 ffmpeg/VO 的 video profile 与导入侧重复 signal（`VUID-VkSubmitInfo2-semaphore-03882`，`pSignalSemaphoreInfos[1]`，值 2 已到 2），没有一条指向 `mpv_copyout`。
-- 像素对比工具（`work/vk-interop/pngdiff.py`，纯 python 解 PNG）：同序平均差 27.93、上下翻转 47.62、行均值最佳纵向位移 0 行（相关 0.9999）⇒ 结构与参考完全对齐，不是翻转/错位；块网格显示下半部差 0、上半部差异随细节增大。
+- 像素对比工具：`work/vk-interop/pngdiff.py`（纯 python 解 PNG，支持 8/16bit）、`pnggrid.py`（8×6 块均值差网格）。
 
 ### 已知限制
 
