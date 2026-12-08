@@ -198,3 +198,38 @@ The Vulkan spec states: ... (VUID-VkMemoryAllocateInfo-flags-03330 一组)
 
 预计 250–350 行（新文件 `video/filter/vf_vapoursynth_copyout.c` + `vf_vapoursynth.c` 接线），不含 shader 改动（纯 buffer→buffer 拷贝，用 `vkCmdCopyBuffer`，不需要 compute）。
 **临时可用方案**（若要先过验收）：gpu-in 生效时把输出节点包一层 `std.GPUDownload`（约 30 行），已验证 5/5 稳定且像素逐字节一致，代价是 GPU→CPU→GPU 一趟（+8% 墙钟）。
+
+## 20:30 第 8 节：导入侧与 CPU 参考逐字节一致；BDA 分配修复；B（GPUDownload）成为默认
+
+### 已落地的三件事
+
+1. **导入侧逐字节一致**：`gpu-in` 导入的帧经 VS 内部下载回 CPU 后，与 CPU 上传路径的截图 md5 **完全相同**（NV12 `83ca709d140aef1f7b3fdabbcc0fa995`，1920x816，`--start=1.0 --pause` 定点截图）。导入耗时 0.83 ms/帧（47 帧，0 失败）。
+2. **BDA 分配修复**：`vf_vapoursynth_import.c:create_plane()` 的 `VkMemoryAllocateInfo` 现在挂 `VkMemoryAllocateFlagsInfo{VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT}`（`probe_device_address()` / `vsi_ctx.dev_addr`），消除 `VUID-VkMemoryAllocateInfo-flags-03330`（VS 把外部内存绑到带 `SHADER_DEVICE_ADDRESS` 的线性 buffer 上）。
+3. **崩溃只在「导出到 VO」这条腿**：把输出节点包一层 `std.GPUDownload`（`download_gpu_frame()`，`VSI_NO_DL=1` 对照）后，5/5 稳定、像素一致；而任何「把 GPU 帧直接交给 VO」的配置（无论帧来自导入还是来自 VS 池）都错像素，`--untimed` 下还会 device lost。
+
+### 验收（默认路径 = 导入 + VS 内 GPUDownload）
+
+```
+RESULT nv12_bt709_tv MATCH  rc_cpu=0 rc_gpu=124(ok) import_lines=47 fallback=0
+RESULT p010_bt709_tv DIFF  rc_cpu=0 rc_gpu=0(ok) import_lines=0 fallback=1
+```
+
+- NV12：截图 md5 与 CPU 参考一致，导入 47 帧、0 回退。
+- P010：按设计回退 CPU 上传（日志 `gpu-in: only NV12 (8 bit) 420 is imported so far, p010 uses the CPU upload path`），播放正常，md5 与 CPU 参考不同是**因为 gpu-in 被跳过**——这是预期，不是缺陷。
+- `rc_gpu=124` 是退出路径上的挂死（截图已完成）：VS 的 `std.GPUDownload` 在 VO 为 gpu-next 时随脚本析构卡住，`vf_vapoursynth_import` 自己的 `vsi_destroy` 已确认走完（`destroy: waiting for the device` → `device idle` → `teardown done`）。属 B 这条桥的已知限制，A 修好后会去掉这一层。
+
+### A（GPU 侧拷贝）实现与卡点
+
+新文件 `video/filter/vf_vapoursynth_copyout.c`（≈360 行）+ `.h`，在 `vf_vapoursynth.c` 里以 `VSI_COPYOUT=1` 启用（默认关闭），节点用 `createVideoFilterEx2(..., ffGPUOutput, ...)`：
+
+- `getVulkanHandles`/`getVulkanFunctions` 拿 VS 设备与 1.3 风格派发表（`vkQueueSubmit2` / `vkCmdCopyBuffer2` / `vkGetDeviceQueue2`），走 `vqCompute` 队列并在 `lockVulkanQueue/unlockVulkanQueue` 内提交。
+- 每帧：`getGPUPlane(src)` 取三个导入平面 → `newGPUVideoFrame()` 建 VS 池帧 → 逐平面按 `bufferSize/height` 得出的 stride 逐行 `vkCmdCopyBuffer2`（两边 stride 不等也安全）→ 提交里 wait 源的 ready 对、并在**同一个值**上 signal 回去。
+- 帧生命周期：4 槽命令缓冲 + fence 环，槽的 fence 到达才释放该槽持有的源帧（否则解码器会重写我们还在读的内存——这是第一版 device lost 的原因）。
+- 多线程：`fmParallel` 下 VS 用多个线程要帧，槽环/提交用 `mp_mutex` 串行（第一版没锁，`next_slot` 竞争导致同一命令缓冲被并发录制，校验层直接报 `must not be in the pending state`）。
+- **已证拷贝逐字节正确**：`VSI_COPYOUT=1 VSI_COPYOUT_DL=1`（拷贝后再下载）截图 md5 = `83ca709d…`，与 CPU 参考一致。
+- **未解决**：`VSI_COPYOUT=1` 直接把拷贝结果交给 VO，截图仍是 `1815b9cc…`（且 `--start=2.0` 时为 `3c5d4d9f…`，随内容变化，不是常量图像）。宿主侧强制等待拷贝完成（`VSI_COPYOUT_SYNC=1`，`gpuTimelineWaitValue` 返回 0）也不改变结果；`vsxexport` 侧 `exportGPUPlane ok id=1 off=… size=… htype=0x2` 说明导出句柄/偏移正常。因此**卡点不在拷贝，而在 VS 帧 → VO 的导出/取用这条腿**（`vsxexport` 的 done 对与 `vf_vapoursynth_gpu.c` 的 `wait_sem(rec.readyValue)` 之间没有真正把 VO 的读取绑上去）。下一轮应从这条腿查：VO 的 `vkWaitSemaphores` 等的是谁的值、`AVVkFrame.sem[]` 是否被 libplacebo 使用。
+
+### TODO
+- **P010 导入**：仍走 CPU 上传（VS 10bit 低 10 位 vs P010 高 6 位，需要 `p010_luma.comp` 的 shift 版），日志只警告一次。
+- **导出腿**：让 VO 真正等待 VS 发布的完成值（或让 `vf_vapoursynth_gpu.c` 在取帧时同步等 `rec.readyValue` 之后再做图像转换），A 才能默认打开。
+- **退出挂死**：B 的 `std.GPUDownload` 析构挂死；A 作为默认后自然消失，但若保留 B 需要单独处理。
