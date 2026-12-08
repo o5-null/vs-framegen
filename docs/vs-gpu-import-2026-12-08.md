@@ -81,3 +81,61 @@ RESULT: PASS   (rc=0)
 ## 6. 下一步
 
 mpv 侧输入通道：解码帧（`AVVkFrame` 的平面）复制/映射成线性可导出 buffer，导出句柄 + 时间线信号量，交给 `newGPUImportedFrame`，替代 `vf_vapoursynth.c` 里的 `mp_to_vs` CPU 上传。
+
+## 7. gpu-in 实现进度（2026-12-08 15:20–16:05）
+
+### 已落地（mpv-src 本地提交，未 push）
+- `a8eb54558` 三个 compute shader（`video/filter/vs_import_shaders/`，`build.sh` 离线编 SPIR-V 生成 `*_spv.h`）
+- `aa7725e73` 主实现 `video/filter/vf_vapoursynth_import.c` / `.h` + `gpu-in` 子选项 + `meson.build` 接线
+- `b79f00cab` 导入路径串行化（VS 多工作线程）+ 解码器时间线改 CPU 侧等待
+- `7ce0a5f49` 三处致命修复：ffmpeg 队列锁、`lock_frame/unlock_frame`、UNORM 视图必须用浮点采样器
+- `3c259fd3d` `VSI_DUMP=1` 平面回读诊断
+
+### 三个必须知道的坑
+1. **同一个 `VkQueue` 要外部同步**：我们和解码器共用 `hwctx->qf[0]` 的队列 0，提交前必须调用 `hwctx->lock_queue(hwdev, qf, index)`（`AVVulkanDeviceContext` 的 deprecated 字段，只要设备没开 internally-synchronized queues 就非空）。不加会随机 `VK_ERROR_DEVICE_LOST`。
+2. **`AVVkFrame.sem/sem_value` 受 frames ctx 的 `lock_frame/unlock_frame` 保护**，解码器也在用。mpv 自己的 `video/out/hwdec/hwdec_vulkan.c:306` 就是先 `lock_frame` 再碰 sem_value。不拿锁会让 `sem_value` 漂到没人 signal 的值上，解码器 5–9 帧后彻底卡住（`decoder frame not ready ... expected=9 actual=8`）。
+3. **ffmpeg 给解码图平面建的视图格式是 UNORM**（R8G8_UNORM / R16G16_UNORM / R16_UNORM），shader 里用 `usampler2D` 去采属于描述符格式不匹配，会直接把 GPU 打挂（成片白帧 + `DEVICE_LOST`）。必须 `sampler2D` + `*255.0/*65535.0` 还原整数。
+
+### 现在的实测状态
+- NV12 连续 120 帧导入：0 次 not-ready、0 次 device lost、rc=0，单帧 0.3–1.2 ms。
+- `VSI_DUMP=1` 回读证明我们交给 VS 的数据是对的（亮度 min 40 / max 154 / mean 91.7，色度 120–127）。
+- 但端到端截图仍不对：`80-mpv-gpu-in.sh` 的 gpu 截图与 CPU 参考 DIFF；带 `std.Invert` 的脚本经 gpu-in 出来是**全黑**。
+- P010 会丢设备（即使 `VSI_NO_DISPATCH=1` 让我们这边什么都不算），不挂 VS 的对照一次都不丢。
+- 归属实验：不挂 gpu-in、只用 `std.GPUUpload` 让输出驻留 GPU 的脚本渲染正确；所以输出侧对「VS 自己分配的帧」是好的，问题只出现在「源头是我们导入的内存」这条链上。
+
+### 下一步怀疑点
+- VS 可能原地把滤镜结果写回我们导入的内存，而 `vsxexport` 无法再导出另一个设备用 `OPAQUE_WIN32` 分配的内存 → 黑帧。
+- P010 的丢设备大概同源：VS 侧 10bit 路径（内存类型索引 / 16bit 平面）触发的 GPU 故障会把整块 GPU TDR 掉，连带 mpv 的设备一起报 lost。
+
+### 诊断脚本
+`work/vk-interop/80..89-*.sh`：80 验收（已修正 `--hwdec=vulkan`、vpy 用 `cygpath -m`、统计 `imported frame`）、81 selfcheck、82 稳定性连跑、83 开关对照、84 校验层、85 实时播放、86 lldb、87 不挂 VS 对照、88 逐帧对比、89 单帧截图。
+### 16:05 追加的关键证据
+- 两个**不同**的脚本（`mpv_cpu_video.vpy` 直通、`expr_identity.vpy` 的 `std.Expr` 恒等）在 gpu-in 下截出了**同一个 md5**（`3c5d4d9f...`，一张近乎纯白的图），而 CPU 参考路径三次取帧都稳定（`83ca709d...`）。同一 md5 跨脚本出现 ⇒ 截图拿到的不是画面内容，而是导出链上没同步好的纹理。
+- 同一脚本另一次运行却给出了真实画面（153k 种颜色，均值 51.9/40.9/38.3，CPU 参考 49.6/39.3/37.2）⇒ **导出到 VO 的同步是竞态的**。
+- 结论：`newGPUImportedFrame` 只给了 VS 一个「就绪等待」信号量，VS 没法把「我用完了」的信号量交回 mpv 的设备。所以当脚本输出节点就是导入来的那块内存（直通/原地滤镜）时，VO 没有任何同步可等，只能读到未写完的纹理 → 白帧/黑帧。VS 自己分配的帧（`std.GPUUpload`、`std.Expr` 的新帧）走 `vsxexport` 时会带回信号量，所以那条路是对的。
+- 待办（输出侧）：要么让导出路径在源帧是我们导入的内存时做一次拷贝（或等待我们给出的完成信号量），要么引入「回传信号量」——目前 VS R82 的导入 API 不提供。
+
+## 16:25 本轮结论（gpu-in 仍不达验收，原因已收敛）
+
+### 做了什么
+- `gpu-in` 在 `reinit_vs()` 里只放 NV12(8bit) 进导入路径；P010/其它 sw 格式 `MP_WARN` 一次后回退 CPU 上传（`vf_vapoursynth.c`）。
+- 加 `copy_to_own_gpu_frame()`（`std.Lut` 恒等表，失败再试 `std.Expr`）作为输出侧「先拷进 VS 自有帧」的实验，默认关闭，`VSI_COPY_OUT=1` 打开。
+- 输出侧 trace 增加 `ready=` 打印（`vf_vapoursynth_gpu.c`），确认 ring 记录与 ready 信号量都在。
+
+### 实测
+| 项目 | 结果 |
+| --- | --- |
+| 导入数据正确性（`VSI_DUMP` 回读 plane buffer） | 正确（Y 40–154，chroma 120–127） |
+| 实时播放 6s 到 EOF | `EXIT=0`，`imported frames` 正常，无 Filter error |
+| `--untimed` 连跑 2s | 第 5–30 帧出现 `VK_ERROR_DEVICE_LOST(rc=-4)` / `the GPU device was reset` |
+| 4 次 `--start=1.0 --pause` 截图 | 3 次纯白 `3c5d4d9f`，1 次偏亮画面 `1815b9cc`；CPU 参考 `83ca709d` |
+| P010 | 导入行数 0（正确回退），画面均值与 CPU 参考一致（49.5/39.3/37.2），不白帧、不卡死 |
+
+### 原因
+1. **导出侧对导入帧无效**：`vsxexport` 把帧平面交给 `vfgpu_frame()` 时，导入帧的平面是外部设备内存，重导出得到的缓冲区没有有效内容 ⇒ VO 读到未初始化内存（白帧）。
+2. **VS 的 GPU 滤镜读导入帧会炸**：`std.Lut` / `std.Expr` / `std.ShufflePlanes` 作用于导入帧时都会触发 device lost（`-4`），`std.Invert` 不会。说明 VS 侧还没有一条「在 GPU 上读外部导入平面并写出自有帧」的安全路径。
+
+### TODO（下一轮）
+- 用 `VSVULKANAPI`（`newGPUVideoFrame` + `getGPUPlane` + `getVulkanHandles`/`getVulkanFunctions` + `lockVulkanQueue` + `setGPUPlaneProducer`）在 VS 设备上自己做一次平面拷贝，替代 `std.Lut` 方案；这样输出帧一定是 VS 自有、带完成信号量的帧。
+- P010 导入：查 VS 10bit 导入路径（`memoryTypeIndex`、平面布局、`stride` 语义）再放开。
+- `--untimed` 下的 device lost：确认是否由导出/导入并发读写引起，或需要给 VS 侧读加完成信号量。
