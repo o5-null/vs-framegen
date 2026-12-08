@@ -1,0 +1,485 @@
+--- a/include/VSVulkan4.h
++++ b/include/VSVulkan4.h
+@@ -443,6 +443,36 @@
+     intptr_t handle;     /* HANDLE on Windows, file descriptor elsewhere */
+ } VSVulkanExportedMemory;
+ 
++/* One plane of a frame a foreign API owns, for newGPUImportedFrame: the handle of the exporting
++ * allocation and where inside it the plane lives. The core imports the memory into its own
++ * device, binds a linear buffer of `size` bytes at `offset` with copy source/transfer usage,
++ * and wraps that as the plane's GPU payload -- so the frame is GPU resident from the start and
++ * nothing is uploaded from the host.
++ *
++ * handle is an opaque handle to a VkDeviceMemory created exportable by the foreign device, and
++ * it is consumed: the core closes NT handles after a successful import (an fd is consumed by
++ * the driver). memoryTypeIndex identifies the exporter's memory type; pass -1 to let the core
++ * take the type the buffer's requirements prefer, which is what a device driver that exposes
++ * the same types to both processes accepts. `stride` is bytes per row and must match the layout
++ * the foreign API uses: the plane is exactly `stride * height` bytes at offset.
++ *
++ * A plane is host produced when `readyValue` is 0 and the core may start reading it at once.
++ * Otherwise the core's submissions wait on the timeline semaphore `readySemaphoreHandle`
++ * (a duplicate of the foreign timeline, one per call; the core closes it after importing)
++ * having reached readyValue. */
++typedef struct VSVulkanImportedMemory {
++    intptr_t handle;
++    int handleType;       /* the VkExternalMemoryHandleTypeFlagBits of the handle */
++    VkDeviceSize allocationSize; /* the exported allocation's whole size, from the exporting side */
++    VkDeviceSize offset;  /* where the plane starts inside the allocation */
++    VkDeviceSize size;    /* stride * height */
++    ptrdiff_t stride;
++    int memoryTypeIndex;  /* the exporter's VkMemoryRequirements::memoryTypeBits index, or -1 */
++    intptr_t readySemaphoreHandle; /* 0 when host produced */
++    int readySemaphoreHandleType;
++    uint64_t readyValue;
++} VSVulkanImportedMemory;
++
+ /* Whether holding an import of memory exportGPUPlane handed out costs the process that memory a
+  * second time, on top of the core's own allocation: 1 where it does, so an importer declares its
+  * imports with reserveGPUMemory, and 0 where it doesn't, so declaring them would only make the
+@@ -1022,6 +1052,20 @@
+        preparing takes one of the core's. */
+     const VSFrame *(VS_CC *getExportableFrameFilter)(int n, VSNode *node, VSFrameContext *frameCtx,
+         char *errorMessage, int errorMessageSize) VS_NOEXCEPT;
++
++    /* Wraps a frame another GPU API produced as a GPU resident VS frame, one import per plane;
++       see VSVulkanImportedMemory for what each plane names and who owns the handles. This is the
++       input side counterpart of exportGPUPlane: where a filter would otherwise take a frame the
++       core uploaded from the host, a host API can hand its own device memory over instead and no
++       byte crosses the bus. The frame is read only from the foreign side and never written by
++       the core: callers pass a frame they own and read, and the core keeps its planes alive until
++       the frame goes. Properties come from propSrc, which may be null.
++
++       Fails and returns null when the device has no import support, when a plane's handle cannot
++       be imported, or when numPlanes does not match format. The caller keeps ownership of the
++       frame it wrapped; nothing refcounts it across APIs. */
++    VSFrame *(VS_CC *newGPUImportedFrame)(const VSVideoFormat *format, int width, int height,
++        const VSVulkanImportedMemory *planes, int numPlanes, const VSFrame *propSrc, VSCore *core) VS_NOEXCEPT;
+ };
+ 
+ #endif
+--- a/src/core/vscore.h
++++ b/src/core/vscore.h
+@@ -69,6 +69,7 @@
+ class VSVulkanDevice;
+ class VSVulkanTransfer;
+ struct VSVulkanPlane;
++struct VSVulkanTimeline;
+ class VSMapData;
+ 
+ typedef vs_intrusive_ptr<VSFrame> PVSFrame;
+@@ -500,6 +501,11 @@
+        is a frame GPUUpload is about to write from the host, whose planes are plain rather than
+        exportable where the device says so (VSVulkanDevice::plainUploadTargets). */
+     VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core, bool gpuFrame, bool uploadTarget = false) noexcept;
++    /* The imported variant: planes built over memory a foreign API allocated, so nothing is
++       allocated and nothing is uploaded. Takes ownership of the planes; producers[i] is what must
++       complete before plane i may be read, null meaning host produced, and is counted. */
++    VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core,
++        VSVulkanPlane **planes, VSVulkanTimeline *const *producers, const uint64_t *values, int numPlanes) noexcept;
+     VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame * const *planeSrc, const int *plane, const VSFrame *propSrc, VSCore *core) noexcept;
+     VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame *propSrc, VSCore *core) noexcept;
+     VSFrame(const VSAudioFormat &f, int numSamples, const VSFrame * const *channelSrc, const int *channel, const VSFrame *propSrc, VSCore *core) noexcept;
+--- a/src/core/vscore.cpp
++++ b/src/core/vscore.cpp
+@@ -292,6 +292,37 @@
+             core->logFatal("Failed to allocate a GPU plane: " + vulkanError);
+         }
+         data[i] = new VSPlaneData(plane, dev, static_cast<size_t>(stride[i]) * ph);
++    }
++
++    if (frameRefDebug)
++        setAllocationInfo();
++}
++
++VSFrame::VSFrame(const VSVideoFormat &f, int width, int height, const VSFrame *propSrc, VSCore *core,
++    VSVulkanPlane **planes, VSVulkanTimeline *const *producers, const uint64_t *values, int numPlanes) noexcept
++    : refcount(1), contentType(mtVideo), width(width), height(height), properties(propSrc ? &propSrc->properties : nullptr, true), core(core) {
++    gpuResident = true;
++    frameRefDebug = core->enableFrameRefDebug;
++    if (frameRefDebug) {
++        std::lock_guard<std::mutex> lock(core->frameRefMutex);
++        core->frameRefs.insert(this);
++    }
++
++    checkVideoFrameFormat(f, width, height, core);
++
++    format.vf = f;
++    this->numPlanes = numPlanes;
++
++    std::string vulkanError;
++    VSVulkanDevice *dev = core->vulkanDevice(vulkanError);
++    if (!dev)
++        core->logFatal("Imported GPU frame requested but no Vulkan device: " + vulkanError);
++
++    for (int i = 0; i < numPlanes; i++) {
++        stride[i] = planes[i]->stride;
++        data[i] = new VSPlaneData(planes[i], dev, static_cast<size_t>(planes[i]->stride) * planes[i]->height);
++        if (producers && producers[i])
++            setPlaneProducer(*planes[i], producers[i], values ? values[i] : 0);
+     }
+ 
+     if (frameRefDebug)
+--- a/src/core/vsapi.cpp
++++ b/src/core/vsapi.cpp
+@@ -1290,6 +1290,78 @@
+     if (!core->vulkanDevice(err))
+         return nullptr;
+     return new VSFrame(*format, width, height, propSrc, core, true);
++}
++
++/* The input side of the zero copy path: a frame a foreign GPU API produced, wrapped as the
++   core's own GPU resident frame. Each plane imports the exporter's allocation and binds a linear
++   buffer into it, so reads happen in place; the semaphores become producer pairs the core's
++   submissions wait on device side. Handles belong to the caller's contract: the core closes each
++   one it successfully imported, as the public struct documents. */
++static VSFrame *VS_CC vkNewGPUImportedFrame(const VSVideoFormat *format, int width, int height,
++    const VSVulkanImportedMemory *planes, int numPlanes, const VSFrame *propSrc, VSCore *core) VS_NOEXCEPT {
++    assert(format && core);
++    std::string err;
++    VSVulkanDevice *dev = core->vulkanDevice(err);
++    if (!dev) {
++        core->logMessage(mtCritical, "newGPUImportedFrame: " + err);
++        return nullptr;
++    }
++    if (!format->numPlanes || numPlanes != format->numPlanes || !planes) {
++        core->logMessage(mtCritical, "newGPUImportedFrame: the plane count does not match the frame format");
++        return nullptr;
++    }
++
++    VSVulkanPlane *built[3] = {};
++    VSVulkanTimeline *timelines[3] = {};
++    uint64_t values[3] = {};
++    int imported = 0;
++
++    const auto cleanup = [&]() {
++        for (int i = 0; i < imported; i++) {
++            delete built[i];
++            if (timelines[i])
++                timelines[i]->release();
++        }
++    };
++
++    for (int i = 0; i < numPlanes; i++) {
++        const VSVulkanImportedMemory &m = planes[i];
++        const uint32_t pw = static_cast<uint32_t>(i ? width >> format->subSamplingW : width);
++        const uint32_t ph = static_cast<uint32_t>(i ? height >> format->subSamplingH : height);
++        if (m.stride < static_cast<ptrdiff_t>(pw) * format->bytesPerSample) {
++            core->logMessage(mtCritical, "newGPUImportedFrame: plane " + std::to_string(i) + " strides less than its width");
++            cleanup();
++            return nullptr;
++        }
++        built[i] = new VSVulkanPlane();
++        imported = i + 1;
++        if (!createGPUPlaneImported(*dev, *built[i], pw, ph, m.stride,
++                static_cast<VkExternalMemoryHandleTypeFlagBits>(m.handleType), m.handle, m.allocationSize,
++                m.offset, m.memoryTypeIndex >= 0 ? static_cast<uint32_t>(m.memoryTypeIndex) : UINT32_MAX, err)) {
++            core->logMessage(mtCritical, "newGPUImportedFrame: plane " + std::to_string(i) + ": " + err);
++            cleanup();
++            return nullptr;
++        }
++        if (m.readySemaphoreHandle) {
++            VkSemaphore sem = VK_NULL_HANDLE;
++            if (!dev->importTimelineSemaphore(m.readySemaphoreHandle,
++                    static_cast<VkExternalSemaphoreHandleTypeFlagBits>(m.readySemaphoreHandleType), sem, err)) {
++                core->logMessage(mtCritical, "newGPUImportedFrame: plane " + std::to_string(i) + " semaphore: " + err);
++                cleanup();
++                return nullptr;
++            }
++            timelines[i] = VSVulkanTimeline::createFromImport(*dev, sem);
++            values[i] = m.readyValue;
++        }
++    }
++
++    VSFrame *frame = new VSFrame(*format, width, height, propSrc, core, built, timelines, values, numPlanes);
++    /* The frame's planes counted the timelines; drop the creation references. */
++    for (int i = 0; i < numPlanes; i++) {
++        if (timelines[i])
++            timelines[i]->release();
++    }
++    return frame;
+ }
+ 
+ static int VS_CC vkGetGPUPlane(const VSFrame *frame, int plane, VSVulkanPlaneInfo *info) VS_NOEXCEPT {
+@@ -2012,6 +2084,7 @@
+     .unlockVulkanQueue = &vkUnlockVulkanQueue,
+ 
+     .newGPUVideoFrame = &vkNewGPUVideoFrame,
++    .newGPUImportedFrame = &vkNewGPUImportedFrame,
+     .getGPUPlane = &vkGetGPUPlane,
+     .setGPUPlaneProducer = &vkSetGPUPlaneProducer,
+ 
+--- a/src/core/vsvulkan.h
++++ b/src/core/vsvulkan.h
+@@ -543,6 +543,12 @@
+        handle to the same memory; callers dedup by Block::exportId, never by handle value. */
+     bool exportPooledBlock(VSVulkanAllocator::Block *block, intptr_t &handle, std::string &errorMessage);
+ 
++    /* Imports a timeline semaphore a foreign API created exportable, for a producer pair that a
++       submitted wait can name device side instead of stalling the host. The handle is consumed:
++       the core closes NT handles after a successful import. */
++    bool importTimelineSemaphore(intptr_t handle, VkExternalSemaphoreHandleTypeFlagBits handleType,
++        VkSemaphore &semaphore, std::string &errorMessage);
++
+     /* The opaque handle type timeline semaphores can be exported as, or 0. When nonzero
+        every exec pool timeline is created exportable, so the producer pairs of core produced
+        frames can be imported by CUDA and other Vulkan devices for device side waits; plugin
+@@ -622,6 +628,16 @@
+         VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, std::string &errorMessage);
+     bool createBufferPooled(VSVulkanBuffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage,
+         VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags, bool exportable, std::string &errorMessage);
++
++    /* Creates a buffer over memory a foreign API allocated, imported into this device. No
++       vkAllocateMemory happens here: the memory is the import and destroyBuffer frees it. The
++       purchase is the input side of the zero copy path -- a host API hands its own device memory
++       over and the core reads it in place. memoryTypeIndex must be the exporter's type, the one
++       vkGetBufferMemoryRequirements reported to it; -1 lets the driver pick, which only works
++       where both processes see the same memory types. The handle is consumed on success. */
++    bool createBufferImported(VSVulkanBuffer &buffer, VkDeviceSize allocationSize, VkDeviceSize offset,
++        VkDeviceSize size, VkBufferUsageFlags usage, VkExternalMemoryHandleTypeFlagBits handleType,
++        intptr_t handle, uint32_t memoryTypeIndex, std::string &errorMessage);
+ 
+     /* What a frame plane's buffer is created for; the export probe at creation asks about
+        buffers of the same shape. */
+@@ -941,6 +957,11 @@
+        marks an exec pool's timeline, whose values only its submits may publish. */
+     static VSVulkanTimeline *create(VSVulkanDevice &device, std::string &errorMessage, bool poolOwned = false);
+ 
++    /* Wraps a timeline semaphore a foreign API exported and the device imported, so a producer
++       pair can name it: the core waits on it device side instead of the host stalling. Takes
++       ownership of the semaphore, which its destructor destroys, and counts the device. */
++    static VSVulkanTimeline *createFromImport(VSVulkanDevice &device, VkSemaphore semaphore);
++
+     VkSemaphore semaphore() const { return sem; }
+     /* The device this timeline belongs to, for the public host wait: a timeline holds a
+        counted reference to it, so this is valid for as long as the timeline is. */
+--- a/src/core/vsvulkan.cpp
++++ b/src/core/vsvulkan.cpp
+@@ -1375,6 +1375,162 @@
+     return true;
+ }
+ 
++/* Imports a foreign allocation and binds a buffer into it: no vkAllocateMemory happens here,
++   the memory is the import. The buffer declares the same external handle type the allocation
++   carries, as a resource bound to imported memory has to, and shares between the compute and
++   transfer families exactly as createBuffer does so no ownership transfer is ever needed. */
++bool VSVulkanDevice::createBufferImported(VSVulkanBuffer &buffer, VkDeviceSize allocationSize, VkDeviceSize offset,
++    VkDeviceSize size, VkBufferUsageFlags usage, VkExternalMemoryHandleTypeFlagBits handleType,
++    intptr_t handle, uint32_t memoryTypeIndex, std::string &errorMessage) {
++#ifdef VS_TARGET_OS_WINDOWS
++    /* There is no vkImportMemoryWin32HandleKHR entry point: a memory import is an ordinary
++       vkAllocateMemory whose pNext names the handle. Some of the buffer memory calls are not in
++       VS's curated function table either, so they are fetched here by name. */
++    typedef void (VKAPI_PTR *GetBufferMemoryRequirementsFn)(VkDevice, VkBuffer, VkMemoryRequirements *);
++    typedef VkResult (VKAPI_PTR *BindBufferMemoryFn)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
++
++    VkExternalMemoryBufferCreateInfo externalInfo = {};
++    externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
++    externalInfo.handleTypes = handleType;
++    VkBufferCreateInfo bufferInfo = {};
++    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++    bufferInfo.pNext = &externalInfo;
++    bufferInfo.size = size;
++    bufferInfo.usage = usage;
++    uint32_t families[2] = { computeQ.family, transferQ.family };
++    if (hasTransferFamily()) {
++        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
++        bufferInfo.queueFamilyIndexCount = 2;
++        bufferInfo.pQueueFamilyIndices = families;
++    } else {
++        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    }
++
++    VkBuffer buf = VK_NULL_HANDLE;
++    VkResult res = vk.vkCreateBuffer(deviceHandle, &bufferInfo, nullptr, &buf);
++    if (res != VK_SUCCESS) {
++        errorMessage = "vkCreateBuffer failed for an imported plane (VkResult " + std::to_string(res) + ")";
++        return false;
++    }
++
++    auto getReqFn = reinterpret_cast<GetBufferMemoryRequirementsFn>(
++        vk.vkGetDeviceProcAddr(deviceHandle, "vkGetBufferMemoryRequirements"));
++    auto bindFn = reinterpret_cast<BindBufferMemoryFn>(
++        vk.vkGetDeviceProcAddr(deviceHandle, "vkBindBufferMemory"));
++    if (!getReqFn || !bindFn) {
++        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
++        errorMessage = "The buffer memory entry points are not available on this device";
++        return false;
++    }
++    VkMemoryRequirements req = {};
++    getReqFn(deviceHandle, buf, &req);
++    if (size < req.size) {
++        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
++        errorMessage = "The plane is smaller than its buffer requires (" + std::to_string(size) + " < " +
++            std::to_string(req.size) + ")";
++        return false;
++    }
++    if (offset % req.alignment) {
++        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
++        errorMessage = "The plane offset is not aligned to the buffer's alignment";
++        return false;
++    }
++    /* The exporter's memory type is the only one an import may name, so a mismatch is not a
++       choice the core can repair: the two processes do not see the same types. */
++    if (memoryTypeIndex == UINT32_MAX || memoryTypeIndex >= memProps.memoryTypeCount ||
++            !(req.memoryTypeBits & (1u << memoryTypeIndex))) {
++        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
++        errorMessage = "The importing device does not accept the exporter's memory type";
++        return false;
++    }
++
++    VkImportMemoryWin32HandleInfoKHR importInfo = {};
++    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
++    importInfo.handleType = handleType;
++    importInfo.handle = reinterpret_cast<HANDLE>(handle);
++    VkMemoryAllocateInfo allocInfo = {};
++    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    allocInfo.pNext = &importInfo;
++    allocInfo.allocationSize = allocationSize;
++    allocInfo.memoryTypeIndex = memoryTypeIndex;
++
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    res = vk.vkAllocateMemory(deviceHandle, &allocInfo, nullptr, &memory);
++    if (res != VK_SUCCESS) {
++        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
++        errorMessage = "vkAllocateMemory failed for an imported plane (VkResult " + std::to_string(res) + ")";
++        return false;
++    }
++    /* Imported, not consumed by the driver on Windows: closing it here is the ownership rule
++       the public API documents. */
++    CloseHandle(reinterpret_cast<HANDLE>(handle));
++
++    res = bindFn(deviceHandle, buf, memory, offset);
++    if (res != VK_SUCCESS) {
++        vk.vkFreeMemory(deviceHandle, memory, nullptr);
++        vk.vkDestroyBuffer(deviceHandle, buf, nullptr);
++        errorMessage = "vkBindBufferMemory failed for an imported plane (VkResult " + std::to_string(res) + ")";
++        return false;
++    }
++
++    buffer = {};
++    buffer.buffer = buf;
++    buffer.memory = memory;
++    buffer.size = size;
++    buffer.memoryFlags = memProps.memoryTypes[memoryTypeIndex].propertyFlags;
++    return true;
++#else
++    (void)buffer; (void)allocationSize; (void)offset; (void)size; (void)usage;
++    (void)handleType; (void)handle; (void)memoryTypeIndex;
++    errorMessage = "Importing foreign memory is only implemented for Windows handles";
++    return false;
++#endif
++}
++
++bool VSVulkanDevice::importTimelineSemaphore(intptr_t handle, VkExternalSemaphoreHandleTypeFlagBits handleType,
++    VkSemaphore &semaphore, std::string &errorMessage) {
++#ifdef VS_TARGET_OS_WINDOWS
++    auto importFn = reinterpret_cast<PFN_vkImportSemaphoreWin32HandleKHR>(
++        vk.vkGetDeviceProcAddr(deviceHandle, "vkImportSemaphoreWin32HandleKHR"));
++    if (!importFn) {
++        errorMessage = "vkImportSemaphoreWin32HandleKHR is not available on this device";
++        return false;
++    }
++    VkSemaphoreTypeCreateInfo typeInfo = {};
++    typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
++    typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++    typeInfo.initialValue = 0;
++    VkSemaphoreCreateInfo createInfo = {};
++    createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++    createInfo.pNext = &typeInfo;
++    VkSemaphore sem = VK_NULL_HANDLE;
++    VkResult res = vk.vkCreateSemaphore(deviceHandle, &createInfo, nullptr, &sem);
++    if (res != VK_SUCCESS) {
++        errorMessage = "vkCreateSemaphore failed for an imported timeline (VkResult " + std::to_string(res) + ")";
++        return false;
++    }
++    VkImportSemaphoreWin32HandleInfoKHR importInfo = {};
++    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
++    importInfo.semaphore = sem;
++    importInfo.flags = 0;
++    importInfo.handleType = handleType;
++    importInfo.handle = reinterpret_cast<HANDLE>(handle);
++    res = importFn(deviceHandle, &importInfo);
++    if (res != VK_SUCCESS) {
++        vk.vkDestroySemaphore(deviceHandle, sem, nullptr);
++        errorMessage = "vkImportSemaphoreWin32HandleKHR failed (VkResult " + std::to_string(res) + ")";
++        return false;
++    }
++    CloseHandle(reinterpret_cast<HANDLE>(handle));
++    semaphore = sem;
++    return true;
++#else
++    (void)handle; (void)handleType; (void)semaphore;
++    errorMessage = "Importing timeline semaphores is only implemented for Windows handles";
++    return false;
++#endif
++}
++
+ VkDeviceSize VSVulkanDevice::memoryBudget() const {
+     uint32_t bestHeap = UINT32_MAX;
+     VkDeviceSize bestSize = 0;
+@@ -1903,6 +2059,14 @@
+     return new VSVulkanTimeline(device, semaphore, poolOwned);
+ }
+ 
++/* A timeline the device imported from a foreign handle: the core never signals it, it only
++   waits on it device side, so it takes no export registration and no pool ownership. */
++VSVulkanTimeline *VSVulkanTimeline::createFromImport(VSVulkanDevice &device, VkSemaphore semaphore) {
++    if (!semaphore)
++        return nullptr;
++    return new VSVulkanTimeline(device, semaphore, false);
++}
++
+ /* Semaphore before device, like VSPlaneData destroys its buffer before releasing the device:
+    the reference taken at construction is what guarantees there is still a device to destroy
+    the semaphore through, however long after the core the last plane let go. The registration
+--- a/src/core/vsvulkanframe.h
++++ b/src/core/vsvulkanframe.h
+@@ -182,6 +182,14 @@
+ bool createGPUPlane(VSVulkanDevice &device, uint32_t width, uint32_t height, int bytesPerSample,
+     ptrdiff_t stride, bool exportable, VSVulkanPlane &plane, std::string &errorMessage);
+ 
++/* A plane that mirrors memory a foreign API allocated: the buffer is bound into the imported
++   allocation at the foreign side's offset, with the stride that side uses, so the core reads the
++   plane in place. Nothing is allocated beyond the buffer object; destroying it frees the import,
++   not a pool region. */
++bool createGPUPlaneImported(VSVulkanDevice &device, VSVulkanPlane &plane, uint32_t width, uint32_t height,
++    ptrdiff_t stride, VkExternalMemoryHandleTypeFlagBits handleType, intptr_t handle,
++    VkDeviceSize allocationSize, VkDeviceSize offset, uint32_t memoryTypeIndex, std::string &errorMessage);
++
+ /* A foreign read of a prepared input's plane, complete at the pair: recorded among the plane's
+    readerPairs, not published; see there. Fatal for a pool value never submitted, as a publish
+    is; a null timeline records nothing, the read being done already. */
+--- a/src/core/vsvulkanframe.cpp
++++ b/src/core/vsvulkanframe.cpp
+@@ -160,6 +160,30 @@
+     if (!device.createBufferPooled(plane.buffer, static_cast<VkDeviceSize>(stride) * height,
+             VSVulkanDevice::planeBufferUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, exportable, errorMessage)) {
++        plane.reset();
++        return false;
++    }
++    return true;
++}
++
++bool createGPUPlaneImported(VSVulkanDevice &device, VSVulkanPlane &plane, uint32_t width, uint32_t height,
++    ptrdiff_t stride, VkExternalMemoryHandleTypeFlagBits handleType, intptr_t handle,
++    VkDeviceSize allocationSize, VkDeviceSize offset, uint32_t memoryTypeIndex, std::string &errorMessage) {
++    plane.reset();
++    if (!width || !height || stride <= 0) {
++        errorMessage = "An imported plane needs a positive size and stride";
++        return false;
++    }
++    const VkDeviceSize bytes = static_cast<VkDeviceSize>(stride) * height;
++    if (offset + bytes > allocationSize) {
++        errorMessage = "The imported plane runs past the end of its allocation";
++        return false;
++    }
++    plane.width = width;
++    plane.height = height;
++    plane.stride = stride;
++    if (!device.createBufferImported(plane.buffer, allocationSize, offset, bytes,
++            VSVulkanDevice::planeBufferUsage, handleType, handle, memoryTypeIndex, errorMessage)) {
+         plane.reset();
+         return false;
+     }
