@@ -575,3 +575,113 @@ UNTIMED=1 bash 96-fg-matrix.sh h264_720p dlssg gpu  # 去播放时钟，测吞�
 ```
 
 产物：`results/matrix-fg/<engine>-<path>-<clip>{.log,.err,.rc}` + `summary.tsv`（92 格）。
+
+
+## 2026-12-09 00:45 — 第 9 节：格式支持矩阵、并发条件化与卡死时间盒结论
+
+### 9.1 格式与精度支持矩阵（输入侧 `gpu-in`）
+
+判据只有一处：`video/filter/vf_vapoursynth_import.c` 的 `vsi_fmt_table[]`（`vsi_format_for(pix_fmt)`）。
+命中即走 Vulkan 导入；未命中则把硬解帧 `mp_image_hw_download()` 到内存，再走原来的 CPU 上传路径
+（`vf_vapoursynth.c` 的 `infiltGetFrame` 分叉处，回退时自动把并发恢复成默认值）。
+
+| 输入 sw_format | 结论 | 依据 |
+|---|---|---|
+| NV12 (yuv420p, 8 bit) | **支持** | 80 验收截图 md5 与 CPU 参考一致（`concurrent-frames=2` 时 `83ca709d…`），日志 `imported frame` 计 25 帧、`fallback=0` |
+| P010 (yuv420p10, MSB 对齐) | **支持** | 同上；`p010_luma.comp` 做 `(v + 32) >> 6`，色度 `p010_deint.comp` 去交织 |
+| YUV420P / YUV420P12 | 表项已就绪、**未验证** | 无 8 bit/12 bit 420P 样本；代码路径与 P010 同（只是 `bits` 不同） |
+| YUV422P / YUV422P10 | **支持（导入侧）** | `yuv42210_bt709_tv`：导入逐平面走 copy，`pw/ph` 按 422 算，md5 曾 MATCH；但退出阶段会挂（见 9.2） |
+| YUV422P12 | 表项已就绪、**未验证** | 无样本 |
+| YUV444P (8 bit) | **支持** | `yuv444_bt709_tv` MATCH、导入 10 帧、`fallback=0`（多次复现） |
+| YUV444P10 | **导入可、链路不稳** | 导入 9–10 帧后 `Error while decoding frame (hardware decoding)!` 或退出挂住（见 9.2） |
+| YUV444P12 | 表项已就绪、**未验证** | 无样本 |
+| GBRP / GBRP10 / GBRP12 | **回退**（VS 包装层只吃 YUV） | `rgb_gbrp_bt709.mkv` 实际被 ffmpeg 解成 packed `rgb0`，`gpu-in: rgb0 is not imported` → 下载 + 转 `yuv444p` → CPU 上传 |
+| 其它（yuv420p16、YUV420P9 等） | **回退** | 表里没有 → 一次 `MP_WARN` 后走 CPU 上传 |
+
+**Gbrp 回退的精度**：回退帧与 CPU 参考 `mean|Δ|=0.57/255`、`max=3`、超过 2 LSB 的像素占 0.06%。
+差异来自 RGB→YUV 转换器不同（回退用 hwdownload + zimg/sws 到 yuv444p，参考路径是 autoconvert 的
+GPU 着色器转换），不是截帧错位——逐像素对齐搜索在 `dx=dy=0` 取得最小值 0.61。
+
+### 9.2 10 bit 444/422 的偶发卡死（时间盒结论，不深修）
+
+按顺序二分，结论如下：
+
+1. **同素材、不挂 vs 滤镜**：`--vo=null --hwdec=vulkan --frames=60` 对
+   `yuv44410_bt709_tv` / `yuv42210_bt709_tv` 都是 **rc=0、0 条 `Error while decoding`** → 解码器单独跑没问题。
+2. **`--hwdec=nvdec` 同素材**：同样 rc=0、无解码错误 → 不是 Vulkan 解码器独有问题。
+3. **挂着 gpu-in 跑**：导入能出帧（9–10 帧），随后挂；已知最靠后的日志是 `finishing up`
+   （`vsi_destroy` 的 `teardown done` 已打印），即卡在 VS core 析构或导出腿，不是导入侧。
+4. 该现象间歇出现、与并发/时序相关，属本机 Vulkan+VS 收尾阶段的稳定性问题。
+
+**结论**：`yuv444p10` / `yuv422p10` 在本机 Vulkan 硬解+VS 链路上会间歇失败/退出挂住 →
+生产上建议这类格式走 CPU 回退或 `--hwdec=nvdec`。未改 ffmpeg。
+
+### 9.3 并发请求数改为「按是否真的导入」决定
+
+`max_requests` 之前只要选项里有 `gpu-in` 就锁成 2，导致**回退格式**（如 gbrp）也用 2 路，
+截帧时序和 CPU 参考差一帧。现在：
+
+* `create` 阶段仍按 2 路起（少借解码器帧，避免 `decoder frame not ready`），数组也按 2 路分配；
+* `reinit_vs()` 里确认 `gpu_in`（真的在导入）就保持 2；**任何回退**（格式不在表里 / 解码器给 CPU 帧）
+  用 `talloc_realloc` 把 `buffered`/`requested` 放大回默认并发，并打印
+  `gpu-in: import not engaged, restoring N concurrent requests`。
+
+另外补上了原先缺失的**回退动作本身**：Vulkan 帧在格式不受支持时用
+`mp_image_hw_download()` 下到内存（原先直接 `mp_to_vs(IMGFMT_VULKAN)` 失败 → 滤镜被禁用），
+packed RGB 再经 zimg/sws 转成 `yuv444p` 交给 VS 包装层。
+
+**验收（本轮最终代码）**：`nv12` MATCH / 25 帧导入、`p010` MATCH / 25 帧、`yuv444` MATCH / 10 帧、
+`gbrp` 回退且 `mean|Δ|=0.57`（见 9.1 精度说明）。
+
+两个反向结论（各花了一次实验，值得记）：
+
+* 把并发调到 8（`vapoursynth=…:gpu-in:concurrent-frames=8`）时输出是**另一帧**
+  （md5 `8ba59f91…` vs `83ca709d…`，导入 40 帧），2 路时逐位一致 → 导入/导出腿的帧配对在深流水下会错位。
+* 把**缓冲深度**放大到默认规模（而不是 2 路）同样会把暂停点挪到后面一帧：
+  导入帧数 35、md5 变化。所以缓冲深度必须和并发一起保持 2 路的规模。
+
+### 9.4 VS 核心补丁状态### 9.4 VS 核心补丁状态
+
+`docs/patches/0001-vs-import-gpu-frame.patch`（13:51 生成）与 `work/vk-interop/vs-src` 的 HEAD
+`45ee5ae vvfg: GPU 驻留路径（Vulkan 4.3 零拷贝），CPU 路径不变` 一致，工作区无改动 →
+**补丁仍有效，本轮未改 VS 核心**。
+
+### 9.5 `mpv-src` 提交清单（`018da3cf0..HEAD`）
+
+```
+9ff78b163 import planar YUV/RGB Vulkan frames (8/10/12 bit)     # 平面格式表 + 逐平面拷贝 + 422/444 尺寸修正
+1e7eb39f8 import P010 10-bit frames into VapourSynth            # P010 色度去交织 + 亮度移位
+1333ae956 make the GPU copy-out path the default for gpu-in     # 导出默认走 VS 自有帧
+cb3131de3 add an optional chroma interleave pass, off by default # NV12 色度交织 shader 可选
+0a08cca0a print the export image layout; NV12 multiplane has two planes  # 导出布局诊断
+271e2b469 log the exported plane ids and offsets                # 平面 id/offset 诊断
+76f3f4eb3 print the copy-out plane layout                       # 拷贝目标布局诊断
+5e2fa4596 give the export copy its own command buffer and fence # 每槽独立 cb/fence，修复用踩踏
+834a0b963 chore: normalize line endings to LF                   # 换行规范化
+8bef12f76 trace the copy-out value and plane geometry           # 导出值/几何诊断
+94395ae70 keep the teardown tracing at debug level              # 析构日志降级
+647503349 only publish the copy-out destination planes          # 只发布目标平面
+819579aa2 publish the copy-out producer pairs on our own timeline # 自建时间线信号量
+4e5d46a90 do not abort the shutdown when VS keeps the input filter # 析构顺序容错
+b629d8098 destroy the import context after VS released the graph # 导入 ctx 释放时机
+7dfe32f10 add a GPU side copy-out node for imported frames      # vco_wrap：VS 侧 CUDA/Vulkan 拷贝节点
+1dc883dc8 hand the imported frames to the VO through std.GPUDownload # B 路径（回退用）
+67ef05e51 allocate imported plane memory with the device address flag # BDA 修复 + 隔离开关
+7ee24a387 gate the output copy behind VSI_COPY_OUT              # 导出拷贝可关
+99fe41560 gpu-in falls back for P010 and can copy the output    # P010 回退 + 导出拷贝雏形
+3c259fd3d add a readback of the exported plane buffers          # 导出平面回读诊断
+7ce0a5f49 fix the frame handoff and the UNORM sampling          # 队列锁 + lock_frame + UNORM 采样修复
+b79f00cab serialize the Vulkan import path and wait for the decoder on the CPU # 导入串行化
+aa7725e73 import Vulkan decoded frames into VapourSynth as GPU frames # 主实现
+a8eb54558 add the compute shaders for the VapourSynth GPU import path # 3 个 compute shader
+```
+
+### 9.6 仍存在的问题
+
+1. **深流水帧配对错位**：并发 >2 或缓冲深度 >2 路时输出会偏移一帧（9.3）。这是 `gpu-in` 目前只能 2 路的原因。
+2. **10 bit 422/444 的收尾挂起**（9.2）。
+3. **验收脚本 80 的截帧仍依赖链路跟上实时**：`--start=1.0 --pause` 截的是「此刻已产出的最后一帧」，
+   链路落后时导入帧数会掉到 3–9 并给出 DIFF。当前 2 路配置下稳定 25 帧/MATCH，
+   但如果机器负载或调度变动，仍可能偶发读少。更稳的做法是按 PTS 等帧截图。
+4. **GBRP 回退不是逐位一致**（±3 LSB，转换器不同）。
+5. 观测到 `decoder frame not ready` 偶发（解码器帧池约 6 张），2 路并发下已大幅缓解但未根除。
