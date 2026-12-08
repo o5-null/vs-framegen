@@ -300,3 +300,28 @@ copyout: n=2 V=3 …        vsx seq=3 readyValue=3 …        vsgpu n=2 readyVal
 - 检查 multiplane 路径里 `bufferRowLength`/`imageExtent` 对色度平面（`VK_IMAGE_ASPECT_PLANE_1_BIT`）的单位。
 
 **A 保持 `VSI_COPYOUT=1` 实验开关**（默认关闭，B 交付）；新增调试开关：`VSI_COPYOUT_SLOTS`（1–4）、`VSI_COPYOUT_TRACE`、`VSX_DEBUG`。
+
+### 21:03 导出腿排查（实验 1/2 有结论，实验 3 未完成）
+
+**实验 1（命令缓冲复用竞态）：成立，已修。**
+`vf_vapoursynth_gpu.c` 原来只有一个 `g->cb`，每帧 `vkResetCommandBuffer(g->cb, 0)` 重录，而提交用的是
+`vkQueueSubmit(g->queue, 1, &si, VK_NULL_HANDLE)`——**没有 fence**。上一帧还在执行时下一帧就 reset 并重录，
+GPU 跑到半新半旧的命令流，正是"下半部新、上半部旧"的形态；校验层里的 `VUID-vkResetCommandBuffer-commandBuffer-00045`
+与 `VUID-vkQueueSubmit-pCommandBuffers-00071` 也是这条。
+修法（提交 `5e2fa4596`）：`VFGPU_SLOTS 4` 个命令缓冲 + fence 的环，每帧 `vkWaitForFences` 自己那一槽、`vkResetFences`、
+再 `vkResetCommandBuffer`，提交带 `g->fence[slot]`；销毁时逐槽等待并销毁 fence。
+效果：`VSI_COPYOUT=1` 的截图从 `1815b9cc…`（半新半旧）变成 `3c5d4d9f…`（**整幅黑**），失败形态改变但未变正确；
+其中一次 `--pause` 运行里出现解码器侧 `[ffmpeg] Unable to submit command buffer: VK_ERROR_DEVICE_LOST`（`40 帧 --frames` 运行没有）。
+
+**实验 2（multiplane 单位）：静态核对，未发现错误。**
+`VkBufferImageCopy` 用的是 `bufferOffset = pl->offset`（字节）、`bufferRowLength = pl->bufferSize / pl->height`
+（纹素；亮度 1920、色度 960）、`imageExtent = {pl->width, pl->height, 1}`（色度 960×408，平面纹素）；
+`aspectMask` 在 multiplane 时用 `PLANE_0 << p`，否则 `COLOR`。与记录一致，没有"把 stride 当 width 用"的情况。
+
+**实验 3（与旧 `gpu` 路径并排对比）：未完成。**
+尝试用 `test/mpv_gpu.vpy`（`std.GPUUpload` 的 VS 自有帧）与它的 CPU 版本做同帧对比，`94-pause-exit.sh` 加 `VFARGS` 支持后
+运行报 `Property read unsuccessful due to missing key: _MP_IMAGE` + `libc++abi: terminating`（rc=127/124），未拿到可比截图。
+下一个接手点：先修这个对比脚本（旧的 `gpu` 路径要用 `--vf=vapoursynth=file=test/mpv_gpu.vpy`，不加 `,gpu`），
+拿到旧路径的正确截图后再逐平面比对 `stride/offset/bufferSize/AVVkFrame`。
+
+**当前状态**：A 仍是 `VSI_COPYOUT=1` 实验开关（默认关闭）；B 交付形态未受影响，`80` 仍 MATCH、rc=0。
