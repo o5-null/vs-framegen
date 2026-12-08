@@ -250,6 +250,42 @@ multi=6 时 5 条 lane 原本各持有一份相同的两帧（1080p 每 lane 80 
   四组逐帧 md5 与共享前完全一致（顺带证明引擎只读 `SrcImage0/1`，不把它当草稿区）。
 
 
+### GPU 驻留路径：Vulkan ↔ CUDA 零拷贝（2026-12-09）
+
+VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeResidency`、
+`newGPUVideoFrame`、`getExportableFrameFilter`、`createVideoFilterEx2` 的 `ffGPUOutput`），
+`vvfg` 现在能直接吃 GPU 帧、直接吐 GPU 帧，不改一行 CPU 路径。
+
+- **开关**：新增 `resident:int:opt`。0（默认）跟随剪辑：输入是 GPU 驻留帧就零拷贝，是 CPU 帧就
+  走原来的 CPU 路径且二进制行为不变；1 只要 CPU 路径，遇到 GPU 剪辑报错（GPU 平面没有主机映射，
+  不存在能读它的 CPU 路径）；2 要求 GPU 路径，CPU 剪辑报错并提示前面加 `std.GPUUpLoad()`。
+- **声明必须是 `clip:vnode:all;`**（入参与返回都是）。声明成 `vnode` 时核心会在调用前自动插入
+  `std.GPUDownload`（`vscore.cpp` 对 `residency != All` 的入参就是这么做的），插件永远看不到 GPU
+  帧；返回 `vnode` 却给 GPU 节点则直接 fatal。所以 GPU 构建注册 `vnode:all`、自己决定驻留，
+  CPU-only 构建仍注册 `vnode`，让核心替它下载。
+- **每帧的账**：`getExportableFrameFilter` 每个源帧消费一次请求（尾部只 `getFrameFilter`，
+  共享平面零拷贝）；导出 NT handle → CUDA 导入（按 `memoryId` 缓存映射，每个 handle 自己关）→
+  `scene_measure` 核（替代 `fg_scene.cpp` 的 HOG 主机测量）→ `yuv_to_rgba` 进会话源码面 →
+  `generateDevice(1)`（vvfg 的 multi 天生是 2，一次取一个 slot）→ `newGPUVideoFrame` →
+  `rgba_to_yuv` 写回 → 发布时间线值 + 逐平面 `setGPUPlaneProducer`。与 Vulkan 的等待全走导出的
+  时间线信号量 + `waitGPUFrame`，不碰 Vulkan 对象。
+- **保留帧的代价**：cut/重复处的 `slot` 复制是一次 GPU 平面拷贝（`CUDA_MEMCPY2D`，三维）；
+  尾部保留帧直接共享平面（未交给外部读取的帧才可共享，`copyFrameWithProps` 会在 GPU 平面上
+  读主机内存并崩，已换成 `newVideoFrame2` 共享三平面）。
+- **IO 换算与 CPU 路径同一公式**：8bit 单位、`(v - cLow)*cMul*scale`，10 bit 用 `1/64`；
+  `rgba_to_yuv` 的色度中性电平做成参数（`cOutOffset`，limited 128、全范围 127.5），原来写死
+  128 会让全范围片源偏品红。
+- **吞吐（1080p，16 源帧，每输出帧毫秒，下游用 `std.GPUDownload` 取回）**：
+  CPU 路径 13.31 ms、GPU 路径 7.32 ms。这里量的是含"最后下载到主机"的端到端值；真实链路
+  （`vsxexport` → mpv 的 Vulkan 消费）不下载，省掉的正是那 ~2-3 ms 的 1080p 回读。
+  与早期试点插件的 7.38 ms 吻合，说明现在就是 VFG 推理本身在限速，转换与搬运已经不再是瓶颈。
+- **实测一致性**：420 8bit（640×360，max 差 0）、420 10bit（差 1）、444 8bit 奇数宽 322×182
+  （差 0）、422 10bit（差 1）全 PASS；10 bit 的 1 步差来自 8bit 单位换算的两侧取整。
+- 细节、坑与复现命令见 `docs/vvfg-gpu-resident.md`；脚本
+  `work/vk-interop/test/vvfg_resident.py`、`vvfg_resident_formats.py`、`vvfg_resident_bench.py`。
+- 构建：`build.bat` 在检测到 4.3 头（`VS_R82_INCLUDE`）与 CUDA（`CUDA_PATH`）时按 GPU 版编译
+  vvfg（`/DFG_GPU_RESIDENT`，加 `vfg_gpu.cpp`/`vfg_gpu_filter.cpp`/`vsgpu_cu.cpp`，nvcc 生成
+  `bin/vsgpu_kernels.cubin`），否则回退 CPU-only 并打印一条说明。
 
 ## AMD FSR 4
 

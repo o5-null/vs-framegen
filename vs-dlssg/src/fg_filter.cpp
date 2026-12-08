@@ -15,6 +15,10 @@
 
 #include "fg_props.h"
 #include "fg_scene.h"
+
+#ifdef FG_GPU_RESIDENT
+#include "vfg_gpu_stage.h"
+#endif
 #if defined(FG_PLUGIN_VDLSSG)
 #include "sr_session.h"
 #endif
@@ -620,8 +624,16 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 }
 
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
-  (void)core;  // VapourSynth's signature; nothing here needs the core.
   auto* data = static_cast<FilterData*>(instanceData);
+  (void)core;  // the CPU builds need no core here; the GPU stage uses it below
+  // The GPU stage runs in the session's CUDA context and imports the core's planes, so it goes
+  // first: releasing the session under it would leave the context gone.
+#ifdef FG_GPU_RESIDENT
+  if (data->gpuStage) {
+    vfg::gpu::destroyStage(static_cast<vfg::gpu::Stage*>(data->gpuStage), core);
+    data->gpuStage = nullptr;
+  }
+#endif
   // Null in the multi=1 (upscale only) mode, which never acquires a frame generator.
   if (data->session) Session::release(data->session);
   if (data->mvNode) vsapi->freeNode(data->mvNode);

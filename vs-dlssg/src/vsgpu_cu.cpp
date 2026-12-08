@@ -19,6 +19,10 @@ bool Cu::load() {
   ok &= sym(deviceGetUuid, "cuDeviceGetUuid", "cuDeviceGetUuid_v2");
   ok &= sym(primaryCtxRetain, "cuDevicePrimaryCtxRetain");
   ok &= sym(ctxSetCurrent, "cuCtxSetCurrent", "cuCtxSetCurrent_v2");
+  ok &= sym(ctxGetDevice, "cuCtxGetDevice");
+  ok &= sym(memAlloc, "cuMemAlloc_v2", "cuMemAlloc");
+  ok &= sym(memFree, "cuMemFree_v2", "cuMemFree");
+  ok &= sym(memsetD8Async, "cuMemsetD8Async");
   ok &= sym(streamCreate, "cuStreamCreate");
   ok &= sym(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
   ok &= sym(streamSynchronize, "cuStreamSynchronize");
@@ -81,6 +85,12 @@ void Imports::clear(Cu& cu) {
   map.clear();
 }
 
+int64_t Imports::totalBytes() const {
+  int64_t total = 0;
+  for (const auto& kv : map) total += int64_t(kv.second.size);
+  return total;
+}
+
 bool Semaphores::get(Cu& cu, const VSVULKANAPI* vk, VSCore* core, VkSemaphore sem,
                      CUexternalSemaphore& out, std::string& error) {
   const uint64_t key = reinterpret_cast<uintptr_t>(sem);
@@ -133,6 +143,9 @@ bool Kernels::load(Cu& cu, const std::wstring& cubinPath, std::string& error) {
     unload(cu);
     return false;
   }
+  // 场景测量核是 vvfg 的 GPU 路径才用的；试点插件带的旧 cubin 里没有它，能缺省。
+  if (cu.moduleGetFunction(&sceneMeasure, module, "scene_measure") != CUDA_SUCCESS)
+    sceneMeasure = nullptr;
   return true;
 }
 
@@ -144,6 +157,7 @@ void Kernels::unload(Cu& cu) {
   rgbToYuv = nullptr;
   yuvToRgba = nullptr;
   rgbaToYuv = nullptr;
+  sceneMeasure = nullptr;
 }
 
 std::wstring moduleDirectory(HMODULE self) {

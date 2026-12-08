@@ -98,6 +98,12 @@ struct FilterData {
   // Everything SrSession::acquire needs, so the upscale pass can find the same session the engine
   // path uses. Only srWidth/srHeight differ from the frame generator's config.
   fg::Config srConfig;
+#ifdef FG_GPU_RESIDENT
+  // The Vulkan/CUDA stage of the GPU-resident path (vfg_gpu_stage.h); null on the CPU path. Kept as
+  // void* so this header carries no CUDA or Vulkan includes: only vvfg's GPU build defines
+  // FG_GPU_RESIDENT and only its own translation units see the real type.
+  void* gpuStage = nullptr;
+#endif
 };
 
 // The filter entry points, so a caller in another translation unit can name them.

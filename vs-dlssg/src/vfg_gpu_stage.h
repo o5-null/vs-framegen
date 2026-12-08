@@ -1,0 +1,112 @@
+// State shared by the two translation units of the GPU-resident path.
+//
+// vfg_gpu.cpp owns the device half: CUDA context, stream, timeline, the imported source planes, the
+// measure kernel, the two conversions into and out of the VFG surfaces. vfg_gpu_filter.cpp owns the
+// frame half: which frames a pair needs, the cut/duplicate decision, the held frames. The declarations
+// below are the interface between them and are not used anywhere else.
+#pragma once
+
+#include "fg_scene.h"
+#include "fg_types.h"
+#include "vfg_gpu.h"
+#include "vfg_session.h"
+#include "vsgpu_cu.h"
+
+#include <cuda.h>
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace vfg {
+namespace gpu {
+
+// One plane a kernel can address: the base of its allocation plus the plane's offset (a handle covers
+// the whole allocation; planes live at e.offset inside it), and the row pitch and height the export
+// implies. The pitch is derived the way the export defines it: size = stride * height.
+struct PlaneRef {
+  CUdeviceptr base = 0;
+  int pitch = 0;
+  int height = 0;
+};
+
+// The three planes of one exported frame, and what has to be released after the kernels are done.
+struct ImportedFrame {
+  PlaneRef plane[3];
+  int planes = 0;
+};
+
+struct Stage {
+  const VSAPI* vsapi = nullptr;
+  VSCore* core = nullptr;
+  const VSVULKANAPI* vk = nullptr;
+  VfgSession* session = nullptr;
+
+  vsgpu::Cu cu;
+  CUcontext ctx = nullptr;
+  CUstream stream = nullptr;
+  VSGPUTimeline* timeline = nullptr;
+  CUexternalSemaphore sem = nullptr;  // 导出后的时间线信号量，用来发布本滤镜写出的平面
+  uint64_t value = 0;
+  vsgpu::Imports imports;
+  vsgpu::Kernels kernels;
+  VSGPUMemoryReservation* reservation = nullptr;
+  int64_t reservedBytes = 0;
+  CUdeviceptr measure = 0;  // VfgGpuMeasure
+
+  int width = 0;
+  int height = 0;
+  bool eightBit = false;
+  bool log = false;
+  std::mutex lock;  // 会话只有两张源面和八个输出面，同一时刻只能有一对在用
+};
+
+// ---- device half (vfg_gpu.cpp) ----
+
+// Exports and imports every plane of `frame`, and host-waits the frame's producers so the memory is
+// visible outside the device's own domain (the part a producer-pair wait does not give).
+bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error);
+
+// Records that this filter is done reading `frame`'s planes, on the given timeline value, and lets
+// the imports go once the cache is full. Called after the value's signal is already in flight.
+void finishFrame(Stage& stage, const VSFrame* frame, const ImportedFrame& imported, uint64_t value);
+
+// fg::measureScene's kernel: same grid, same bins, same gates, so a cut and a duplicate pair are
+// decided exactly like the CPU path decides them.
+bool measurePair(Stage& stage, const ImportedFrame& a, const ImportedFrame& b,
+                 const fg::ColorFormat& format, fg::SceneMeasure& out, std::string& error);
+
+// yuv (as exported) -> the VFG packed RGBA source surfaces, one call per frame of the pair.
+bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::ColorFormat& format,
+                  std::string& error);
+
+// The generated surface -> the new GPU frame's YUV planes.
+bool fromDstSlot(Stage& stage, VSFrame* out, int slot, const fg::ColorFormat& format,
+                 std::string& error);
+
+// Device-to-device copy of a frame's planes into a new frame's, for the held slots (a cut, a
+// duplicate pair, the tail): the source frame was handed to the foreign side, so its planes cannot be
+// shared into an output frame.
+bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::string& error);
+
+// Exports the planes of a frame this filter owns, for the kernels that write them.
+bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string& error);
+
+// Signals a value on the stage's stream and publishes it on every plane of `out`, so the core may
+// take the planes back and start reading them. Must be called once per returned frame.
+bool publishOutput(Stage& stage, VSFrame* out, std::string& error);
+
+// Binds the stage's context to this thread. VapourSynth worker threads are not fixed, and the VFG
+// session pushes and pops its own context around a device evaluation.
+bool bindContext(Stage& stage, std::string& error);
+
+// Stream synchronisation, so the host can look at what a kernel wrote (the measure) or the session's
+// own stream can start after the conversions into its surfaces.
+bool sync(Stage& stage, std::string& error);
+
+// Re-declares the bytes this stage's imports hold with the core (Windows charges a shared allocation
+// a second time for every device that opens it).
+void updateReservation(Stage& stage, std::string& error);
+
+}  // namespace gpu
+}  // namespace vfg

@@ -71,10 +71,27 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   const int apiVersion = coreApi < VAPOURSYNTH_API_VERSION ? coreApi : VAPOURSYNTH_API_VERSION;
   vspapi->configPlugin("com.vapoursynth." FG_NS, FG_NS, FG_DESC, VS_MAKE_VERSION(0, 1), apiVersion,
                        0, plugin);
-  vspapi->registerFunction("FrameGen",
-                           "clip:vnode;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
-                           "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
-                           "log:int:opt;force8bit:int:opt;preset:data:opt;"
-                           "mode:int:opt;sr:data:opt;sr_order:int:opt;",
-                           "clip:vnode;", frameGenCreate, nullptr, plugin);
+#ifdef FG_GPU_RESIDENT
+  // The GPU-resident build takes and returns either kind of clip: `vnode:all` is the residency
+  // modifier that forbids the core from inserting a GPUUpLoad/GPUDownload at the boundary, so the
+  // filter itself sees the clip's frames as they really are and decides which path runs. A plain
+  // `vnode` on the input would be completed with an automatic GPUDownload, which defeats the whole
+  // point, and on the return side the core treats a GPU node under a plain `vnode` key as fatal.
+  const char* const argString =
+      "clip:vnode:all;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
+      "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
+      "log:int:opt;force8bit:int:opt;preset:data:opt;"
+      "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;";
+  const char* const returnString = "clip:vnode:all;";
+#else
+  // The CPU-only build has no GPU path, so a GPU clip should be handed to it as host memory: the
+  // plain argument type makes the core insert the GPUDownload on its own.
+  const char* const argString =
+      "clip:vnode;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
+      "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
+      "log:int:opt;force8bit:int:opt;preset:data:opt;"
+      "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;";
+  const char* const returnString = "clip:vnode;";
+#endif
+  vspapi->registerFunction("FrameGen", argString, returnString, frameGenCreate, nullptr, plugin);
 }

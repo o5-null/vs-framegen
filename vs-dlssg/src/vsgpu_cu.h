@@ -23,6 +23,10 @@ struct Cu {
   CUresult (*deviceGetUuid)(CUuuid*, CUdevice) = nullptr;
   CUresult (*primaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
   CUresult (*ctxSetCurrent)(CUcontext) = nullptr;
+  CUresult (*ctxGetDevice)(CUdevice*) = nullptr;
+  CUresult (*memAlloc)(CUdeviceptr*, size_t) = nullptr;
+  CUresult (*memFree)(CUdeviceptr) = nullptr;
+  CUresult (*memsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream) = nullptr;
   CUresult (*streamCreate)(CUstream*, unsigned) = nullptr;
   CUresult (*streamDestroy)(CUstream) = nullptr;
   CUresult (*streamSynchronize)(CUstream) = nullptr;
@@ -61,6 +65,9 @@ struct Imports {
   std::unordered_map<uint64_t, PlaneImport> map;
   bool get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std::string& error);
   void clear(Cu& cu);
+  // 已导入的分配字节总数：Windows 上每个导入的共享分配都在进程预算里再记一次账，
+  // 插件要用 reserveGPUMemory 把它申报给核心，否则 10 GB 卡上会把显存放贷算漏。
+  int64_t totalBytes() const;
 };
 
 // VS 时间线信号量导入缓存（键是 VkSemaphore 指针）。
@@ -78,6 +85,7 @@ struct Kernels {
   CUfunction rgbToYuv = nullptr;
   CUfunction yuvToRgba = nullptr;
   CUfunction rgbaToYuv = nullptr;
+  CUfunction sceneMeasure = nullptr;  // 可选：老 cubin 里没有，加载失败不算错
   bool load(Cu& cu, const std::wstring& cubinPath, std::string& error);
   void unload(Cu& cu);
 };

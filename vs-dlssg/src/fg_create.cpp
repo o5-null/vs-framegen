@@ -11,6 +11,10 @@
 #include "fg_types.h"
 #include "profiles.h"
 
+#ifdef FG_GPU_RESIDENT
+#include "vfg_gpu.h"
+#endif
+
 #include <Windows.h>
 
 #include <cmath>
@@ -462,6 +466,35 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     }
   }
   data->camera = config.camera;
+  // resident: where the frames live. 0 = follow the clip (device if it is already on the GPU),
+  // 1 = CPU path only, 2 = require the device path. Only vvfg has a GPU-resident branch, so naming
+  // it elsewhere is an error rather than a value that is silently ignored.
+  int resident = 0;
+  {
+    int residentErr = 0;
+    const int64_t residentArg = vsapi->mapGetInt(in, "resident", 0, &residentErr);
+    if (residentErr == 0) {
+      if (engine != Engine::Vfg) {
+        fgError(vsapi, out, (FG_NS ": resident only applies to vvfg (VFG), the only engine with a "
+                                   "GPU-resident path; this plugin is " +
+                             std::string(engineName(engine)))
+                                .c_str());
+        if (data->mvNode) vsapi->freeNode(data->mvNode);
+        delete data;
+        vsapi->freeNode(node);
+        return;
+      }
+      if (residentArg < 0 || residentArg > 2) {
+        fgError(vsapi, out, (FG_NS ": resident must be 0 (follow the clip), 1 (CPU path only) or 2 "
+                                   "(require the GPU path), got " + std::to_string(residentArg)).c_str());
+        if (data->mvNode) vsapi->freeNode(data->mvNode);
+        delete data;
+        vsapi->freeNode(node);
+        return;
+      }
+      resident = int(residentArg);
+    }
+  }
   // Super resolution changes the size the filter node reports: every frame it returns is already at
   // the target, whichever order is used. sr_order 0 upscales first and lets the engine interpolate
   // between two upscaled frames, so its sessions run at the target too; sr_order 1 interpolates at the
@@ -516,6 +549,46 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
       return;
     }
     data->streamId = data->session->newStream();
+
+#ifdef FG_GPU_RESIDENT
+    // Where the frames will live decides which getFrame runs. A GPU-resident clip cannot take the
+    // CPU path at all (its planes are not host memory), and a host clip keeps the CPU path exactly
+    // as it was, which is the compatibility this path must not break.
+    bool gpuInput = false;
+    const bool onGpu =
+        vfg::gpu::canUse(vsapi, core, node, format, resident, error, gpuInput);
+    if (!error.empty()) {
+      fgError(vsapi, out, (FG_NS ": " + error).c_str());
+      Session::release(data->session);
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+    if (onGpu) {
+      data->gpuStage = vfg::gpu::createStage(data, core, error);
+      if (!data->gpuStage) {
+        fgError(vsapi, out, (FG_NS ": resident: " + error).c_str());
+        Session::release(data->session);
+        if (data->mvNode) vsapi->freeNode(data->mvNode);
+        delete data;
+        vsapi->freeNode(node);
+        return;
+      }
+    }
+#else
+    if (resident != 0) {
+      fgError(vsapi, out,
+              (FG_NS ": this build was compiled without the GPU-resident path (it needs the "
+                      "VapourSynth 4.3 headers and the CUDA toolkit); use resident=0 or a build that "
+                      "has it"));
+      Session::release(data->session);
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+#endif
   }
 
   // The filter pulls its source frames itself, but the graph edge still has to exist: API 4 wants
@@ -530,12 +603,29 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   // built around; see docs/engines.md for the measurement.
   const VSFilterDependency deps[] = {{data->node, rpGeneral}, {data->mvNode, rpGeneral}};
   const int numDeps = data->mvNode ? 2 : 1;
-  VSNode* output = vsapi->createVideoFilter2("FrameGen", &data->vi, getFrame, freeFilter,
-                                             fmUnordered, deps, numDeps, data, core);
-  if (!output) {
-    fgError(vsapi, out, FG_NS ": createVideoFilter2 failed");
-    freeFilter(data, core, vsapi);
-    return;
+  VSNode* output = nullptr;
+#ifdef FG_GPU_RESIDENT
+  if (data->gpuStage) {
+    // ffGPUOutput is what makes the core create the output node's frames on the device
+    // (newGPUVideoFrame inside getFrame) instead of in host memory; every consumer after this node
+    // stays GPU resident too, which is the point of the path.
+    output = vsapi->createVideoFilterEx2("FrameGen", &data->vi, vfg::gpu::getFrame, freeFilter,
+                                         fmUnordered, ffGPUOutput, deps, numDeps, data, core);
+    if (!output) {
+      fgError(vsapi, out, FG_NS ": createVideoFilterEx2 failed");
+      freeFilter(data, core, vsapi);
+      return;
+    }
+  } else
+#endif
+  {
+    output = vsapi->createVideoFilter2("FrameGen", &data->vi, getFrame, freeFilter, fmUnordered,
+                                       deps, numDeps, data, core);
+    if (!output) {
+      fgError(vsapi, out, FG_NS ": createVideoFilter2 failed");
+      freeFilter(data, core, vsapi);
+      return;
+    }
   }
   vsapi->mapSetNode(out, "clip", output, maReplace);
   vsapi->freeNode(output);

@@ -471,7 +471,7 @@ bool fromSessionSlot(Data& d, VSFrame* out, int slot, std::string& error) {
   int outBytes = ovi.format.bytesPerSample;
   const int64_t outMax = outBytes == 1 ? 255 : ((int64_t)1 << ovi.format.bitsPerSample) - 1;
   float outFrom8 = outBytes == 1 ? 1.0f : static_cast<float>(outMax) / 255.0f;
-  float yGain = 219.0f, yOffset = 16.0f, cGain = 224.0f;
+  float yGain = 219.0f, yOffset = 16.0f, cGain = 224.0f, cOutOffset = 128.0f;
 
   CUdeviceptr in = static_cast<CUdeviceptr>(d.session->deviceDstSlot(slot));
   int inPitch = static_cast<int>(ovi.width);
@@ -480,7 +480,8 @@ bool fromSessionSlot(Data& d, VSFrame* out, int slot, std::string& error) {
   const unsigned bx = 32, by = 8;
   void* args[] = {&in, &inPitch, &pout[0].base, &pout[0].pitch, &pout[1].base, &pout[1].pitch,
                   &pout[2].base, &pout[2].pitch, &w, &h, &subX, &subY, &outBytes, &outFrom8,
-                  (void*)&kr, (void*)&kb, (void*)&yGain, (void*)&yOffset, (void*)&cGain, &eight};
+                  (void*)&kr, (void*)&kb, (void*)&yGain, (void*)&yOffset, (void*)&cGain,
+                  (void*)&cOutOffset, &eight};
   const CUresult rc = d.cu.launchKernel(d.kernels.rgbaToYuv,
                                         (static_cast<unsigned>(w) + bx - 1) / bx,
                                         (static_cast<unsigned>(h) + by - 1) / by, 1, bx, by, 1, 0,

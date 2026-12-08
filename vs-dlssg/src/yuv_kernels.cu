@@ -4,6 +4,8 @@
 // 这样 8/10/12/16 bit 与 limited/full 只影响传进来的几个标量，核本身不用分支。
 #include <cuda_runtime.h>
 
+#include "vfg_measure.h"
+
 namespace {
 
 __device__ __forceinline__ float load8(const unsigned char* p, int pitch, int x, int y, int bytes,
@@ -138,13 +140,15 @@ extern "C" __global__ void yuv_to_rgba(const unsigned char* yp, int ypitch,
   out[static_cast<size_t>(y) * outPitchPixels + x] = px;
 }
 
-// 打包 RGBA -> yuv。色度同样取子采样块左上角的像素。
+// 打包 RGBA -> yuv。色度同样取子采样块左上角的像素。cOutOffset 是色度中性电平（8 bit 单位）：
+// limited 是 128，full range 是 maxValue/2 折算回 8 bit，写死 128 会让全范围片源整体偏品红。
 extern "C" __global__ void rgba_to_yuv(const unsigned int* in, int inPitchPixels,
                                        unsigned char* yp, int ypitch, unsigned char* up,
                                        int upitch, unsigned char* vp, int vpitch, int width,
                                        int height, int subX, int subY, int outBytes,
                                        float outFrom8, float krY, float kbY, float yGain,
-                                       float yOffset, float cGain, int eightBit) {
+                                       float yOffset, float cGain, float cOutOffset,
+                                       int eightBit) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   if (x >= width || y >= height) return;
@@ -168,6 +172,88 @@ extern "C" __global__ void rgba_to_yuv(const unsigned int* in, int inPitchPixels
   if (!chroma) return;
   const float U = (B - Y) / (2.0f * (1.0f - kbY));
   const float V = (R - Y) / (2.0f * (1.0f - krY));
-  storeOut(up, upitch, x >> subX, y >> subY, outBytes, U / 255.0f * cGain + 128.0f, outFrom8);
-  storeOut(vp, vpitch, x >> subX, y >> subY, outBytes, V / 255.0f * cGain + 128.0f, outFrom8);
+  storeOut(up, upitch, x >> subX, y >> subY, outBytes, U / 255.0f * cGain + cOutOffset, outFrom8);
+  storeOut(vp, vpitch, x >> subX, y >> subY, outBytes, V / 255.0f * cGain + cOutOffset, outFrom8);
+}
+
+// 一对源帧的场景测量：每 4 像素取一个亮度样本，算两帧的方向直方图、覆盖数与块内最大差。
+// 网格与 fg_scene.cpp 的 CPU 版本逐点一致（取整、钳位、9 个 bin、幅值门限 0.02）。
+extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
+                                         const unsigned char* yb, int ybPitch, int width,
+                                         int height, int bytes, int step, float lumaOffset,
+                                         float lumaScale, VfgGpuMeasure* out) {
+  const int cols = (width + step - 1) / step;
+  const int rows = (height + step - 1) / step;
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+  __shared__ float shA[9];
+  __shared__ float shB[9];
+  __shared__ unsigned int shCoverA, shCoverB;
+  const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+  if (tid < 9) {
+    shA[tid] = 0.0f;
+    shB[tid] = 0.0f;
+  }
+  if (tid == 0) {
+    shCoverA = 0;
+    shCoverB = 0;
+  }
+  __syncthreads();
+  // 越界的线程不清扫网格，但仍要走到最后的 __syncthreads()：块是一起同步的。
+  if (x < cols && y < rows) {
+    // 原始样本值（未归一化），归一化放在减/乘里做，和 CPU 的 quant.luma 等价。
+    const int sx = (x * step) < (width - 1) ? (x * step) : (width - 1);
+    const int sy = (y * step) < (height - 1) ? (y * step) : (height - 1);
+    const auto sample = [&](const unsigned char* p, int pitch, int px, int py) -> float {
+      const unsigned char* row = p + static_cast<size_t>(py) * pitch;
+      if (bytes == 1) return static_cast<float>(row[px]);
+      return static_cast<float>(reinterpret_cast<const unsigned short*>(row)[px]);
+    };
+    const float la = (sample(ya, yaPitch, sx, sy) - lumaOffset) * lumaScale;
+    const float lb = (sample(yb, ybPitch, sx, sy) - lumaOffset) * lumaScale;
+
+    // 块内最大差：非负浮点的位模式与整数同序，可以直接用整数 atomicMax。
+    const float diff = fabsf(la - lb);
+    atomicMax(reinterpret_cast<int*>(&out->blockMax), __float_as_int(diff));
+
+    if (x + 1 < cols && y + 1 < rows) {
+      const int nx = ((x + 1) * step) < (width - 1) ? ((x + 1) * step) : (width - 1);
+      const int ny = ((y + 1) * step) < (height - 1) ? ((y + 1) * step) : (height - 1);
+      const float ax1 = (sample(ya, yaPitch, nx, sy) - lumaOffset) * lumaScale;
+      const float ay1 = (sample(ya, yaPitch, sx, ny) - lumaOffset) * lumaScale;
+      const float bx1 = (sample(yb, ybPitch, nx, sy) - lumaOffset) * lumaScale;
+      const float by1 = (sample(yb, ybPitch, sx, ny) - lumaOffset) * lumaScale;
+      const float binsPerPi = 9.0f / 3.14159265358979323846f;
+      const float gxa = ax1 - la, gya = ay1 - la;
+      const float gxb = bx1 - lb, gyb = by1 - lb;
+      const float magA = sqrtf(gxa * gxa + gya * gya);
+      const float magB = sqrtf(gxb * gxb + gyb * gyb);
+      if (magA > 0.02f) {
+        float ang = atan2f(gya, gxa);
+        if (ang < 0.0f) ang += 3.14159265358979323846f;
+        int idx = static_cast<int>(ang * binsPerPi);
+        idx = idx < 0 ? 0 : (idx >= 9 ? 8 : idx);
+        atomicAdd(&shA[idx], magA);
+        atomicAdd(&shCoverA, 1u);
+      }
+      if (magB > 0.02f) {
+        float ang = atan2f(gyb, gxb);
+        if (ang < 0.0f) ang += 3.14159265358979323846f;
+        int idx = static_cast<int>(ang * binsPerPi);
+        idx = idx < 0 ? 0 : (idx >= 9 ? 8 : idx);
+        atomicAdd(&shB[idx], magB);
+        atomicAdd(&shCoverB, 1u);
+      }
+    }
+  }
+  __syncthreads();
+  if (tid < 9) {
+    if (shA[tid] > 0.0f) atomicAdd(&out->histA[tid], shA[tid]);
+    if (shB[tid] > 0.0f) atomicAdd(&out->histB[tid], shB[tid]);
+  }
+  if (tid == 0) {
+    atomicAdd(&out->coverA, shCoverA);
+    atomicAdd(&out->coverB, shCoverB);
+  }
 }
