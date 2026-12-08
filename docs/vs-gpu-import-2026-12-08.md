@@ -685,3 +685,24 @@ a8eb54558 add the compute shaders for the VapourSynth GPU import path # 3 个 co
    但如果机器负载或调度变动，仍可能偶发读少。更稳的做法是按 PTS 等帧截图。
 4. **GBRP 回退不是逐位一致**（±3 LSB，转换器不同）。
 5. 观测到 `decoder frame not ready` 偶发（解码器帧池约 6 张），2 路并发下已大幅缓解但未根除。
+
+### 9.7 本轮验收输出与每帧耗时（`bash 80-mpv-gpu-in.sh`）
+
+```
+RESULT nv12_bt709_tv  MATCH  rc_cpu=0 rc_gpu=0  import_lines=25 fallback=0   (连跑两次都是 25/MATCH)
+RESULT p010_bt709_tv  MATCH  rc_cpu=0 rc_gpu=0  import_lines=25 fallback=0
+RESULT yuv444_bt709_tv MATCH rc_cpu=0 rc_gpu=0  import_lines=10 fallback=0
+RESULT rgb_gbrp_bt709 DIFF  rc_cpu=0 rc_gpu=0  import_lines=0  fallback=2   (mean|Δ|=0.57/255, max=3)
+```
+
+导入侧每帧耗时（`imported frame N (…) in X ms` 的统计，1080p）：
+
+| 素材 | 帧数 | 平均 | 中位 | 最大 |
+|---|---|---|---|---|
+| nv12_bt709_tv (8 bit 420) | 25 | 1.95 ms | 1.50 ms | 6.39 ms |
+| p010_bt709_tv (10 bit 420) | 25 | 1.36 ms | 1.33 ms | 2.94 ms |
+| yuv444_bt709_tv (8 bit 444) | 10 | 2.09 ms | 1.34 ms | 6.12 ms |
+| yuv42210_bt709_tv (10 bit 422) | 9 | 1.85 ms | 2.21 ms | 3.17 ms |
+| yuv44410_bt709_tv (10 bit 444) | 9 | 3.56 ms | 2.63 ms | 8.96 ms |
+
+（422/444 10 bit 两行是本轮之前同参数跑出的样本，之后这两个素材会偶发退出挂起，见 9.2。）
