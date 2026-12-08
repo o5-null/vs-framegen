@@ -325,3 +325,27 @@ GPU 跑到半新半旧的命令流，正是"下半部新、上半部旧"的形�
 拿到旧路径的正确截图后再逐平面比对 `stride/offset/bufferSize/AVVkFrame`。
 
 **当前状态**：A 仍是 `VSI_COPYOUT=1` 实验开关（默认关闭）；B 交付形态未受影响，`80` 仍 MATCH、rc=0。
+
+### 21:30 平面参数实测：VS 的色度没有报成全宽，色度宽度假设排除
+
+打开 `VSI_COPYOUT=1 VSI_COPYOUT_PLANES=1`（`--start=1.0 --pause`，NV12 样本），copyout 打印的源/目标平面：
+
+```
+copyout: src p0 buf=...567603D0 size=1566720 w=1920 h=816 stride=1920
+copyout: dst p0 buf=...56760CD0 size=1566720 w=1920 h=816 stride=1920
+copyout: src p1 buf=...567606D0 size=391680  w=960  h=408 stride=960
+copyout: dst p1 buf=...56760FD0 size=391680  w=960  h=408 stride=960
+copyout: src p2 buf=...567609D0 size=391680  w=960  h=408 stride=960
+copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
+```
+
+- 色度 `bufferSize = 960*408 = 391680`、`getFrameWidth = 960`、stride 960，**源和目标的布局逐项相同**；`p1` 与 `p2` 是两个不同 buffer，没有共用。
+- 因此「VS 按 1920 报色度宽度、`bufferRowLength` 变成全宽两倍」**不成立**；copyout 的逐行拷贝（`min(源 stride, 目标 stride)` 字节）在这种布局下是精确的 memcpy 等价物。
+- 顺带排除：`vf_vapoursynth_gpu.c` 里 `bufferRowLength = pl->bufferSize/pl->height`（纹素 1920/960）、`imageExtent = {pl->width, pl->height}`（色度 960×408）、`aspectMask = PLANE_0 << p`（multiplane）、`bufferOffset = pl->offset` —— 参数与 VS 报的布局一致。
+
+**当前 A 的失败形态已改变**：`5e2fa4596`（每槽 cb+fence）之后，`--pause` 截图为 `3c5d4d9f…`（12373 字节，接近纯色/黑），而 CPU 参考是 `83ca709d…`（109 KB 量级）。用户先前给的「G 通道 mean|diff|=78、R=11、B=5」出自修复前的 `1815b9cc…` 那次运行，**不是同一个失败**。
+
+**下一个接手点**（按代价排序）：
+1. A 现在整幅黑，连亮度都没有 → 不是色度映射单点问题：先确认 `vkCmdCopyBufferToImage` 是否真的执行了（读回 img0 的第一个 texel：在 copy 后加 `vkCmdCopyImageToBuffer` 到 host-visible 缓冲并打印，或用 RenderDoc 抓一帧）。
+2. 检查 `vf_vapoursynth_gpu.c` 的 `get_import()` 缓存：它按 `memoryId` 复用 import_entry，`vkBindBufferMemory(..., 0)` 绑定整个 allocation，之后每个平面再用 `bufferOffset = pl->offset`——若三个平面来自**同一个 allocation 但各自报不同的 memoryId**，`bufferOffset` 会重复加，色度（offset 非 0）读偏、亮度（offset 0）看似正常。打印每个 `pl->memoryId / pl->offset / pl->allocSize` 即可判定。
+3. 若 1、2 都正常，再查 multiplane 的 `imageExtent` 是否需要按 `VkCopyBufferToImage` 的 plane 语义（色度用 plane 尺寸）——目前是 plane 尺寸，理论上正确。
