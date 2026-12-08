@@ -364,3 +364,17 @@ copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
 **修法（下一轮，估计 1–2 小时）**：导出侧需要一次"去交织/交织"转换——把 VS 的独立 U/V 平面写成 NV12 的 `PLANE_1` 交错 UV（P010 是 16 bit 交错，还要处理高低位），用 compute shader（与导入侧 `nv12_deint.comp` 逆过程）离线编译成 SPIR-V 嵌入；或者让 VO 侧改用"每平面一张图像"的 `AVVkFrame`（ffmpeg 的 multiplane 格式不支持，需改格式协商）。前者与现有 shader 基础设施一致，优先。
 
 **诊断开关**（都已提交）：`VSI_COPYOUT_SYNC=1`（拷贝后等 fence）、`VSI_COPYOUT_PLANES=1`（源/目标平面布局）、`export: planes/multi/imgs` 与 `export plane N: memId/offset/alloc/size`。
+
+### 21:56 更正 21:32 的结论：图像是 3 平面，不是 2 平面；导出拷贝本来就是对的
+
+按「写入 `PLANE_2` 破坏色度」的假设实现了交织（`nv12_interleave.comp` / `p010_interleave.comp` + 每槽 staging + compute 管线，`VSI_ILV=1` 才启用），实测反而更差，于是回头核对，结论要更正：
+
+1. **VO 的 `AVVkFrame.img[0]` 是 3 平面 420 图像**（`multi=1` 只表示"单图多平面"）。旧的三平面逐平面拷贝（`PLANE_0/1/2`）本身是正确的——证据：`VSI_COPYOUT=1`（不启用交织）暂停截图 `1815b9cc…` 与 CPU 参考在 `--start=1.133` 的截图**逐字节相同**。
+2. 所以 21:32 说的"V 写进不存在的 PLANE_2"是误判；交织分支对 3 平面图像是破坏性的，已改为 `VSI_ILV=1` 才启用，**默认关闭**。
+3. 早先看到的"全黑"`3c5d4d9f…` 是截图时机问题：`shot_pause.lua` 在 `playback-restart` 后 0.2 s 拍照，GPU 路径首帧还没到就拍到了黑画面。`shot_pause_long.lua`（等 3 s）下连续两次拿到正常画面。
+
+**真正剩下的问题：`VSI_COPYOUT=1` 有 +4 帧的呈现偏移。**
+`--start=1.0 --pause` 两条路径 mpv 都报 `time-pos=1.0000 frame=30`，但像素上 A = B 在 `--start=1.133` 的同一帧（`1815b9cc…`，差 4 帧 = 0.133 s @30fps）。
+对照：不走拷贝时（`gpu-in`，CPU 帧）`--start=1.0` 得到 `83ca709d…`（正确参考）。所以偏移是 **copyout 这一层**引入的：`vco_get(n)` 请求并返回同一个 `n`，但整条链（VS 缓存 + vsxexport 环形队列 + 本侧 ring_pop）在暂停时把"最后压进环的帧"交给 VO，而它比当前请求位置晚 4 帧。下一个接手点：核对 `vsxexport` 环形队列的 `seq` 与 `vco_get` 的 `n` 是否一一对应（在两侧同时打印 `n`/`seq`，暂停时比较 VO 收到的最后一个 `seq` 与 mpv 的 `frame-number`）。
+
+**当前状态**：A（`VSI_COPYOUT=1`）默认仍关；B（`VSI_COPYOUT_DL`）与 `gpu-in` 正常路径不受影响，`gpu-in` 单独跑给出 `83ca709d…` 正确参考。交织代码保留在 `VSI_ILV=1` 后面（未启用）。
