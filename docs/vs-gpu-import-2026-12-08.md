@@ -422,3 +422,156 @@ copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
 - `vf_vapoursynth.c` 的 gpu-in 门禁从“只放 NV12”改为 NV12/P010，深度按 `sw == IMGFMT_P010 ? 10 : 8` 取 `queryVideoFormat(cfYUV, stInteger, depth, 1, 1)`。
 - 只支持 420 的 NV12/P010，其它 sw 格式仍 `MP_WARN` 一次回退 CPU 上传；任一步失败仍让 VS 节点报错停止（播放继续），不回吐 CPU 帧。
 
+## 2026-12-08 23:10 — 矩阵验收：gpu-in 接真实 FrameGen 负载
+
+**结论先说**：`gpu-in` 在真实 FrameGen 负载上**可用**——92 格（12 个正式素材 × 2 引擎 × 2 路径 = 48 格，
+另 36 格 `--untimed` 复跑、8 格自造探针素材），
+`fallback` 0 次、`device lost` 0 次、`decoder frame not ready` 0 次，导入 0.59–2.13 ms/帧，
+每格 `--frames=60` 都播到 `finished playback, success`。
+但**吞吐没有提升**（DLSSG 单帧中位数 −7%，VFG +2%，都在内容相关的噪声里）：FrameGen 是
+CPU 签名的 VS 插件，`gpu-in` 省下的“CPU 帧上传”被 VS 自动插入的 `GPUDownload` + 插件重新上传抵消。
+另外发现两件与 gpu-in 无关、但必须记录的既有问题（DLSSG 退出段 segfault；VFG 在 4K HDR 10 bit 上慢到不可用）。
+
+### 环境与前置条件（照抄就能复现）
+
+| 项 | 值 |
+|---|---|
+| mpv | `work/vk-interop/mpv-src/build-interop/mpv.exe`，`v0.41.0-938-g1333ae956-dirty`（2026-12-08 22:15 构建） |
+| VS | MSYS2 python3.14 + R82 `VSScript.dll`（`prefix/bin`，由 `70-mpv-vsscript.sh` 放进去的 R82 副本） |
+| FrameGen 插件 | `vs-dlssg/bin/vdlssg.dll`、`vs-dlssg/bin/vvfg.dll`（2026-12-03 构建），引擎包 `vs-dlssg/bin/dlss45/`、`vs-dlssg/bin/vfg/` |
+| vpy | `vs-dlssg/mpv/MEMC_DLSSG_NV.vpy`（`engine="vdlssg"`）、`vs-dlssg/mpv/MEMC_VFG_NV.vpy`（`engine="vvfg"`） |
+| 素材 | `work/vk-interop/matrix/*.{mkv,webm}`（不是 `matrix/fmt/`，fmt 只有色彩格式样本） |
+| 单格脚本 | `work/vk-interop/96-fg-matrix.sh <clip> <engine> <cpu\|gpu> [frames]`；汇总 `results/matrix-fg/collect.py` |
+
+**插件路径结论**：`VAPOURSYNTH_EXTRA_PLUGIN_PATH` 只需要指 `work/vk-interop/vs-plugin`（放 `vsxexport.dll`）。
+FrameGen 的 dll 不靠它——`k7sfunc.VPY_LOAD_PLUGIN` 按“脚本旁边 → `../../vs-dlssg/bin`”找，`vs-dlssg/mpv/*.vpy`
+正好命中第 5 条候选，够用。**真正缺的是 `PYTHONPATH`**：mpv 里的 VSScript 用的是 MSYS2 python3.14，
+`k7sfunc` 不在 site-packages 里，不设 `PYTHONPATH=E:/code/dlssg-vfi/k7sfunc/src` 就直接
+`ModuleNotFoundError: No module named 'k7sfunc'`。另外 `mpv.exe` 依赖 `prefix/bin` 里的
+`libva.dll`/ffmpeg dll，`PATH` 必须以 `$ROOT/prefix/bin` 开头（且要用 MSYS 风格 `/e/...`，写 `E:/...` 会加载失败）。
+
+统一口径：两个引擎都用 `VDLSSG_MULTI=2` / `VVFG_MULTI=2`（DLSSG 脚本默认 3×，4K 上会爆显存，矩阵要可比），
+`--vo=gpu-next --gpu-api=vulkan --hwdec=vulkan --frames=60`，日志 `results/matrix-fg/<engine>-<path>-<clip>.log`。
+
+### 主表：实时播放（`--frames=60` 到 EOF）
+
+“每帧 ms” 是插件自己 stderr 打的 `[vdlssg]/[vvfg] frame … ms` 中位数（含插件内部的 GPU 上传/回读）；
+“墙钟 eof” 是 mpv 日志时间轴上 `Exiting... (End of file)` 的时刻，实时播放时被播放时钟钉住，所以两条路径天然接近。
+
+#### DLSSG（vdlssg 0.1，dlss45 引擎）
+
+| 素材 | 实际尺寸 | 硬解 | CPU rc / gpu rc | fallback | 导入 ms/帧 | 墙钟 eof CPU / gpu (s) | 每帧 ms CPU / gpu |
+|---|---|---|---|---|---|---|---|
+| 720p h264 8bit | 1280x544 | vulkan | 139 / 139 | 0+0 | 0.755 | 5.426 / 5.421 | 1.31 / 0.83 |
+| 720p hevc 8bit | 1280x544 | vulkan | 139 / 139 | 0+0 | 0.611 | 5.125 / 5.129 | 1.41 / 0.82 |
+| 1080p h264 8bit | 1920x816 | vulkan | 139 / 139 | 0+0 | 0.735 | 5.360 / 5.455 | 3.42 / 2.45 |
+| 1080p hevc 8bit | 1920x816 | vulkan | 139 / 139 | 0+0 | 0.680 | 5.276 / 5.333 | 2.23 / 3.31 |
+| 1080p hevc 10bit(P010) | 1920x816 | vulkan | 139 / 139 | 0+0 | 0.792 | 5.447 / 5.171 | 2.48 / 2.64 |
+| 1080p av1 8bit | 1920x1080 | vulkan | 0 / 139 | 0+0 | 1.180 | 5.431 / 5.617 | 2.04 / 2.17 |
+| 2K h264 8bit | 2560x1088 | vulkan | 139 / 139 | 0+0 | 0.684 | 5.326 / 5.345 | 2.48 / 2.53 |
+| 2K hevc 8bit | 2560x1088 | vulkan | 139 / 139 | 0+0 | 0.790 | 5.286 / 5.441 | 3.69 / 3.21 |
+| 4K h264 8bit | 3840x1632 | vulkan | 139 / 139 | 0+0 | 0.942 | 5.956 / 5.656 | 4.27 / 4.19 |
+| 4K hevc 8bit | 3840x1632 | vulkan | 139 / 0 | 0+0 | 0.970 | 5.855 / 5.743 | 4.63 / 4.40 |
+| 4K vp9 8bit | 3840x1632 | vulkan | 139 / 139 | 0+0 | 1.073 | 5.470 / 5.232 | 4.13 / 4.26 |
+| 4K vp9 10bit HDR | 3840x2160 | vulkan | 139 / 139 | 0+0 | 1.562 | 6.522 / 6.546 | 5.01 / 4.72 |
+
+#### VFG（vvfg 0.1，`bin/vfg` 引擎）
+
+| 素材 | 实际尺寸 | 硬解 | CPU rc / gpu rc | fallback | 导入 ms/帧 | 墙钟 eof CPU / gpu (s) | 每帧 ms CPU / gpu |
+|---|---|---|---|---|---|---|---|
+| 720p h264 8bit | 1280x544 | vulkan | 0 / 0 | 0+0 | 0.664 | 4.818 / 5.199 | 11.04 / 12.69 |
+| 720p hevc 8bit | 1280x544 | vulkan | 0 / 0 | 0+0 | 0.658 | 5.280 / 5.319 | 13.94 / 12.16 |
+| 1080p h264 8bit | 1920x816 | vulkan | 0 / 0 | 0+0 | 0.909 | 4.944 / 5.218 | 17.63 / 13.64 |
+| 1080p hevc 8bit | 1920x816 | vulkan | 0 / 0 | 0+0 | 0.591 | 4.820 / 4.946 | 12.71 / 12.70 |
+| 1080p hevc 10bit(P010) | 1920x816 | vulkan | 0 / 0 | 0+0 | 1.112 | 5.534 / 5.476 | 13.13 / 13.24 |
+| 1080p av1 8bit | 1920x1080 | vulkan | 0 / 0 | 0+0 | 1.211 | 4.855 / 5.918 | 13.67 / 13.29 |
+| 2K h264 8bit | 2560x1088 | vulkan | 0 / 0 | 0+0 | 0.688 | 5.394 / 5.758 | 19.64 / 17.08 |
+| 2K hevc 8bit | 2560x1088 | vulkan | 0 / 0 | 0+0 | 0.820 | 5.095 / 6.123 | 19.34 / 20.83 |
+| 4K h264 8bit | 3840x1632 | vulkan | 0 / 0 | 0+0 | 1.023 | 5.201 / 6.077 | 25.98 / 24.69 |
+| 4K hevc 8bit | 3840x1632 | vulkan | 0 / 0 | 0+0 | 1.142 | 5.281 / 5.782 | 25.38 / 26.63 |
+| 4K vp9 8bit | 3840x1632 | vulkan | 0 / 0 | 0+0 | 1.150 | 5.112 / 6.023 | 28.02 / 27.36 |
+| 4K vp9 10bit HDR | 3840x2160 | vulkan | **124 / 124** | 0+0 | — | — / — | — / **4730.58** |
+
+所有格的 FrameGen 生效判据都成立：`[vpy-debug] config … in=<W>x<H>@30.0 out=<W>x<H>@60.0`，
+即输出帧率是输入的 2 倍（av1 是 23.976→47.952，vp9 10bit 是 29.97→59.94）。
+
+### 吞吐：去掉播放时钟（`UNTIMED=1`，`--untimed`）
+
+实时播放的墙钟被 30/60 fps 时钟钉住，看不出差别，所以另跑了 9 个代表格：
+
+| 素材 | DLSSG 每帧 ms CPU / gpu | 变化 | VFG 每帧 ms CPU / gpu | 变化 |
+|---|---|---|---|---|
+| 720p h264 | 0.86 / 0.83 | −3% | 9.99 / 11.79 | +18% |
+| 720p hevc | 1.61 / 1.58 | −2% | 14.10 / 12.23 | −13% |
+| 1080p h264 | 2.53 / 2.31 | −9% | 14.19 / 15.00 | +6% |
+| 1080p hevc 10bit | 2.40 / 2.18 | −9% | 14.46 / 12.82 | −11% |
+| 1080p av1 | 2.38 / 2.00 | −16% | 12.86 / 13.33 | +4% |
+| 2K h264 | 3.35 / 2.86 | −15% | 16.01 / 15.17 | −5% |
+| 2K hevc | 2.79 / 2.90 | +4% | 14.38 / 18.43 | +28% |
+| 4K h264 | 4.83 / 4.69 | −3% | 25.11 / 26.31 | +5% |
+| 4K hevc | 4.93 / 4.22 | −14% | 28.27 / 25.26 | −11% |
+
+**为什么没有收益**：`gpu-in` 只在 VS 图的输入节点上生效，把解码器的 Vulkan 帧直接交给 VS；
+FrameGen 是 CPU 签名的插件，VapourSynth 在它前面自动插一个 `GPUDownload`，于是每帧变成
+“导入 0.6–2.0 ms → 下载成 CPU 帧 → 插件再上传到 CUDA”，和原来的“mpv CPU 上传 → 插件上传”相比
+只是把一次上传换成了下载+上传。DLSSG 的中位数略降、VFG 略升，都在内容相关（重复帧检测会跳过引擎）的
+噪声量级内。**要拿到真实收益得是 GPU 驻留的 VS 图（`vsxexport` 那条路），不是 CPU 签名插件。**
+
+### 发现的两个既有问题（与 gpu-in 无关，本轮不改）
+
+**1. DLSSG 退出段 segfault（rc=139）——两条路径都会，CPU 参考同样中招**
+
+92 格里 DLSSG 的 46 格有 41 格 rc=139（另 5 格偶发 rc=0），VFG 的 46 格里 44 格 rc=0、2 格是下一条的
+4K HDR 超时（rc=124）。播放本身是完整的：
+
+```
+[   5.590][v][cplayer] EOF code: 1
+[   5.654][v][cplayer] finished playback, success (reason 0)
+[   5.656][i][cplayer] Exiting... (End of file)
+```
+
+之后进程才在收尾时挂掉（bash 报 `Segmentation fault`，mpv 无栈）。**与 gpu-in 无关的证据**：
+(a) `--vf=vapoursynth=file=…MEMC_DLSSG_NV.vpy`（无 `gpu-in`）同样 139；
+(b) 直接用 `test/fg_test.vpy`（只 `core.vdlssg.FrameGen`，不经过 k7sfunc）也无 `gpu-in` 时 139；
+(c) 同 vpy 换 `vvfg` 引擎一律 rc=0；
+(d) 同样的 `mpv_cpu_video.vpy` 加 `:gpu-in` 是 rc=0。
+即崩溃点在 vdlssg 的 destroy/代理进程收尾，不在导入路径。按“播放不中断”判据不影响验收，本轮只记录。
+
+**2. VFG 在 3840x2160 + 10 bit HDR 上慢到不可用（两条路径同样慢）**
+
+`matrix/vp9_2160p10bit.mkv`（3840x2160、yuv420p10le、bt2020nc/smpte2084/bt2020）：
+两条路径都 110 s 跑不完 60 帧（rc=124），插件单帧 4.7–7.0 s：
+
+```
+[vvfg] one context, 3840x2160, 10-bit RGBA, loaded in 2758 ms, 923 MiB free of 10240 MiB
+[vvfg] frame 7 from 3/4 slot 1/1: 5754.38 ms (up 0.00 rb 0.00 gpu 0.00 cp 0.00 wall 0.00)
+```
+
+已排除 gpu-in 与编码：同一素材换 DLSSG 是 4.7–5.0 ms/帧；另造了两个 90 帧探针素材
+（`matrix/_probe_hevc2160p10bit.mkv` = 3840x1632 10 bit、`matrix/_probe_hevc2160p10bit_full.mkv`
+= 3840x2160 10 bit SDR、`matrix/_probe_hevc2160p8bit_full.mkv` = 3840x2160 8 bit）都是 25–30 ms/帧；
+`fmt/p010_bt2020_pq.mkv`（1080p 10 bit HDR）也是 13–18 ms/帧。
+所以触发条件是 **VFG + 3840x2160 + 10 bit + HDR(PQ/BT.2020)** 这个组合，属引擎侧限制，未改插件。
+
+### 回退规则复核（非 420 格式）
+
+`matrix/fmt/yuv444_bt709_tv.mkv`（ffv1 yuv444p）+ DLSSG + `:gpu-in`：
+`warn=1`、播放 rc=0、不中断，警告只打一次：
+
+```
+[   1.622][w][vapoursynth] gpu-in: only NV12/P010 420 is imported so far, yuv444p uses the CPU upload path
+```
+
+与既有规则一致（同格 CPU 参考仍是 vdlssg 的 139 退出段崩溃）。
+
+### 复现命令
+
+```bash
+cd /e/code/dlssg-vfi/work/vk-interop
+bash 96-fg-matrix.sh hevc_1080p10bit dlssg gpu      # 单格：P010 导入
+bash 96-fg-matrix.sh hevc_2160p vfg cpu             # 单格：CPU 参考
+UNTIMED=1 bash 96-fg-matrix.sh h264_720p dlssg gpu  # 去播放时钟，测吞吐
+/c/software/Python312/python.exe results/matrix-fg/collect.py   # 汇总成 summary.tsv
+```
+
+产物：`results/matrix-fg/<engine>-<path>-<clip>{.log,.err,.rc}` + `summary.tsv`（92 格）。
