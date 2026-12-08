@@ -349,3 +349,5 @@ copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
 1. A 现在整幅黑，连亮度都没有 → 不是色度映射单点问题：先确认 `vkCmdCopyBufferToImage` 是否真的执行了（读回 img0 的第一个 texel：在 copy 后加 `vkCmdCopyImageToBuffer` 到 host-visible 缓冲并打印，或用 RenderDoc 抓一帧）。
 2. 检查 `vf_vapoursynth_gpu.c` 的 `get_import()` 缓存：它按 `memoryId` 复用 import_entry，`vkBindBufferMemory(..., 0)` 绑定整个 allocation，之后每个平面再用 `bufferOffset = pl->offset`——若三个平面来自**同一个 allocation 但各自报不同的 memoryId**，`bufferOffset` 会重复加，色度（offset 非 0）读偏、亮度（offset 0）看似正常。打印每个 `pl->memoryId / pl->offset / pl->allocSize` 即可判定。
 3. 若 1、2 都正常，再查 multiplane 的 `imageExtent` 是否需要按 `VkCopyBufferToImage` 的 plane 语义（色度用 plane 尺寸）——目前是 plane 尺寸，理论上正确。
+- 导出侧同样是**一个 allocation、三个切片**：`export plane 0: memId=1 offset=0 alloc=134217728 size=1566720` / `plane 1: memId=1 offset=1568768` / `plane 2: memId=1 offset=1961984`（`alloc` 是 128 MiB 的池块，1568768 = 1566720 + 2048 对齐）。`get_import()` 按 memoryId 缓存、把整个 allocation 绑在 offset 0、每个平面再用 `bufferOffset = pl->offset` —— 这个组合是正确的，导出参数不是黑帧的原因。
+
