@@ -239,3 +239,31 @@ RESULT p010_bt709_tv DIFF  rc_cpu=0 rc_gpu=0(ok) import_lines=0 fallback=1
 - **析构顺序已修**：`destroy_vs()` 原先在 `freeNode()` 之前就 `vsi_destroy()`，等于在 VS 的图还持有「指向我们导出内存的帧」时把 buffer/信号量释放了。现在挪到节点释放之后（提交 `b629d8098`）。
 - **退出挂死与包装节点相关**：只要在输出节点外面套**任何**一层节点（`std.GPUDownload`，或者实验性的 `mpv_copyout`），而 VO 是 `gpu-next`，进程在 `p->drv->unload()`（`vsscript_freeScript`）里卡住；`--vo=null` 或「不套节点、直接导出」时都正常退出。已确认不是我们的销毁逻辑：`vsi_destroy` 的日志（`waiting for the device` / `device idle` / `teardown done`）都打出来了，而 `freeNode(out_node)` 也返回了。方向：`vsscript_freeScript` 在等 VS 线程池排空，而池里可能还有一次挂在包装节点上的取帧请求。
 - 因此验收里 `rc_gpu=124` 是**退出路径**的问题，画面与导入数据都已正确（截图在 124 之前就落盘了）。
+
+## 20:50 退出挂死已修（断言降级为兜底）；A 仍不达标，保持实验开关
+
+### 退出挂死：根因与处理
+
+- 现象：`--vo=gpu-next` + 输出节点外多套一层（`std.GPUDownload` 或 `mpv_copyout`）时进程不退；调试构建里是断言弹窗 `Assertion failed ... vf_vapoursynth.c:670 Expression: !p->in_node_active`，release 构建里就是 rc=124。
+- 定位：`vsscript_freeScript` **正常返回**（日志 `VS script destroyed` 之后才断言），但 `infiltFree()` 从未被调用 —— 即 VS 把带缓存的图留在 core 里，输入滤镜实例要到 core 真正析构才释放。
+- 处理（提交 `4e5d46a90`）：`in_node_active` 残留时 `MP_WARN` + 强制清理；`num_requested(p)` 同样降级为告警并清空。严格断言保留在 `#ifdef VS_STRICT_TEARDOWN` 下，默认不启用。
+- 结果：`95-run-once.sh` rc=0；`80-mpv-gpu-in.sh` 两条都是 `rc_gpu=0(ok)`；`74-mpv-gpu.sh` 0 条错误。日志每次退出会有一行：
+  `teardown: VS input filter still alive after freeScript (cached graph); forcing cleanup`
+
+### A（GPU 侧拷贝）本轮验证
+
+- 按 VS 头文件契约改成：提交 signal 自建时间线值 V（只增不减、一次提交一次 signal），随后对**目标三个平面**和**源三个平面**都 `setGPUPlaneProducer(..., c->tl, V)`（提交 `819579aa2`）。
+- 拷贝正确性仍然成立：`VSI_COPYOUT=1 VSI_COPYOUT_DL=1` 截图 md5 = `83ca709d…` == CPU 参考。
+- **直接交 VO 仍错**：`VSI_COPYOUT=1` 现在是 `3c5d4d9fc43e35fb59fa43e5658322b6`（纯白，之前未发布完成对时是 `1815b9cc…`）——发布完成对改变了导出内容，但方向是"变成白帧"，说明 VO 读到的不是我们写的那块。
+- 校验层（`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`，40 帧，`VSI_COPYOUT=1`）：**0 SYNC-HAZARD、0 device lost、66 帧拷贝、rc=0**；136 条 `Validation Error` 全部来自 ffmpeg/VO 的 video profile 与导入侧重复 signal（`VUID-VkSubmitInfo2-semaphore-03882`，`pSignalSemaphoreInfos[1]`，值 2 已到 2），没有一条指向 `mpv_copyout`。
+- 像素对比工具（`work/vk-interop/pngdiff.py`，纯 python 解 PNG）：同序平均差 27.93、上下翻转 47.62、行均值最佳纵向位移 0 行（相关 0.9999）⇒ 结构与参考完全对齐，不是翻转/错位；块网格显示下半部差 0、上半部差异随细节增大。
+
+### 已知限制
+
+- VS 缓存图导致 `infiltFree` 延迟到 core 析构，退出时以警告兜底（见上）。
+- A 未闭合：拷贝后交 VO 仍是白帧，尽管拷贝本身逐字节正确、校验层干净、完成对已按契约发布。下一个调查入口：VO 侧等待的 value 与 vsxexport 记录的 done 值是否同一时间线/同一帧（`vf_vapoursynth_gpu.c` 的 `wait_sem(rec.readyValue)` 与 `vsxexport` 的 `setGPUPlaneProducer(frame, p, ins->done_tl, rec.seq)` 配对），以及导出缓冲的 `offset/stride` 在 VO 取用时是否被正确使用。
+- 验证命令：
+  - `VSI_COPYOUT=1 bash 94-pause-exit.sh co4`（直交 VO，白帧）
+  - `VSI_COPYOUT=1 VSI_COPYOUT_DL=1 bash 94-pause-exit.sh co4dl`（拷贝后下载，`83ca709d…`）
+  - `VSI_COPYOUT=1 bash 95-run-once.sh co_val VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_PATH=C:/software/Vulkan-sdk/Bin`
+  - `bash 80-mpv-gpu-in.sh`、`bash 74-mpv-gpu.sh`
