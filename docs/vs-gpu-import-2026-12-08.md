@@ -233,3 +233,9 @@ RESULT p010_bt709_tv DIFF  rc_cpu=0 rc_gpu=0(ok) import_lines=0 fallback=1
 - **P010 导入**：仍走 CPU 上传（VS 10bit 低 10 位 vs P010 高 6 位，需要 `p010_luma.comp` 的 shift 版），日志只警告一次。
 - **导出腿**：让 VO 真正等待 VS 发布的完成值（或让 `vf_vapoursynth_gpu.c` 在取帧时同步等 `rec.readyValue` 之后再做图像转换），A 才能默认打开。
 - **退出挂死**：B 的 `std.GPUDownload` 析构挂死；A 作为默认后自然消失，但若保留 B 需要单独处理。
+
+### 收尾补充（20:35）
+
+- **析构顺序已修**：`destroy_vs()` 原先在 `freeNode()` 之前就 `vsi_destroy()`，等于在 VS 的图还持有「指向我们导出内存的帧」时把 buffer/信号量释放了。现在挪到节点释放之后（提交 `b629d8098`）。
+- **退出挂死与包装节点相关**：只要在输出节点外面套**任何**一层节点（`std.GPUDownload`，或者实验性的 `mpv_copyout`），而 VO 是 `gpu-next`，进程在 `p->drv->unload()`（`vsscript_freeScript`）里卡住；`--vo=null` 或「不套节点、直接导出」时都正常退出。已确认不是我们的销毁逻辑：`vsi_destroy` 的日志（`waiting for the device` / `device idle` / `teardown done`）都打出来了，而 `freeNode(out_node)` 也返回了。方向：`vsscript_freeScript` 在等 VS 线程池排空，而池里可能还有一次挂在包装节点上的取帧请求。
+- 因此验收里 `rc_gpu=124` 是**退出路径**的问题，画面与导入数据都已正确（截图在 124 之前就落盘了）。
