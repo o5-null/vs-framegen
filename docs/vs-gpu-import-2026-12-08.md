@@ -273,3 +273,30 @@ RESULT p010_bt709_tv DIFF  rc_cpu=0 rc_gpu=0(ok) import_lines=0 fallback=1
   - `VSI_COPYOUT=1 VSI_COPYOUT_DL=1 bash 94-pause-exit.sh co4dl`（拷贝后下载，`83ca709d…`）
   - `VSI_COPYOUT=1 bash 95-run-once.sh co_val VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_PATH=C:/software/Vulkan-sdk/Bin`
   - `bash 80-mpv-gpu-in.sh`、`bash 74-mpv-gpu.sh`
+
+### 21:00 决定性实验：同步值与几何都对齐，问题在导出/取用这条腿
+
+按「把同步值和平面几何分开验证」做的三组数据（`VSI_COPYOUT_TRACE=1 VSX_DEBUG=1`）：
+
+**1) 同步值三元组（严格递增、逐帧相等）**
+
+```
+copyout: n=0 V=1 waits=3 geo: dst p0 1920/816 p1 960/408
+vsx:     pushing ring (planes=3 1920x816 seq=1 readyValue=1 doneValue=1 stride0=1920)
+vsgpu:   n=0 seq=1 readyValue=1 p0 w=1920 h=816 stride=1920 off=0
+copyout: n=1 V=2 …        vsx seq=2 readyValue=2 …        vsgpu n=1 readyValue=2 off=2355200
+copyout: n=2 V=3 …        vsx seq=3 readyValue=3 …        vsgpu n=2 readyValue=3 off=9420800
+```
+
+⇒ copyout 发布的值 V == `exportGPUPlane` 记录的 `readyValue` == VO 侧 `wait_sem(rec.readyValue)` 等待的值，**不是值不匹配**；`doneValue == seq` 也一致。
+
+**2) 几何（三方一致）**：copyout 目标平面 `bufferSize/height` = 1920（亮度）/ 960（色度）、高 816/408；vsxexport 记录 `stride0=1920`；VO 侧 `p0 w=1920 h=816 stride=1920`。每帧的平面偏移都不同（0 / 2355200 / 9420800），说明**不是同一块内存被立刻复用**。
+
+**3) 槽位串行化（`VSI_COPYOUT_SLOTS=1`）**：画面变成 `3c5d4d9f…`（整幅黑，块均值全 0），而 4 槽时是 `1815b9cc…`（上半部差、下半部完全一致）。串行化反而更糟，说明不是「我们的槽复用竞态」。
+
+**结论**：拷贝本身逐字节正确（`VSI_COPYOUT_DL=1` 对照 == CPU 参考）、值与几何都对得上，失败发生在**导出记录 → VO 取用**这一段：`vf_vapoursynth_gpu.c` 每帧把导出的线性 buffer 拷进 `AVVkFrame` 的图像（共享 `g->cb`、`wait_image_free`、multiplane aspect/rowLength），以及 `vsxexport` 的 done 对与核心复用的配对。下一个入口（TODO）：
+- 检查 `vf_vapoursynth_gpu.c` 的 `g->cb` 是否在上一帧提交未完成时被 reset/重录（现象「上半部旧、下半部新」很像这个）。
+- 检查 `wait_image_free()` 等待的时间线值是否覆盖了上一帧的 *导出拷贝*（而不只是图像使用）。
+- 检查 multiplane 路径里 `bufferRowLength`/`imageExtent` 对色度平面（`VK_IMAGE_ASPECT_PLANE_1_BIT`）的单位。
+
+**A 保持 `VSI_COPYOUT=1` 实验开关**（默认关闭，B 交付）；新增调试开关：`VSI_COPYOUT_SLOTS`（1–4）、`VSI_COPYOUT_TRACE`、`VSX_DEBUG`。
