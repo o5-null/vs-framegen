@@ -351,3 +351,16 @@ copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
 3. 若 1、2 都正常，再查 multiplane 的 `imageExtent` 是否需要按 `VkCopyBufferToImage` 的 plane 语义（色度用 plane 尺寸）——目前是 plane 尺寸，理论上正确。
 - 导出侧同样是**一个 allocation、三个切片**：`export plane 0: memId=1 offset=0 alloc=134217728 size=1566720` / `plane 1: memId=1 offset=1568768` / `plane 2: memId=1 offset=1961984`（`alloc` 是 128 MiB 的池块，1568768 = 1566720 + 2048 对齐）。`get_import()` 按 memoryId 缓存、把整个 allocation 绑在 offset 0、每个平面再用 `bufferOffset = pl->offset` —— 这个组合是正确的，导出参数不是黑帧的原因。
 
+### 21:32 找到具体原因：往 NV12 的 multiplane 图像里写了 PLANE_2
+
+`vf_vapoursynth_gpu.c` 导出时打印：`export: planes=3 multi=1 imgs=<img0>,0000…,0000…` —— VO 侧的 `AVVkFrame` 是**一张 multiplane 图像**，而 NV12 的 multiplane 格式只有 **两个** 平面（`PLANE_0` = Y，`PLANE_1` = 交错 UV）。我们的 VS 帧是三个独立平面，导出循环按 `PLANE_0 << p` 写到 `PLANE_0/1/2`：
+
+- `p=0` → PLANE_0 亮度：正确；
+- `p=1` → PLANE_1 被当成"交错 UV"接收 960×408 的 **U** 数据（每字节当一对 UV，写进去的是错位数据）；
+- `p=2` → PLANE_2 在 NV12 上不存在，这次拷贝没有意义（还会触发校验层 aspect 越界）。
+
+这正好解释"亮度/整体位置对、色度错"以及用户测到的 G 通道大误差；`--pause` 截图在 `3c5d4d9f…`（全黑）与 `1815b9cc…`（半新半旧）之间跳，是同一处未定义写入在不同时序下的两种表现（加 `VSI_COPYOUT_SYNC=1` 强制等 fence 后仍是 `1815b9cc…`，所以不是时间线交接问题）。
+
+**修法（下一轮，估计 1–2 小时）**：导出侧需要一次"去交织/交织"转换——把 VS 的独立 U/V 平面写成 NV12 的 `PLANE_1` 交错 UV（P010 是 16 bit 交错，还要处理高低位），用 compute shader（与导入侧 `nv12_deint.comp` 逆过程）离线编译成 SPIR-V 嵌入；或者让 VO 侧改用"每平面一张图像"的 `AVVkFrame`（ffmpeg 的 multiplane 格式不支持，需改格式协商）。前者与现有 shader 基础设施一致，优先。
+
+**诊断开关**（都已提交）：`VSI_COPYOUT_SYNC=1`（拷贝后等 fence）、`VSI_COPYOUT_PLANES=1`（源/目标平面布局）、`export: planes/multi/imgs` 与 `export plane N: memId/offset/alloc/size`。
