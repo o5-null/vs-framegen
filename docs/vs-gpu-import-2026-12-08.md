@@ -378,3 +378,17 @@ copyout: dst p2 buf=...56761150 size=391680  w=960  h=408 stride=960
 对照：不走拷贝时（`gpu-in`，CPU 帧）`--start=1.0` 得到 `83ca709d…`（正确参考）。所以偏移是 **copyout 这一层**引入的：`vco_get(n)` 请求并返回同一个 `n`，但整条链（VS 缓存 + vsxexport 环形队列 + 本侧 ring_pop）在暂停时把"最后压进环的帧"交给 VO，而它比当前请求位置晚 4 帧。下一个接手点：核对 `vsxexport` 环形队列的 `seq` 与 `vco_get` 的 `n` 是否一一对应（在两侧同时打印 `n`/`seq`，暂停时比较 VO 收到的最后一个 `seq` 与 mpv 的 `frame-number`）。
 
 **当前状态**：A（`VSI_COPYOUT=1`）默认仍关；B（`VSI_COPYOUT_DL`）与 `gpu-in` 正常路径不受影响，`gpu-in` 单独跑给出 `83ca709d…` 正确参考。交织代码保留在 `VSI_ILV=1` 后面（未启用）。
+
+### 22:12 A（copyout）通过验收：+4/-2 帧偏移与黑帧的根因是解码器帧池被抽干
+
+三条修正落地后 `VSI_COPYOUT=1 bash 80-mpv-gpu-in.sh` 连续两次 **MATCH**（`rc_cpu=0 rc_gpu=0`，`import_lines=25`，`fallback=0`），NV12 截图与 CPU 参考同 md5。
+
+1. **`concurrent-frames` 必须 ≤ 2（gpu-in 时强制默认 2）**。`vf_vapoursynth.c` 里 `max_requests` 默认取 `av_cpu_count()`（本机 4+）。gpu-in 每个并发请求都要从解码器借一张 Vulkan 帧，而解码器池只有约 6 张：4 路并发把池抽干后解码器无法推进，`gpu-in: decoder frame not ready (rc=2) expected=6 actual=5` → 导入失败 → `Disabling filter vapoursynth.00` → 黑屏。日志里 `actual` 永远卡在 5 就是池满的证据。改为 `p->opts->gpu_in && maxrequests<0 → max_requests = 2`，症状消失。
+2. **GPU 输出帧的时长写死成 25 fps**（`gimg->pkt_duration = 1.0/25.0`）。素材是 30 fps，输出帧在时间轴上按 40 ms 递进，暂停时呈现的帧号与画面内容差好几帧（观测到 +4 / -2 两种）。改为沿用最近一个输入帧的 `pkt_duration`（`last_in_dur`，输入侧每帧记录），只有拿不到时才退回 1/25。
+3. **导出提交里不要再等 VS 的 ready 信号量**：`vfgpu_frame` 已经在 CPU 上 `wait_sem()` 过，提交里再 wait 一次会和解码器的提交在同一条队列（`qf[0]`）上形成循环等待。改成 `waitSemaphoreCount = 0`（`pWaitDstStageMask = NULL`）。
+
+另外：截图时机仍是噪声来源——`shot_pause.lua` 在 `playback-restart` 后 0.2 s 抓图，GPU 路径偶发首帧未到（拍到全黑 `3c5d4d9f…`）；`shot_pause_long.lua`（3 s）稳定。
+
+**现在 A 是默认路径**（`VSI_NO_COPYOUT=1` 关闭），`VSI_COPYOUT_DL=1` 仍可强制走 VS 内部下载的回退路径。轮转 8 槽、2 路并发下 `--frames=40` rc=0；校验层 20 帧 0 `SYNC-HAZARD`、0 device lost、0 VUID。
+
+**仍然合理的保留**：`VSI_ILV` 交织分支默认关（3 平面图像不需要，已证伪，仅作实验）。
