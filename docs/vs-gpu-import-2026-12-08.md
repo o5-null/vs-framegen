@@ -139,3 +139,62 @@ mpv 侧输入通道：解码帧（`AVVkFrame` 的平面）复制/映射成线性
 - 用 `VSVULKANAPI`（`newGPUVideoFrame` + `getGPUPlane` + `getVulkanHandles`/`getVulkanFunctions` + `lockVulkanQueue` + `setGPUPlaneProducer`）在 VS 设备上自己做一次平面拷贝，替代 `std.Lut` 方案；这样输出帧一定是 VS 自有、带完成信号量的帧。
 - P010 导入：查 VS 10bit 导入路径（`memoryTypeIndex`、平面布局、`stride` 语义）再放开。
 - `--untimed` 下的 device lost：确认是否由导出/导入并发读写引起，或需要给 VS 侧读加完成信号量。
+
+## 20:05 三次定向实验：把「GPU 滤镜读导入平面就 DEVICE_LOST」钉死
+
+### 实验环境
+- `VS_VULKAN_VALIDATION=1` + `VK_LAYER_PATH=C:/software/Vulkan-sdk/Bin`（VS 自带 loader 认这个变量，见 `libvapoursynth.dll` 里的字符串）。
+- 复现脚本 `work/vk-interop/test/gpu_in_lut.vpy`（`std.Lut` 恒等表）、`gpu_in_download.vpy`（`std.Invert` + `std.GPUDownload`）。
+- 统计脚本 `work/vk-interop/90-vs-crash-rate.sh`（N 次 `--untimed --length=1`，统计 `DEVICE_LOST` / `device was reset`）、`91-val-sync.sh`、`92-val-once.sh`、`93-throughput.sh`。
+
+### 实验 1：校验层的确切 VUID
+崩溃的那次里唯一的实质 VUID 是（另 10 条是它的重复上限提示）：
+
+```
+Vulkan error: vkBindBufferMemory(): buffer was created with VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+but the memory was not allocated with VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+(Need to add VkMemoryAllocateFlagsInfo to VkMemoryAllocateInfo::pNext).
+The Vulkan spec states: ... (VUID-VkMemoryAllocateInfo-flags-03330 一组)
+```
+
+- 这条来自 **VS 自己的 import 路径**：VS 把我们的外部内存绑定到一个带 `SHADER_DEVICE_ADDRESS` 用法的线性 buffer 上，而我们的导出分配没有 `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`。
+- **已修**：`vf_vapoursynth_import.c:create_plane()` 现在在 `VkExportMemoryAllocateInfo` 后面挂 `VkMemoryAllocateFlagsInfo{DEVICE_ADDRESS}`（探测函数 `probe_device_address()`，字段 `vsi_ctx.dev_addr`）。修完这条 VUID 仍会出现 19 次——剩下的来自 ffmpeg/VO 自己的分配，且**在完全稳定的 CPU 回读路径上也存在**，与崩溃无关。
+- 同步校验（`VK_LAYER_ENABLES=...SYNCHRONIZATION_VALIDATION_EXT`）开了之后 **0 条 SYNC-HAZARD**。
+- 崩溃后跟的 `VUID-vkDestroyBuffer-buffer-00922`（命令未完成就销毁）、`VUID-vkDestroyCommandPool-commandPool-00041` 都是 device lost 的后果，不是原因。
+
+### 实验 2：分离「读导入内存」与「槽位回收 / 命令种类」
+每格 5 次 `--untimed --length=1`（`import_only.vpy`），统计崩掉的次数：
+
+| 配置 | 崩溃 | 导入帧 |
+| --- | --- | --- |
+| 默认 | 5/5 | 144 |
+| `VSI_NO_COPY=1`（不做亮度 `vkCmdCopyImageToBuffer`） | 5/5 | 140 |
+| `VSI_NO_DISPATCH=1`（不做 compute） | 5/5 | 180 |
+| `NO_DISPATCH + NO_COPY`（只剩布局转换） | 5/5 | 152 |
+| `+VSI_NO_TRANSITION=1`（连布局转换也不做） | 5/5 | — |
+| `+VSI_NO_RELEASE=1`（不碰解码帧时间线） | 5/5 | 139 |
+| `+VSI_NO_VIEW=1`（不建解码图的 image view） | 3/6 | 238 |
+
+结论：**不是**我们提交的某条命令、**不是**槽位回收、**不是**解码帧释放协议。把导入侧的命令全关掉也照样炸，只建 view 与否能把崩溃率从 100% 降到 50%——即炸点在「谁读这块外来内存」上，而不是「我们怎么写它」。
+
+### 实验 3：把「输出到 VO」这条腿切掉
+同一个导入路径，只把脚本输出改成 CPU 驻留（`std.Invert` + `std.GPUDownload`）：
+
+| 配置 | 崩溃 | 导入帧 | 截图 |
+| --- | --- | --- | --- |
+| `import_only.vpy`（Invert，输出节点驻留 GPU → vsxexport 到 VO） | 5/5 崩，截图 3/4 纯白 `3c5d4d9f` | 140 | 错 |
+| `gpu_in_download.vpy`（Invert + GPUDownload，输出回 CPU） | **0/5** | 5×55 帧，0.722 ms/帧 | **与 CPU 参考逐字节一致 `0ff70259`** |
+
+吞吐（`--untimed --length=3`，同一段素材）：CPU 参考 2539 ms / 导入+CPU 回读 2753 ms（+8%）。
+
+### 结论
+1. **导入侧是对的**：数据正确、0.72–2.0 ms/帧、信号量交接正常、与 CPU 参考逐字节一致。
+2. **炸点和白帧都在「把外来内存的平面直接交给 VO」这条腿上**：`vsxexport` → `vfgpu_frame()` 拿走的是我们设备上的外部内存，VS 无法为它提供可靠的完成信号量，VO 读到未写完的内容（白帧），并在 `--untimed` 下把 GPU 打挂。
+3. 因此 Orchestrator 的决策 1 方向正确且必要：**必须先把帧拷成 VS 自己拥有的帧再交给 VO**，但**不能用 std.Lut/Expr 来做这次拷贝**（它们在 GPU 上读外来平面会直接炸，见上表）。
+
+### 下一步（最小改动方案）
+在 `vf_vapoursynth.c` 的输出侧用一个自建 VS 滤镜节点完成这次拷贝，走 `VSVULKANAPI`：
+`newGPUVideoFrame()` 得到 VS 自有帧 → `getGPUPlane()` 拿目标平面 → 用 `getVulkanHandles()`/`getVulkanFunctions()` 在 VS 的 device 上录 `vkCmdCopyBuffer`（源平面用 `newGPUImportedFrame` 已经导入过，或者直接在 VS device 上 import 我们的 NT 句柄）→ `lockVulkanQueue/unlockVulkanQueue` 提交 → `setGPUPlaneProducer()` 发布完成信号量。
+
+预计 250–350 行（新文件 `video/filter/vf_vapoursynth_copyout.c` + `vf_vapoursynth.c` 接线），不含 shader 改动（纯 buffer→buffer 拷贝，用 `vkCmdCopyBuffer`，不需要 compute）。
+**临时可用方案**（若要先过验收）：gpu-in 生效时把输出节点包一层 `std.GPUDownload`（约 30 行），已验证 5/5 稳定且像素逐字节一致，代价是 GPU→CPU→GPU 一趟（+8% 墙钟）。
