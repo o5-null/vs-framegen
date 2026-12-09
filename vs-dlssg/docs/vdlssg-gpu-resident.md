@@ -622,9 +622,29 @@ k7f 入口与直连的差别**未定位**，后续若要查从这里入手（不
 - `83-vdl-bisect.sh` 的 stage2 崩是脚本自身的问题（纯 `GPUUpLoad` 输出没有 `vsxexport`，
   GPU 帧进不了 VO），补上 `vfg.load("vsxexport")` 后三段全 rc=0。
 
-### 16.5 尚未解决 / 待办
+### 16.5 autoload 由插件自己拒绝（22:47）
 
-- autoload 崩溃的**根因**没定位（代理选错打补丁目标）。产品侧（k7sfunc、PlayKit）一直是显式
-  加载，所以不影响用户；但任何外部脚本只要用 autoload 就会崩，最好在插件里直接识别并拒绝，
-  或者让 autoload 路径也稳定。
+根因（代理为什么选错打补丁目标）仍没定位，但“让 autoload 必崩”这条路先切断：`frame_gen.cpp`
+的 `VapourSynthPluginInit2` 在注册前查 `VAPOURSYNTH_EXTRA_PLUGIN_PATH`，只要里面有本 DLL 所在
+目录（大小写、`/` 与 `\`、结尾分隔符都归一化）就**不注册**，往 stderr 打一行说明并给出
+`core.std.LoadPlugin(...)` 的正确用法；`VDLSSG_ALLOW_AUTOLOAD=1` 可强制放行。只对
+`FG_PLUGIN_VDLSSG` / `FG_PLUGIN_VXESSFG` 生效（vvfg/driver 这些不挂 `version.dll` 代理的引擎
+autoload 一直正常）。
+
+实测（dev/mpv，`--frames=8`）：设 `EXTRA_PLUGIN_PATH=…\vs-plugins` 后 3/3 `rc=0`（不再是 139），
+输出
+
+```
+[vdlssg] refused to register: this DLL sits in VAPOURSYNTH_EXTRA_PLUGIN_PATH
+(E:\code\dlssg-vfi\dev\mpv\vs-plugins) and would be autoloaded. ... Load it explicitly instead,
+e.g. core.std.LoadPlugin(r"…\vs-plugins\vdlssg.dll") (k7sfunc's VPY_LOAD_PLUGIN already does).
+Set VDLSSG_ALLOW_AUTOLOAD=1 to try anyway.
+```
+
+显式加载不受影响：`82-vdlssg-e2e.sh` 24 帧 PASS（驻留帧 16、`GPU path enabled`、0 下载）；
+`dev/mpv` 的 k7f 模板 12 帧 `rc=0`、无 refusal。
+
+**代价**：把 `vdlssg.dll` 当普通 VS 插件（丢进标准 plugins 目录）用的脚本会在初始化时报错，
+必须显式 `LoadPlugin`。产品与 k7sfunc 都是显式加载，不受影响。
+
 - 退出段 AV（§9.2，17.5%、主线与 interop 同签名）与本次无关，仍按“环境竞态、记录不修”。

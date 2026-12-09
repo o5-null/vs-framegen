@@ -107,6 +107,57 @@ void fgInstallCrashTrace() {
   if (on && *on) AddVectoredExceptionHandler(1, fgTraceCrash);
 }
 
+#if defined(FG_PLUGIN_VDLSSG) || defined(FG_PLUGIN_VXESSFG)
+// These two engines ride a `version.dll` proxy (dlss45 / xessfg) that hooks NGX at load time. When
+// the DLL is autoloaded (its folder listed in VAPOURSYNTH_EXTRA_PLUGIN_PATH) the proxy patches the
+// wrong module -- whichever module the process looks like its render entry -- and the process dies
+// inside NVSDK_NGX_D3D12_Init writing to a read-only section. Measured on 12-09: autoload 3/3 crash
+// (dev/mpv, interop, isolated folder, 12-03 DLL alike), explicit std.LoadPlugin 5/6 and 6/6 fine.
+// Autoload therefore has to fail loudly here instead of taking the host down with it; k7sfunc and
+// the product use VPY_LOAD_PLUGIN, so they are unaffected. VDLSSG_ALLOW_AUTOLOAD=1 overrides.
+bool fgAutoloadBlocked(const char** dirOut) {
+  if (std::getenv("VDLSSG_ALLOW_AUTOLOAD")) return false;
+  const char* list = std::getenv("VAPOURSYNTH_EXTRA_PLUGIN_PATH");
+  if (!list || !*list) return false;
+
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&fgAutoloadBlocked), &self)) {
+    return false;
+  }
+  // static: the caller uses the string after we return, and a stack buffer would dangle
+  static char moduleA[MAX_PATH + 1]{};
+  if (GetModuleFileNameA(self, moduleA, MAX_PATH) == 0) return false;
+  char* slash = std::strrchr(moduleA, '\\');
+  if (!slash) return false;
+  *slash = '\0';
+
+  for (const char* p = list; *p;) {
+    const char* end = std::strchr(p, ';');
+    const size_t len = end ? size_t(end - p) : std::strlen(p);
+    char entry[MAX_PATH + 1]{};
+    size_t n = 0;
+    for (size_t i = 0; i < len && n < MAX_PATH; ++i) {
+      char c = p[i];
+      if (c != '"' && c != ' ') {  // 忽略引号与空格，env 里两种写法都常见
+        if (c == '/') c = '\\';    // 环境变量常写正斜杠，加载器两种都认
+        entry[n++] = c;
+      }
+    }
+    entry[n] = '\0';
+    while (n > 3 && entry[n - 1] == '\\' && entry[n - 2] != ':') entry[--n] = '\0';
+    if (n && _stricmp(entry, moduleA) == 0) {
+      *dirOut = moduleA;
+      return true;
+    }
+    p += len;
+    if (*p == ';') ++p;
+  }
+  return false;
+}
+#endif
+
 }  // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
@@ -127,6 +178,23 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   // binary registers on 4.0 and on 4.1/4.2; anything 4.1+ only is checked at its call site.
   const int coreApi = vspapi->getAPIVersion();
   fgInstallCrashTrace();
+#if defined(FG_PLUGIN_VDLSSG) || defined(FG_PLUGIN_VXESSFG)
+  // Refuse to register from an autoloaded folder: the proxy would crash the host during NGX init
+  // (see fgAutoloadBlocked). An empty namespace plus this line is a far better failure than a
+  // SIGSEGV inside another module.
+  const char* autoloadDir = nullptr;
+  if (fgAutoloadBlocked(&autoloadDir)) {
+    std::fprintf(stderr,
+                 "[%s] refused to register: this DLL sits in VAPOURSYNTH_EXTRA_PLUGIN_PATH (%s) and "
+                 "would be autoloaded. Autoload is unsafe for this engine - the version.dll proxy "
+                 "patches the wrong module and the host dies inside NVSDK_NGX_D3D12_Init. Load it "
+                 "explicitly instead, e.g. core.std.LoadPlugin(r\"%s\\%s.dll\") (k7sfunc's "
+                 "VPY_LOAD_PLUGIN already does). Set VDLSSG_ALLOW_AUTOLOAD=1 to try anyway.\n",
+                 FG_NS, autoloadDir, autoloadDir, FG_NS);
+    std::fflush(stderr);
+    return;
+  }
+#endif
   const int apiVersion = coreApi < VAPOURSYNTH_API_VERSION ? coreApi : VAPOURSYNTH_API_VERSION;
   vspapi->configPlugin("com.vapoursynth." FG_NS, FG_NS, FG_DESC, VS_MAKE_VERSION(0, 1), apiVersion,
                        0, plugin);

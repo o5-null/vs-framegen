@@ -265,3 +265,11 @@ vsxexport`，`resident frame ... 2.51 ms (gpu 2.51 cp 0.00)`，`GPUDownload` 0 �
 
 **仍未解决**：autoload 崩溃的根因（代理选错补丁目标）没定位；退出段 AV（17.5%，§9.2）与本轮无关；
 vxessfg 驻留路径仍未验证（加载方式修好后可以补验）。
+
+**autoload 已被插件自己拒绝（22:47）**：`frame_gen.cpp` 在注册前比对
+`VAPOURSYNTH_EXTRA_PLUGIN_PATH` 与自身目录（归一化大小写/斜杠/尾分隔符），命中就不注册并打印
+`core.std.LoadPlugin(...)` 的正确用法；`VDLSSG_ALLOW_AUTOLOAD=1` 可强制放行。只作用于
+vdlssg / vxessfg（挂 `version.dll` 代理的两个引擎）。dev/mpv 实测：autoload 3/3 `rc=0`（原为
+139）、显式加载 `82` 24 帧 PASS。部署 `dev/mpv/vs-plugins/vdlssg.dll` = 432640 B，
+`26AB6F6D…`（备份 `.bak-20261209224500`）。代价：把 DLL 当普通 VS 插件丢进标准 plugins
+目录的脚本必须改成显式加载。
