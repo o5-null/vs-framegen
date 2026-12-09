@@ -47,13 +47,15 @@ cd vk-interop
 
 | 组件 | 上游 | 本项目仓库 / 分支 |
 | --- | --- | --- |
-| mpv | `mpv-player/mpv` | `o5-null/mpv-interop` @ `vk`（38 个提交：vf_vapoursynth_gpu、vsgpu CUDA 零拷贝、GPU 输出重排等） |
-| FFmpeg | `FFmpeg/FFmpeg`（GitHub 镜像） | `o5-null/ffmpeg-interop` @ `vk`（5 个提交：D3D11↔Vulkan↔CUDA 传输、Vulkan 解码能力检查放宽） |
-| VapourSynth R82 | `vapoursynth/vapoursynth` | `o5-null/vapoursynth-interop` @ `vk`（1 个提交：`newGPUImportedFrame` 外部显存导入 API） |
+| mpv | `mpv-player/mpv` | `o5-null/mpv-interop` @ `main`（38 个提交：vf_vapoursynth_gpu、vsgpu CUDA 零拷贝、GPU 输出重排等） |
+| FFmpeg | `FFmpeg/FFmpeg`（GitHub 镜像） | `o5-null/ffmpeg-interop` @ `main`（5 个提交：D3D11↔Vulkan↔CUDA 传输、Vulkan 解码能力检查放宽） |
+| VapourSynth R82 | `vapoursynth/vapoursynth` | `o5-null/vapoursynth-interop` @ `main`（1 个提交：`newGPUImportedFrame` 外部显存导入 API） |
 | k7sfunc | — | `o5-null/K7sfunc` @ `main` |
-| 本工作区 | — | `o5-null/vs-framegen` @ `vk` |
+| 本工作区 | — | `o5-null/vs-framegen` @ `main` |
 
-`patches/0001-vs-import-gpu-frame.patch` 由 `vapoursynth-interop` 的 `vk` 提交导出，与 `vs-src/` 现树一致。
+各 interop 仓库只有 `main` 一个分支：它就是带改动的版本，不再另开维护分支；上游同步用 `git fetch upstream && git merge upstream/master` 手动做。
+
+`patches/0001-vs-import-gpu-frame.patch` 由 `vapoursynth-interop` 的 `main` 提交导出，与 `vs-src/` 现树一致。
 
 ## 相关文档
 

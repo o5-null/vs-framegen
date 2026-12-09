@@ -9,7 +9,7 @@
 > `Operation not permitted`。恢复：
 >
 > ```bash
-> cd work/vk-interop/ffmpeg-src
+> cd vk-interop/ffmpeg-src
 > git apply ../patches/0001-vulkan-video-cap-check.patch
 > cd .. && bash 95-build-ffmpeg-perplane.sh
 > ```
@@ -17,4 +17,4 @@
 
 基线链路（已决策采用）：nvdec → cuda→d3d11 → d3d11vpp → d3d11→cuda（或 d3d11→vulkan）→ Vulkan VO。
 
-- `0001-vs-import-gpu-frame.patch` — **已落到 `o5-null/vapoursynth-interop` 的 `vk` 分支**（提交 52ec4bb，`newGPUImportedFrame`，9 个文件 373 行新增）；本文件由该提交 `git format-patch` 导出，与 `vs-src/` 现树一致。
+- `0001-vs-import-gpu-frame.patch` — **已落到 `o5-null/vapoursynth-interop` 的 `main` 分支**（提交 52ec4bb，`newGPUImportedFrame`，9 个文件 373 行新增）；本文件由该提交 `git format-patch` 导出，与 `vs-src/` 现树一致。
