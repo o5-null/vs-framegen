@@ -140,6 +140,11 @@ NGX 结束阶段对 CUDA/D3D 拆除顺序有竞态，**发生在插件清理完�
 
 ### 8.3 mpv 端到端：被 NGX 在 mingw 进程内的初始化挡住
 
+> **12-09 22:35 更正**：这一节的归因（NGX × mingw mpv）是错的。真正的触发条件是插件被
+> **autoload**（`VAPOURSYNTH_EXTRA_PLUGIN_PATH`）：同样是这个 mpv、这份 DLL，改用
+> `core.std.LoadPlugin` 显式加载后 **1080p 端到端跑通**（48 帧、28 个驻留帧、`GPU path
+> enabled`、0 次下载）。证据与修法见 §11。
+
 `work/vk-interop/82-vdlssg-e2e.sh`（`build-interop/mpv.exe` + `vsxexport` + `resident=2`，
 48 帧，日志 `results/vdlssg-e2e-1080p.log`）跑不起来，定位过程与结论：
 
@@ -197,6 +202,10 @@ NGX 结束阶段对 CUDA/D3D 拆除顺序有竞态，**发生在插件清理完�
 记录不修”收口。
 
 ### 9.3 interop 的初始化崩溃是另一种签名
+
+> **12-09 22:35 更正**：不是“另一种签名”，而是同一件事——autoload 时 sm86 代理把 hook 打到
+> 了错误的模块（interop 里是 `version.dll+0xb8d50`，dev/mpv 里是 `vvfg.dll+0x38d50`，隔离
+> 目录里是空指针写）。显式 `LoadPlugin` 之后 interop 也能起 NGX，见 §11。
 
 `build-interop/mpv.exe` + `FG_TRACE_CRASH=1`：
 
@@ -556,3 +565,66 @@ k7f 入口与直连的差别**未定位**，后续若要查从这里入手（不
 同样 AV、同样 91。所以“首个转发导出调用触发初始化”的说法不成立。更可能的因果是**反的**：
 日志只在引擎真正跑起来的 mpv 进程里出现（16:50/16:56），失败进程没有日志是“特性没跑起来”的结果，
 而不是“代理没起来”的原因——§15.1 那句“代理根本没起来”应按此更正。
+
+## 16. 12-09 22:35 更正：初始化崩溃是 autoload，不是 NGX × mingw mpv
+
+前面 §8.3、§9.3 把 interop/dev-mpv 的初始化 SIGSEGV 归因于“NGX × mingw mpv 组合”。把加载
+方式当变量单独对照后，这个归因不成立：**同一个 mpv、同一份 DLL，只换加载方式，行为完全相反。**
+
+### 16.1 对照（每组 3 次，1080p 或 matrix 480p 均有）
+
+| 加载方式 | 结果 |
+|---|---|
+| `VAPOURSYNTH_EXTRA_PLUGIN_PATH`（autoload），dev/mpv | 3/3 崩，0 帧 |
+| 同上，隔离目录只放 `vdlssg.dll`+`dlssg_kernels.cubin`+`dlss45/` | 3/3 崩（空指针写） |
+| 同上，换 12-03 旧 `vdlssg.dll` | 3/3 崩 |
+| `core.std.LoadPlugin(...)` 显式，dev/mpv | 5/6 通过（唯一一次是 §9.2 的退出 AV） |
+| `core.std.LoadPlugin(...)` 显式，interop | 6/6 rc=0 播完 |
+
+`resident` 不是变量：`resident=0/1/2` 在 autoload 下都崩，在显式加载下都能起。
+
+### 16.2 崩溃签名：代理把 hook 打进了别的模块
+
+`FG_TRACE_CRASH=1` 记录的栈顶落在**非 vdlssg 模块的只读段**，每次落在“当前进程里被当成渲染
+入口的那个模块”：
+
+- dev/mpv 全目录：`vvfg.dll+0x38d50`（写 `.rdata`）
+- interop（§9.3 原记录）：`dlss45\version.dll+0xb8d50`（写 `.rdata`）
+- 隔离目录（只有 vdlssg）：空指针调用（`_nvngx.dll+0x63300` 之后）
+
+共同点：`_nvngx.dll` 加载成功之后、`NVSDK_NGX_D3D12_Init` 内部，sm86 代理在给“它以为的宿主”
+打补丁，目标不可写或不存在。autoload 与 `LoadPlugin` 的差别只在 DLL 的加载方式/搜索路径上下文，
+代理却因此解析到不同的目标模块——具体是哪个环节（模块枚举顺序、导出解析、还是 `version.dll`
+的重定向）还没定位。
+
+### 16.3 interop 的 DLSS-G 全驻留已跑通
+
+显式加载 + 显式 `proxy_dir`，`build-interop/mpv.exe`、`--frames=20`：
+
+```
+[vapoursynth] GPU path enabled: 1920x816 8-bit, VO Vulkan device, planes exported by vsxexport
+[vdlssg] resident frame 5 from 2/3 slot 1/1: 2.51 ms (gpu 2.51 cp 0.00 wall 6.54)
+```
+
+`GPUDownload`/`HW-downloading` 0 次，`cp 0.00`（无主机拷贝），每帧 1.26–2.7 ms。
+
+`82-vdlssg-e2e.sh` 改完加载方式后的真实 1080p 结果（48 帧，h264，`--hwdec=auto-safe`）：
+驻留帧 28 个、`GPU path enabled` 1 次、下载 0 次、`finished playback, success`。
+
+### 16.4 落地改动
+
+- `work/vk-interop/test/_vfg_load.py`（新）：按 `VDLSSG_PLUGIN_DIR` → 仓库 `dev/mpv/vs-plugins`
+  → 脚本旁 `plugins/` 顺序显式 `LoadPlugin`；检测到 `VAPOURSYNTH_EXTRA_PLUGIN_PATH` 里含
+  `vdlssg.dll` 时直接抛错并说明原因，避免又踩回 autoload。
+- `test/vdlssg_gpu_e2e.vpy`、`test/vdl_e2e_2/3/3b/4.vpy` 改用它；`82/83/84` 三个脚本不再设置
+  `VAPOURSYNTH_EXTRA_PLUGIN_PATH`，改传 `VDLSSG_PLUGIN_DIR`，并把插件 stderr 存成
+  `*.plugin.log` 再统计（这些行不走 mpv 的 `--log-file`）。
+- `83-vdl-bisect.sh` 的 stage2 崩是脚本自身的问题（纯 `GPUUpLoad` 输出没有 `vsxexport`，
+  GPU 帧进不了 VO），补上 `vfg.load("vsxexport")` 后三段全 rc=0。
+
+### 16.5 尚未解决 / 待办
+
+- autoload 崩溃的**根因**没定位（代理选错打补丁目标）。产品侧（k7sfunc、PlayKit）一直是显式
+  加载，所以不影响用户；但任何外部脚本只要用 autoload 就会崩，最好在插件里直接识别并拒绝，
+  或者让 autoload 路径也稳定。
+- 退出段 AV（§9.2，17.5%、主线与 interop 同签名）与本次无关，仍按“环境竞态、记录不修”。

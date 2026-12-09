@@ -176,8 +176,10 @@ PASS
 （红黑树查找时全局容器已析构，栈经 `nvngx_dlssg`）；两种缓解（PIN `version.dll`、退出期跳过
 拆除）均无效。判为 NGX/解锁代理的结束竞态，插件侧不可修，记录不修。
 
-interop `build-interop/mpv.exe` 是另一种签名：`dlss45\version.dll+0xb8d50` 写 `.rdata`（只读段），
-来自 `_nvngx.dll+0x63300`；同一 DLL 在主线 20/20 正常，故属该进程内代理行为差异，不是 NGX 普遍问题。
+interop `build-interop/mpv.exe` 的初始化崩溃已定位（12-09 22:35）：不是进程差异，而是插件被
+**autoload**（`VAPOURSYNTH_EXTRA_PLUGIN_PATH`）时 sm86 代理把 hook 打进错误模块（写 `.rdata`）；
+改用 `core.std.LoadPlugin` 显式加载后，interop 的 DLSS-G 全驻留跑通（`GPU path enabled`、0 次
+下载、`cp 0.00`）。见 `vs-dlssg/docs/vdlssg-gpu-resident.md` §16。
 
 ### 会话收尾（2026-12-09 17:00）
 
@@ -243,3 +245,23 @@ cubin 已同 sha 未动。部署副本用 R82 冒烟加载通过（FrameGen 存�
 - 已知：`mv` 剪辑也必须在 GPU 上（host mv 会得到明确错误）；未测真实运动向量与 1080p；
   节点留到解释器退出才释放会在 `freeFilter` 里 AV（先 `del` + `clear_cache()` 则正常）。
 - 未部署到 `dev/mpv/vs-plugins`，未 commit。
+
+## 追加：autoload 才是初始化崩溃的原因，interop 已跑通（12-09 22:40）
+
+**归因更正**：vdlssg 在 mpv 里的 SIGSEGV 与 `resident`、与宿主构建都无关，只与**加载方式**有关。
+同一 build-interop mpv、同一 DLL：`VAPOURSYNTH_EXTRA_PLUGIN_PATH` autoload → 3/3 崩；
+`core.std.LoadPlugin` 显式 → dev/mpv 5/6、interop 6/6 通过。12-03 旧 DLL 在 autoload 下同样崩，
+所以是长期存在的路径缺陷，不是本日改动引入。崩溃签名是 sm86 代理把 hook 打进“当前被当作渲染
+入口的模块”的只读段（dev/mpv 里 `vvfg.dll+0x38d50`，interop 里 `version.dll+0xb8d50`）。
+
+**interop DLSS-G 全驻留（显式加载）**：`GPU path enabled: 1920x816 ... planes exported by
+vsxexport`，`resident frame ... 2.51 ms (gpu 2.51 cp 0.00)`，`GPUDownload` 0 次、`cp 0.00`。
+`82-vdlssg-e2e.sh` 真实 1080p 48 帧：驻留帧 28、下载 0、`finished playback, success`。
+`83-vdl-bisect.sh` 三段 rc=0（stage2 需补 `vsxexport`，否则纯 GPU 帧进不了 VO）。
+
+**代码/脚本**：新增 `work/vk-interop/test/_vfg_load.py`（显式加载 + 拒绝 autoload 环境变量）；
+`test/vdlssg_gpu_e2e.vpy`、`vdl_e2e_2/3/3b/4.vpy` 改用它；`82/83/84` 改传 `VDLSSG_PLUGIN_DIR`，
+并把插件 stderr 存成 `*.plugin.log` 再统计。
+
+**仍未解决**：autoload 崩溃的根因（代理选错补丁目标）没定位；退出段 AV（17.5%，§9.2）与本轮无关；
+vxessfg 驻留路径仍未验证（加载方式修好后可以补验）。
