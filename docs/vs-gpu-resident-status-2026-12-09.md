@@ -1,5 +1,9 @@
 # VS 插件 GPU 驻留能力盘点（2026-12-09）
 
+> 新引擎接入与验收的契约见 `docs/vs-plugin-gpu-resident-spec.md`（注册类型、`resident` 语义、
+> 帧/时间线契约、显式加载要求、验收清单）。
+
+
 对象：`vs-dlssg`（vdlssg = DLSS-G 引擎）、`vvfg`（VFG 插帧）、`vsaji`（Rife/Upscale/TemporalFix）。
 结论：**vvfg 与 vsaji 都已具备完整的入/出 GPU 驻留并实测通过；vdlssg 正在做（vsfg 族化，D3D12 共享 buffer 桥）；部署副本的 vvfg 已于 13:30、13:59 两次更新为 GPU 版。**
 
