@@ -226,6 +226,11 @@ struct Config {
   //       the output size (an interpolated frame never costs a second SR pass)
   //   1 = FG first: every output frame, source and interpolated alike, is upscaled afterwards
   int srOrder = 0;
+  // GPU-resident path: the engine's colour and output textures are R10G10B10A2 instead of RGBA16F,
+  // which is what the shared mid-buffers hold (4 bytes per pixel, 10 bits per channel). Set by
+  // fg_create when the device path will run; the CPU path keeps the float default. A process runs
+  // one feature, so a second filter that asks for the other colour model is rejected at acquire.
+  bool rgb10Backbuffer = false;
 };
 
 // True when SR must hand its result to the engine without a CPU round trip: FG output at the source

@@ -79,8 +79,9 @@ void updateReservation(Stage& stage, std::string& error) {
 #endif
 }
 
-bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::ColorFormat& format,
+bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
             int resident, std::string& error, bool& gpuInput) {
+  const fg::ColorFormat& format = config.format;
   gpuInput = false;
   const int api = vsapi->getAPIVersion();
   const bool apiOk = api >= VS_MAKE_VERSION(4, 3);

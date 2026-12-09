@@ -31,6 +31,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 std::wstring fgModuleDirectory() {
   HMODULE self = nullptr;
@@ -51,6 +52,63 @@ std::wstring fgModuleDirectory() {
 void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core,
                           const VSAPI* vsapi);
 
+namespace {
+
+// Crash locator for the interop mpv build, which has no debugger and no minidump: print the faulting
+// module and the offset inside it, then let the process die as it would anyway. Gated by an
+// environment variable so nothing is installed for ordinary users.
+LONG WINAPI fgTraceCrash(EXCEPTION_POINTERS* info) {
+  const EXCEPTION_RECORD* rec = info->ExceptionRecord;
+  if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+  void* base = nullptr;
+  RtlPcToFileHeader(rec->ExceptionAddress, &base);
+  char path[MAX_PATH] = {0};
+  if (base) GetModuleFileNameA(static_cast<HMODULE>(base), path, MAX_PATH);
+  const unsigned long long offset =
+      base ? static_cast<unsigned long long>(static_cast<char*>(rec->ExceptionAddress) -
+                                             static_cast<char*>(base))
+           : 0ull;
+  std::fprintf(stderr, "[%s crash] access violation (%s %p) at %p in %s+0x%llx\n", FG_NS,
+               rec->ExceptionInformation[0] ? "write" : "read",
+               reinterpret_cast<void*>(rec->ExceptionInformation[1]), rec->ExceptionAddress, path,
+               offset);
+  // A null fault address says nothing about the caller, so walk a few frames and name each one by
+  // module and offset; llvm-objdump on the DLL turns an offset back into a function. Resolved at run
+  // time: the kernel32 import library this plugin links against has no RtlCaptureStackBackTrace, so
+  // a direct call lands in a null IAT slot and hides the real fault behind a second one.
+  using CaptureFrames = USHORT(WINAPI*)(ULONG, ULONG, void**, PULONG);
+  CaptureFrames capture = nullptr;
+  HMODULE k32 = GetModuleHandleA("kernel32.dll");
+  if (k32) capture = reinterpret_cast<CaptureFrames>(GetProcAddress(k32, "RtlCaptureStackBackTrace"));
+  if (!capture) {
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (ntdll) capture = reinterpret_cast<CaptureFrames>(GetProcAddress(ntdll, "RtlCaptureStackBackTrace"));
+  }
+  void* frames[16] = {0};
+  const USHORT got = capture ? capture(0, 16, frames, nullptr) : 0;
+  for (USHORT i = 0; i < got && i < 16; ++i) {
+    void* frameBase = nullptr;
+    RtlPcToFileHeader(frames[i], &frameBase);
+    char framePath[MAX_PATH] = {0};
+    if (frameBase) GetModuleFileNameA(static_cast<HMODULE>(frameBase), framePath, MAX_PATH);
+    const char* name = strrchr(framePath, '\\');
+    std::fprintf(stderr, "[%s crash]   #%u %p %s+0x%llx\n", FG_NS, unsigned(i), frames[i],
+                 name ? name + 1 : framePath,
+                 frameBase ? static_cast<unsigned long long>(static_cast<char*>(frames[i]) -
+                                                            static_cast<char*>(frameBase))
+                           : 0ull);
+  }
+  std::fflush(stderr);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void fgInstallCrashTrace() {
+  const char* on = std::getenv("FG_TRACE_CRASH");
+  if (on && *on) AddVectoredExceptionHandler(1, fgTraceCrash);
+}
+
+}  // namespace
+
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
   // Keep this DLL loaded for the life of the process. mpv seeks by destroying the VapourSynth core
   // (vf_vapoursynth_reset -> destroy_vs -> freeScript), and VSScript then FreeLibrary()s every plugin
@@ -68,30 +126,57 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   // configPlugin refuses an apiVersion it does not have. Declare the lower of the two so the same
   // binary registers on 4.0 and on 4.1/4.2; anything 4.1+ only is checked at its call site.
   const int coreApi = vspapi->getAPIVersion();
+  fgInstallCrashTrace();
   const int apiVersion = coreApi < VAPOURSYNTH_API_VERSION ? coreApi : VAPOURSYNTH_API_VERSION;
   vspapi->configPlugin("com.vapoursynth." FG_NS, FG_NS, FG_DESC, VS_MAKE_VERSION(0, 1), apiVersion,
                        0, plugin);
-#ifdef FG_GPU_RESIDENT
+  // The CPU-only argument list. A GPU clip handed to it is completed with the core's own
+  // GPUDownload, which is exactly the CPU path's contract.
+  const char* const cpuArgs =
+      "clip:vnode;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
+      "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
+      "log:int:opt;force8bit:int:opt;preset:data:opt;"
+      "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;";
+  const char* const cpuReturn = "clip:vnode;";
+// One build switch for every bridge: the profile declares which engine has one (FG_RESIDENT) and
+// build.bat sets FG_RESIDENT_BUILD when it compiled that bridge in, so this file never names an
+// engine.
+#if defined(FG_RESIDENT_BUILD)
   // The GPU-resident build takes and returns either kind of clip: `vnode:all` is the residency
   // modifier that forbids the core from inserting a GPUUpLoad/GPUDownload at the boundary, so the
   // filter itself sees the clip's frames as they really are and decides which path runs. A plain
   // `vnode` on the input would be completed with an automatic GPUDownload, which defeats the whole
   // point, and on the return side the core treats a GPU node under a plain `vnode` key as fatal.
-  const char* const argString =
-      "clip:vnode:all;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
-      "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
-      "log:int:opt;force8bit:int:opt;preset:data:opt;"
-      "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;";
-  const char* const returnString = "clip:vnode:all;";
+  //
+  // `vnode:all` only exists from API 4.3 (VapourSynth R82). An older core rejects the whole
+  // registration with "unknown argument modifier 'all'", FrameGen then does not exist at all and the
+  // user only sees one API MISUSE line. Degrade to the CPU registration instead and say why on
+  // stderr, outside any log= gate: a user who lands here has no filter yet to switch logging on.
+  const bool gpuRegistration = coreApi >= VS_MAKE_VERSION(4, 3);
+  if (gpuRegistration) {
+    vspapi->registerFunction(
+        "FrameGen",
+        "clip:vnode:all;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
+        "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
+        "log:int:opt;force8bit:int:opt;preset:data:opt;"
+        "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;",
+        "clip:vnode:all;", frameGenCreate, nullptr, plugin);
+  } else {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      std::fprintf(stderr,
+                   "[%s] warning: the core reports API %d.%d, older than the 4.3 (VapourSynth R82) "
+                   "this build's GPU-resident path needs: 'vnode:all' does not exist before it, and "
+                   "a core that does not know that modifier refuses to register FrameGen at all. "
+                   "Registering the CPU path instead; no frame stays on the GPU and resident= is "
+                   "unavailable in this process. Use a VapourSynth built from R82 or newer to keep "
+                   "frames device resident.\n",
+                   FG_NS, coreApi >> 16, coreApi & 0xffff);
+      std::fflush(stderr);
+    }
+    vspapi->registerFunction("FrameGen", cpuArgs, cpuReturn, frameGenCreate, nullptr, plugin);
+  }
 #else
-  // The CPU-only build has no GPU path, so a GPU clip should be handed to it as host memory: the
-  // plain argument type makes the core insert the GPUDownload on its own.
-  const char* const argString =
-      "clip:vnode;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
-      "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
-      "log:int:opt;force8bit:int:opt;preset:data:opt;"
-      "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;";
-  const char* const returnString = "clip:vnode;";
+  vspapi->registerFunction("FrameGen", cpuArgs, cpuReturn, frameGenCreate, nullptr, plugin);
 #endif
-  vspapi->registerFunction("FrameGen", argString, returnString, frameGenCreate, nullptr, plugin);
 }

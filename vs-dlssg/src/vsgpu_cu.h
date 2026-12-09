@@ -1,4 +1,4 @@
-// VS Vulkan ⇄ CUDA 互操作的最小绑定层，供各插件共用。
+﻿// VS Vulkan ⇄ CUDA 互操作的最小绑定层，供各插件共用。
 //
 // 这里只做三件事：按名字取 CUDA 驱动入口、把 VS 导出的显存/信号量导入 CUDA、
 // 以及加载 cubin 里的核函数。具体算子放在 yuv_kernels.cu。
@@ -21,7 +21,9 @@ struct Cu {
   CUresult (*deviceGetCount)(int*) = nullptr;
   CUresult (*deviceGet)(CUdevice*, int) = nullptr;
   CUresult (*deviceGetUuid)(CUuuid*, CUdevice) = nullptr;
+  CUresult (*deviceGetLuid)(char*, unsigned*, CUdevice) = nullptr;
   CUresult (*primaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
+  CUresult (*primaryCtxRelease)(CUdevice) = nullptr;
   CUresult (*ctxSetCurrent)(CUcontext) = nullptr;
   CUresult (*ctxGetDevice)(CUdevice*) = nullptr;
   CUresult (*memAlloc)(CUdeviceptr*, size_t) = nullptr;

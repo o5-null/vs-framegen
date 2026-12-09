@@ -1,0 +1,143 @@
+// State shared by the two translation units of vdlssg's GPU-resident path.
+//
+// dlssg_gpu.cpp owns the device half: CUDA context, stream, timeline, the imported source planes and
+// the kernels that convert between the clip's YUV layout and the engine's packed R10G10B10A2. The
+// engine's own buffers are created by the session (ngx_session::prepareResident) and appear here only
+// as imported pointers and row pitches.
+//
+// dlssg_gpu_filter.cpp owns the frame half: which frames a pair needs, the cut/duplicate decision, the
+// held slots. The declarations below are the interface between the two and are used nowhere else.
+#pragma once
+
+#include "fg_scene.h"
+#include "fg_types.h"
+#include "ngx_session.h"
+#include "vsgpu_cu.h"
+
+#include <cuda.h>
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace dlssg {
+namespace gpu {
+
+// One plane a kernel can address: the base of its allocation plus the plane's offset, and the row
+// pitch and height the export implies (size = stride * height).
+struct PlaneRef {
+  CUdeviceptr base = 0;
+  int pitch = 0;
+  int height = 0;
+};
+
+// The planes of one exported frame, and what has to be released after the kernels are done.
+struct ImportedFrame {
+  PlaneRef plane[3];
+  int planes = 0;
+};
+
+// The five buffers the session shares with CUDA, in the order ngx_session::ResidentBuffer names them.
+enum ResidentSlot { kColor0 = 0, kColor1, kMotion0, kMotion1, kOutput, kResidentCount };
+
+struct Stage {
+  const VSAPI* vsapi = nullptr;
+  VSCore* core = nullptr;
+  const VSVULKANAPI* vk = nullptr;
+  vdlssg::NgxSession* session = nullptr;
+
+  vsgpu::Cu cu;
+  CUcontext ctx = nullptr;
+  CUstream stream = nullptr;
+  VSGPUTimeline* timeline = nullptr;
+  CUexternalSemaphore sem = nullptr;  // exported Vulkan timeline, publishes the planes we write
+  uint64_t value = 0;
+  // The session's D3D12 fence, imported: we signal the colour/motion buffers are written, and wait
+  // before reading the result buffer the queue copied out. Null when the fence could not be shared.
+  CUexternalSemaphore fenceSem = nullptr;
+  uint64_t fenceValue = 0;  // last value we signalled on it
+  CUdevice cuDevice = -1;   // only to release the retained primary context
+  vsgpu::Imports imports;
+  CUmodule module = nullptr;
+  CUfunction yuvToRgb10 = nullptr;
+  CUfunction rgb10ToYuv = nullptr;
+  CUfunction motionPack = nullptr;
+  CUfunction sceneMeasure = nullptr;
+  VSGPUMemoryReservation* reservation = nullptr;
+  int64_t reservedBytes = 0;
+  CUdeviceptr measure = 0;  // VfgGpuMeasure
+
+  // The session's buffers, imported once and written in place.
+  CUexternalMemory residentMem[kResidentCount] = {};
+  CUdeviceptr resident[kResidentCount] = {};
+  int64_t residentBytes[kResidentCount] = {};
+  uint32_t colorPitch = 0;   // bytes per row of the colour buffers (both slots)
+  uint32_t motionPitch = 0;  // bytes per row of the motion buffers
+  uint32_t outputPitch = 0;  // bytes per row of the result buffer
+
+  int width = 0;
+  int height = 0;
+  int motionWidth = 0;   // the engine's motion texture, i.e. the shared buffer
+  int motionHeight = 0;
+  int fieldWidth = 0;    // the clip's own motion field, which packMotion resamples from
+  int fieldHeight = 0;
+  bool hasMotion = false;
+  bool log = false;
+  std::mutex lock;  // one pair at a time: the engine's textures are per session
+};
+
+// ---- device half (dlssg_gpu.cpp) ----
+
+// Exports and imports every plane of `frame`; host-waits its producers so the memory is visible
+// outside the device's own domain. YUV frames only (the resident path has no RGBS branch).
+bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error);
+
+// Same for a motion field, which has two float32 planes and no YUV layout to check.
+bool importField(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error);
+
+// Records that this filter is done reading `frame`'s planes, at the given timeline value.
+void finishFrame(Stage& stage, const VSFrame* frame, const ImportedFrame& imported, uint64_t value);
+
+// fg::measureScene's kernel: same grid, bins and gates, so a cut and a duplicate pair are decided
+// exactly like the CPU path decides them.
+bool measurePair(Stage& stage, const ImportedFrame& a, const ImportedFrame& b,
+                 const fg::ColorFormat& format, fg::SceneMeasure& out, std::string& error);
+
+// yuv (as exported) -> the shared R10G10B10A2 buffer the engine reads as this frame's colour.
+bool toColorBuffer(Stage& stage, const ImportedFrame& frame, int slot, const fg::ColorFormat& format,
+                   std::string& error);
+
+// Two float32 motion planes -> the shared R16G16_FLOAT buffer, nearest-neighbour to the field size.
+bool packMotion(Stage& stage, const ImportedFrame& field, int slot, std::string& error);
+
+// The engine's result buffer -> the new GPU frame's YUV planes.
+bool fromOutputBuffer(Stage& stage, VSFrame* out, const fg::ColorFormat& format,
+                      std::string& error);
+
+// Exports the planes of a frame this filter owns, for the kernels that write them.
+bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string& error);
+
+// Device-to-device copy of a frame's planes into a new frame's, for the held slots.
+bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::string& error);
+
+// Signals a value on the stage's stream and publishes it on every plane of `out`.
+bool publishOutput(Stage& stage, VSFrame* out, std::string& error);
+
+// Waits on the session's D3D12 fence for a value the queue signalled after copying a result out.
+bool waitFence(Stage& stage, uint64_t value, std::string& error);
+
+// Signals the session's fence with the value the queue should wait for before reading buffers.
+bool signalFence(Stage& stage, std::string& error);
+
+// Binds the stage's context to this thread; VapourSynth worker threads are not fixed.
+bool bindContext(Stage& stage, std::string& error);
+
+// Stream synchronisation, so the host can look at what a kernel wrote (the measure) or so the
+// session's queue can start after the conversions into the shared buffers.
+bool sync(Stage& stage, std::string& error);
+
+// Re-declares the bytes this stage's imports hold with the core.
+void updateReservation(Stage& stage, std::string& error);
+
+}  // namespace gpu
+}  // namespace dlssg

@@ -18,8 +18,8 @@
 #include <string>
 
 // ffGPUOutput, createVideoFilterEx2, newGPUVideoFrame and the VSVulkan API only exist from API
-// minor 3 (VapourSynth R79). A build that defines FG_GPU_RESIDENT without those headers has no way
-// to be correct, so it stops here rather than failing at a link error much later.
+// minor 3 (VapourSynth R79/R82). A build that sets FG_RESIDENT_BUILD without those headers has no
+// way to be correct, so it stops here rather than failing at a link error much later.
 #if VAPOURSYNTH_API_MINOR < 3
 #error "the GPU-resident path needs the VapourSynth 4.3 headers (VapourSynth4.h with ffGPUOutput and VSVulkan4.h)"
 #endif
@@ -46,8 +46,10 @@ struct Probe {
 //                 cannot be read from the host, so there is no CPU path that could work);
 //   resident = 2: require the GPU path, and fail when it is not available.
 //
-// Sets `error` when the request cannot be honoured.
-bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::ColorFormat& format,
+// Sets `error` when the request cannot be honoured. It sees the whole configuration, because a
+// bridge may find that some option makes the device path impossible (a motion field size it cannot
+// pack, a format it does not convert) and has to say which.
+bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
             int resident, std::string& error, bool& gpuInput);
 
 // Builds the CUDA side: session lane prepared, timeline exported, kernels loaded. Returns null and

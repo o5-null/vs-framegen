@@ -129,6 +129,7 @@ inline void float8ToHalf8(const float* src, uint16_t* dst) {
 
 class Gpu {
  public:
+  ~Gpu();
   bool init(IDXGIAdapter1* adapter, uint32_t width, uint32_t height, uint32_t motionWidth,
             uint32_t motionHeight, DXGI_FORMAT colorFormat, std::string& error,
             D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -230,6 +231,39 @@ class Gpu {
   // Diagnostic: copy the runtime's colour output into the readback buffer so the host can hash it
   // and tell "the runtime returns the same frame" apart from "our conversion loses it".
   void recordOutputProbe();
+
+  // ---- GPU-resident hand-off ------------------------------------------------------------------
+  // Strategy (b): the engine's textures stay private to this Gpu, and CUDA only ever sees five
+  // committed buffers that both APIs can open. Per pass:
+  //   [shared colour buffer] --CopyBufferToTexture--> colour texture
+  //   [shared motion buffer] --CopyBufferToTexture--> motion texture
+  //   EvaluateFeature -> output texture --CopyTextureToBuffer--> [shared output buffer]
+  // Slots: 0/1 colour (R10G10B10A2), 2/3 motion (R16G16_FLOAT), 4 the engine's output in the colour
+  // format. A pair therefore needs no D3D11 textures and no readback staging buffer at all.
+  struct ResidentBuffer {
+    ComPtr<ID3D12Resource> resource;
+    void* handle = nullptr;  // NT share handle, imported by CUDA (owned by the resource)
+    uint32_t pitch = 0;      // bytes per row, 256-byte aligned for the placed footprint
+    uint64_t bytes = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t width = 0, height = 0;
+  };
+  bool enableResident(std::string& error);
+  bool residentReady() const { return residentReady_; }
+  const ResidentBuffer& resident(int slot) const { return resident_[slot]; }
+  // The fence the CUDA side waits on and signals: exported once as an NT handle, so the plugin's
+  // kernels and this queue order against each other without either API touching the other's
+  // resources.
+  ID3D12Fence* residentFence() const { return residentFence_.Get(); }
+  void* residentFenceHandle() const { return residentFenceHandle_; }
+  // Recorded first in a resident pass: the queue must not read a shared buffer before the kernels
+  // that wrote it finished, and `cudaValue` is the value the CUDA stream signalled.
+  void recordResidentWait(uint64_t cudaValue);
+  // buffer -> texture, for one colour slot (0/1) or one motion slot (2/3).
+  void recordResidentColorCopyIn(int slot);
+  void recordResidentMotionCopyIn(int slot);
+  // output texture -> shared output buffer, then signals the fence at `cudaValue`.
+  void recordResidentCopyOut(uint64_t cudaValue);
 
   // Fused RGBA16F -> planar 4:2:0 readback. The runtime's colour texture is 16.6 MB at 1080p, and
   // copying all of it over PCIe costs ~2.5 ms per generated frame; this compute pass writes packed
@@ -514,11 +548,20 @@ class Gpu {
   // stale or zero timestamps, so they must not be subtracted.
   uint32_t marks_ = 0;
   // Depth (constant 0.5) and motion (all zero) are filled once by fillConstantInputs; their
-  // textures never change, so the copies run on the first pass only instead of every frame.
-  bool constantInputsCopied_ = false;
+  // textures never change, so the copies run on the first pass only instead of every frame. They are
+  // tracked separately: the GPU-resident hand-off overwrites the motion texture with a real field
+  // while the depth plane is still the constant one.
+  bool depthCopied_ = false;
+  bool motionCopied_ = false;
   // Same for the SR depth/motion pair, which is separate: the first SR pass installs either the
   // caller's planes or the 0.5 / zero fallback, and later passes re-copy only a live motion plane.
   bool srConstantInputsCopied_ = false;
+  // Shared buffers of the GPU-resident hand-off (see enableResident). Empty until it runs.
+  ResidentBuffer resident_[5];
+  bool residentReady_ = false;
+  ComPtr<ID3D12Fence> residentFence_;
+  void* residentFenceHandle_ = nullptr;
+  bool residentFenceExported_ = false;
   GpuTimings timings_{};
   DXGI_FORMAT colorFormat_ = DXGI_FORMAT_R16G16B16A16_FLOAT;
   uint32_t width_ = 0, height_ = 0;

@@ -11,8 +11,8 @@
 #include "fg_types.h"
 #include "profiles.h"
 
-#ifdef FG_GPU_RESIDENT
-#include "vfg_gpu.h"
+#ifdef FG_RESIDENT_BUILD
+#include FG_RESIDENT_HEADER
 #endif
 
 #include <Windows.h>
@@ -330,6 +330,12 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   (void)userData;
   int err = 0;
 
+  // Temporary diagnostics: VDLSSG_TRACE_CREATE prints how far creation gets. The interop mpv build
+  // has no debugger available, so this is how a crash inside the mingw process is located.
+  static const bool traceCreate = std::getenv("VDLSSG_TRACE_CREATE") != nullptr;
+#define VDL_TRACE(...) do { if (traceCreate) { std::fprintf(stderr, __VA_ARGS__); std::fflush(stderr); } } while (0)
+  VDL_TRACE("[vdlssg create] enter\n");
+
   // Fixed at build time; it decides the back buffer format and how many frames a pair may produce.
   const Engine engine = FG_ENGINE;
 
@@ -467,23 +473,24 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   }
   data->camera = config.camera;
   // resident: where the frames live. 0 = follow the clip (device if it is already on the GPU),
-  // 1 = CPU path only, 2 = require the device path. Only vvfg has a GPU-resident branch, so naming
-  // it elsewhere is an error rather than a value that is silently ignored.
+  // 1 = CPU path only, 2 = require the device path. Whether this plugin's engine has a bridge at all
+  // is the profile's FG_RESIDENT; whether this build compiled it in is FG_RESIDENT_BUILD. An engine
+  // without one rejects the argument here instead of silently ignoring it.
   int resident = 0;
   {
     int residentErr = 0;
     const int64_t residentArg = vsapi->mapGetInt(in, "resident", 0, &residentErr);
     if (residentErr == 0) {
-      if (engine != Engine::Vfg) {
-        fgError(vsapi, out, (FG_NS ": resident only applies to vvfg (VFG), the only engine with a "
-                                   "GPU-resident path; this plugin is " +
+#ifndef FG_RESIDENT
+      fgError(vsapi, out, (FG_NS ": resident only applies to the engines with a GPU-resident bridge "
+                                   "(dlss and vfg); this plugin is " +
                              std::string(engineName(engine)))
                                 .c_str());
-        if (data->mvNode) vsapi->freeNode(data->mvNode);
-        delete data;
-        vsapi->freeNode(node);
-        return;
-      }
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+#else
       if (residentArg < 0 || residentArg > 2) {
         fgError(vsapi, out, (FG_NS ": resident must be 0 (follow the clip), 1 (CPU path only) or 2 "
                                    "(require the GPU path), got " + std::to_string(residentArg)).c_str());
@@ -493,6 +500,7 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
         return;
       }
       resident = int(residentArg);
+#endif
     }
   }
   // Super resolution changes the size the filter node reports: every frame it returns is already at
@@ -540,7 +548,38 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     static uint64_t nextSrOnlyStream = 0;
     data->streamId = ++nextSrOnlyStream;
   } else {
+    // Where the frames will live decides which getFrame runs, and it has to be decided before the
+    // session is acquired: a GPU-resident clip needs the R10G10B10A2 back buffer, and the session
+    // fixes its colour model at create time.
+#ifdef FG_RESIDENT_BUILD
+    bool gpuInput = false;
+    const bool onGpu = FG_RESIDENT_NS::canUse(vsapi, core, node, config, resident, error, gpuInput);
+    VDL_TRACE("[vdlssg create] canUse -> %d err=%s\n", int(onGpu), error.c_str());
+    if (!error.empty()) {
+      fgError(vsapi, out, (FG_NS ": " + error).c_str());
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+    // The shared buffers hold packed 10-bit samples, so the engine's colour and output textures
+    // have to be R10G10B10A2; the CPU path keeps RGBA16F.
+    if (onGpu) config.rgb10Backbuffer = true;
+#else
+    const bool onGpu = false;
+    if (resident != 0) {
+      fgError(vsapi, out,
+              (FG_NS ": this build was compiled without the GPU-resident path (it needs the "
+                      "VapourSynth 4.3 headers and the CUDA toolkit); use resident=0 or a build that "
+                      "has it"));
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+#endif
     data->session = Session::acquire(config, error);
+    VDL_TRACE("[vdlssg create] acquire -> %p err=%s\n", (void*)data->session, error.c_str());
     if (!data->session) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -550,23 +589,9 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
     }
     data->streamId = data->session->newStream();
 
-#ifdef FG_GPU_RESIDENT
-    // Where the frames will live decides which getFrame runs. A GPU-resident clip cannot take the
-    // CPU path at all (its planes are not host memory), and a host clip keeps the CPU path exactly
-    // as it was, which is the compatibility this path must not break.
-    bool gpuInput = false;
-    const bool onGpu =
-        vfg::gpu::canUse(vsapi, core, node, format, resident, error, gpuInput);
-    if (!error.empty()) {
-      fgError(vsapi, out, (FG_NS ": " + error).c_str());
-      Session::release(data->session);
-      if (data->mvNode) vsapi->freeNode(data->mvNode);
-      delete data;
-      vsapi->freeNode(node);
-      return;
-    }
+#ifdef FG_RESIDENT_BUILD
     if (onGpu) {
-      data->gpuStage = vfg::gpu::createStage(data, core, error);
+      data->gpuStage = FG_RESIDENT_NS::createStage(data, core, error);
       if (!data->gpuStage) {
         fgError(vsapi, out, (FG_NS ": resident: " + error).c_str());
         Session::release(data->session);
@@ -575,18 +600,6 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
         vsapi->freeNode(node);
         return;
       }
-    }
-#else
-    if (resident != 0) {
-      fgError(vsapi, out,
-              (FG_NS ": this build was compiled without the GPU-resident path (it needs the "
-                      "VapourSynth 4.3 headers and the CUDA toolkit); use resident=0 or a build that "
-                      "has it"));
-      Session::release(data->session);
-      if (data->mvNode) vsapi->freeNode(data->mvNode);
-      delete data;
-      vsapi->freeNode(node);
-      return;
     }
 #endif
   }
@@ -604,12 +617,17 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   const VSFilterDependency deps[] = {{data->node, rpGeneral}, {data->mvNode, rpGeneral}};
   const int numDeps = data->mvNode ? 2 : 1;
   VSNode* output = nullptr;
-#ifdef FG_GPU_RESIDENT
+#ifdef FG_RESIDENT_BUILD
+  VDL_TRACE("[vdlssg create] registering (gpuStage=%p)\n", (void*)data->gpuStage);
+#else
+  VDL_TRACE("[vdlssg create] registering (no resident build)\n");
+#endif
+#ifdef FG_RESIDENT_BUILD
   if (data->gpuStage) {
     // ffGPUOutput is what makes the core create the output node's frames on the device
     // (newGPUVideoFrame inside getFrame) instead of in host memory; every consumer after this node
     // stays GPU resident too, which is the point of the path.
-    output = vsapi->createVideoFilterEx2("FrameGen", &data->vi, vfg::gpu::getFrame, freeFilter,
+    output = vsapi->createVideoFilterEx2("FrameGen", &data->vi, FG_RESIDENT_NS::getFrame, freeFilter,
                                          fmUnordered, ffGPUOutput, deps, numDeps, data, core);
     if (!output) {
       fgError(vsapi, out, FG_NS ": createVideoFilterEx2 failed");
@@ -629,4 +647,6 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   }
   vsapi->mapSetNode(out, "clip", output, maReplace);
   vsapi->freeNode(output);
+  VDL_TRACE("[vdlssg create] done\n");
+#undef VDL_TRACE
 }

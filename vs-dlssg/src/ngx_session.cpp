@@ -1,4 +1,4 @@
-﻿// NGX/DLSS-G session. The call order mirrors spike/main.cpp, which is proven against the
+// NGX/DLSS-G session. The call order mirrors spike/main.cpp, which is proven against the
 // dlssg_for_sm86 proxy on an sm_86 card:
 //   Init -> GetCapabilityParameters -> AllocateParameters -> CREATE_DLSSG -> two Eval passes.
 // Never switch to the static nvsdk_ngx_s.lib: the dynamic loader is what brings the real
@@ -64,10 +64,12 @@ constexpr unsigned kNgxProjectId = 102100511;
 // The back buffer the feature is created with. XeSS-FG checks this and refuses a float format
 // (logged as xefg_feature_refused); 10 bits per channel keeps the float pipeline's precision far
 // better than RGBA8 would.
-DXGI_FORMAT colorFormatFor(Engine engine) {
+DXGI_FORMAT colorFormatFor(Engine engine, bool residentRgb10) {
   // Experimental: DLSS-G's HDR guidance is RGB10 + HDR10/BT.2100, not FP16. The env switch lets a
   // test compare the two paths without changing the default that the existing pipeline validated.
-  const bool dlssRgb10 = engine == Engine::Dlss && std::getenv("VDLSSG_HDR_RGB10") != nullptr;
+  // The GPU-resident path asks for it explicitly: its shared mid-buffers are 10-bit UNORM words.
+  const bool dlssRgb10 =
+      engine == Engine::Dlss && (residentRgb10 || std::getenv("VDLSSG_HDR_RGB10") != nullptr);
   return (engine == Engine::Xess || dlssRgb10) ? DXGI_FORMAT_R10G10B10A2_UNORM
                                                : DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
@@ -118,6 +120,24 @@ bool loadProxy(const std::wstring& proxyDir, HMODULE& module, std::string& error
   CreateDirectoryW((proxyDir + L"\\dlssg_sm86").c_str(), nullptr);
   CreateDirectoryW((proxyDir + L"\\dlssg_sm86\\logs").c_str(), nullptr);
 
+  // The proxy forwards everything it does not intercept to the real version.dll and resolves that
+  // one through its own module name. A host that already imports version.dll (mpv does) gives it the
+  // system copy to chain to; a host that does not (the interop build imports neither) would make the
+  // forwarder find itself and jump into its own data. Pulling the system copy in first makes both
+  // hosts look the same.
+  //
+  // Off by default: the preload changes what the proxy finds on its own, and the MPV host that works
+  // today already has the system copy. A host without the import opts in with VDLSSG_VERSION_PRELOAD=1.
+  const bool preloadSystemVersion =
+      std::getenv("VDLSSG_VERSION_PRELOAD") && std::string(std::getenv("VDLSSG_VERSION_PRELOAD")) != "0";
+  if (!GetModuleHandleW(L"version.dll") && preloadSystemVersion) {
+    HMODULE systemVersion = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!systemVersion) {
+      error = "could not load the system version.dll that the proxy forwards to";
+      return false;
+    }
+  }
+
   module = LoadLibraryW(dll.c_str());
   if (!module) {
     char buf[256];
@@ -125,6 +145,13 @@ bool loadProxy(const std::wstring& proxyDir, HMODULE& module, std::string& error
                   static_cast<unsigned long>(GetLastError()));
     error = buf;
     return false;
+  }
+  if (g_logEnabled.load(std::memory_order_relaxed)) {
+    // The pack's proxy only installs its hooks in some hosts; knowing whether the module even made
+    // it into the process is the first split when it stays silent.
+    std::fprintf(stderr, "[vdlssg] proxy version.dll loaded at %p (GetFileVersionInfoSizeW=%p)\n",
+                 static_cast<void*>(module),
+                 reinterpret_cast<void*>(GetProcAddress(module, "GetFileVersionInfoSizeW")));
   }
   return true;
 }
@@ -1625,6 +1652,9 @@ struct NgxSession::Impl {
   // DLSS-G preset the engine pack was left at when this process loaded the proxy (1 = A, 3 = C,
   // 0 = the pack had no Preset key). Fixed for the process, so a second filter must match it.
   int preset = 0;
+  // The colour model of this session: the engine's colour/output textures are R10G10B10A2 when the
+  // GPU-resident path owns them, RGBA16F otherwise (see colorFormatFor).
+  bool rgb10 = false;
   HANDLE ngxSlot = nullptr;  // named mutex that marks this process as having taken the NGX slot
   float affinePrev[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   float affineCur[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1694,6 +1724,9 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   mvHeight = motionHeight;
   camera = config.camera;
   engine = config.engine;
+  // The GPU-resident path's shared buffers are 10-bit UNORM words, so the engine's own colour and
+  // output textures are created in the matching format; the CPU path keeps RGBA16F.
+  rgb10 = config.rgb10Backbuffer;
   motion = config.motion;
   sceneThreshold = config.sceneThreshold;
   duplicateThreshold = config.duplicateThreshold;
@@ -1705,8 +1738,13 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // pins it for the rest of the process, so the file has to say what this process wants before
   // version.dll is in memory. The lock stays held through feature creation, the last point the
   // runtime could read the file.
+  // Diagnostic switch: leave the sm_86 pack's version.dll out of the process and let the runtime load
+  // the driver's own _nvngx/dlssg pair. The pack is what makes DLSS-G run before Ada, so a stock run
+  // is expected to fail feature creation; what it tells us is *how* it fails (clean error vs the
+  // proxy's .rdata fault), and that is what decides whether a crash lives in the proxy or the runtime.
+  const bool stockEngine = std::getenv("VDLSSG_NO_PROXY") != nullptr;
   PresetLock presetLock;
-  if (engine == Engine::Dlss) {
+  if (engine == Engine::Dlss && !stockEngine) {
     if (!presetLock.acquire(error)) return false;
     preset = applyPreset(config.proxyDir, config.preset, error);
     if (!error.empty()) return false;
@@ -1717,7 +1755,11 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
 
-  if (!loadProxy(config.proxyDir, proxyModule, error)) return false;
+  if (!stockEngine && !loadProxy(config.proxyDir, proxyModule, error)) return false;
+
+  if (stockEngine && config.log) {
+    std::fprintf(stderr, "[vdlssg] VDLSSG_NO_PROXY: running on the stock engine (no sm_86 pack)\n");
+  }
 
   ComPtr<IDXGIAdapter1> adapter;
   if (!resolveAdapterLocal(config, adapter, error)) return false;
@@ -1730,7 +1772,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   const uint32_t engineHeight = height;
   // Pass the resolved sizes: config.motionWidth is 0 when the caller did not supply a motion clip.
   if (!gpu->init(adapter.Get(), engineWidth, engineHeight, motionWidth, motionHeight,
-                 colorFormatFor(engine), error)) {
+                 colorFormatFor(engine, config.rgb10Backbuffer), error)) {
     return false;
   }
   // sr_order 0: the frame generator works at the target size, so the SR feature has to exist before
@@ -1817,8 +1859,16 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     return false;
   }
 
-  // NGX only searches the paths it is given. The snippet (310.9.16 nvngx_dlssg.dll) lives under
-  // dlssg_sm86\runtime; without it the arch check fails with 0xbad0000b.
+  // NGX only searches the paths it is given, and *which* snippet it picks decides whether the feature
+  // comes up: the pack's runtime (dlssg_sm86\runtime, arch 190 metadata) only validates once the
+  // proxy has patched that very file in place, while the driver's own snippet is sm_86-locked. So the
+  // pack runtime stays first in the list: that is the file the proxy patches, and it is also what
+  // every working run of this machine used.
+  //
+  // A driver-first attempt (init without runtimeDir, then tear the session down and re-init with it on
+  // 0xbad0000b) was implemented and measured on 12-09 16:48: it made every run fail, including the
+  // ones that used to come up -- NGX refuses to serve the snippet again after a Shutdown1/Init cycle
+  // in the same process. Do not repeat that experiment without a fresh idea.
   const std::wstring runtimeDir = config.proxyDir + L"\\dlssg_sm86\\runtime";
   const wchar_t* searchPaths[] = {config.proxyDir.c_str(), runtimeDir.c_str()};
   NVSDK_NGX_FeatureCommonInfo common{};
@@ -1865,7 +1915,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   NVSDK_NGX_DLSSG_Create_Params create{};
   create.Width = create.RenderWidth = width;
   create.Height = create.RenderHeight = height;
-  create.NativeBackbufferFormat = colorFormatFor(engine);
+  create.NativeBackbufferFormat = colorFormatFor(engine, rgb10);
   create.DynamicResolutionScaling = 0;
   params->Set(NVSDK_NGX_DLSSG_Parameter_Width, width);
   params->Set(NVSDK_NGX_DLSSG_Parameter_Height, height);
@@ -1874,10 +1924,11 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   r = NGX_D3D12_CREATE_DLSSG(gpu->list(), 1, 1, &feature, params, &create);
   if (!gpu->endAndWait(error)) return false;
   if (NVSDK_NGX_FAILED(r) || !feature) {
-    // 0xbad0000b here means the snippet arch check rejected the runtime: PathListInfo is wrong
-    // or version.dll was not loaded first. 0xbad00002 means the feature was created on a device
-    // the proxy did not patch - see proxyInstallLuid above.
+    // 0xbad0000b: the snippet arch check rejected the runtime -- the proxy did not patch
+    // dlssg_sm86\runtime\nvngx_dlssg.dll in this process. 0xbad00002: the feature was created on a
+    // device the proxy did not patch (see proxyInstallLuid).
     error = describe("CreateDlssgFeature", r);
+    if (config.log) std::fprintf(stderr, "[vdlssg] NGX: created=%s\n", error.c_str());
     if (r == NVSDK_NGX_Result(0xbad00002) && !config.adapterAuto) {
       error += ": the sm86 proxy patches one card only, and gpu=" +
                std::to_string(config.adapterIndex) +
@@ -1885,9 +1936,9 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
     return false;
   }
+  if (config.log) std::fprintf(stderr, "[vdlssg] NGX: feature created\n");
   return true;
 }
-
 void NgxSession::Impl::shutdown() {
 #if defined(FG_PLUGIN_VDLSSG)
   if (srSession) {
@@ -1895,14 +1946,16 @@ void NgxSession::Impl::shutdown() {
     srSession = nullptr;
   }
 #endif
-  if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
-  if (capabilities) NVSDK_NGX_D3D12_DestroyParameters(capabilities);
-  params = nullptr;
-  capabilities = nullptr;
+  // Order matters for DLSS-G: the feature owns the snippet's queue state, so it goes before the
+  // parameters it was created with (NVIDIA's samples release the feature first).
   if (feature) {
     NVSDK_NGX_D3D12_ReleaseFeature(feature);
     feature = nullptr;
   }
+  if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
+  if (capabilities) NVSDK_NGX_D3D12_DestroyParameters(capabilities);
+  params = nullptr;
+  capabilities = nullptr;
   if (gpu && gpu->device()) NVSDK_NGX_D3D12_Shutdown1(gpu->device());
   gpu.reset();
   if (ngxSlot) {
@@ -1933,7 +1986,7 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   // The RGB10 HDR experiment uses the official HDR colour-buffer path. The default FP16 path keeps
   // the flag off: it is scRGB-like linear light, and turning this on changes the runtime's program
   // selection even though our pixel values are already linear.
-  if (std::getenv("VDLSSG_HDR_RGB10")) opt.colorBuffersHDR = true;
+  if (std::getenv("VDLSSG_HDR_RGB10") || rgb10) opt.colorBuffersHDR = true;
   // The engine's textures are width x height; the field may be coarser (a half-size estimator joins
   // in through uploadMotion). The runtime sizes these subrects from the textures themselves, so it
   // has to be told the field's extent or it falls back to the full render size and rejects it.
@@ -2006,6 +2059,15 @@ NgxSession* NgxSession::acquire(const Config& config, std::string& error) {
       error = std::string("vdlssg: the DLSS-G preset is fixed for the process (pinned ") +
               presetName(g_session->impl_->preset) + "), but this filter asked for " +
               presetName(config.preset) + "; restart with a single preset";
+      return nullptr;
+    }
+    if (g_refCount > 0 && g_session->impl_->rgb10 != config.rgb10Backbuffer) {
+      // One feature per process, and its colour model is baked into the texture formats at create
+      // time: a resident filter (10-bit UNORM back buffer) and a CPU filter (RGBA16F) cannot share
+      // it, and the second one would otherwise silently write into the wrong layout.
+      error = std::string("vdlssg: this process already runs DLSS-G with the ") +
+              (g_session->impl_->rgb10 ? "10-bit (GPU-resident)" : "float (CPU)") +
+              " back buffer; a filter that needs the other one has to run in its own process";
       return nullptr;
     }
     if (g_session->impl_->width == config.width && g_session->impl_->height == config.height &&
@@ -2756,6 +2818,124 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   result.evaluateMs = gpuEvalMs;
   result.gpuMs = gpuTotalMs;
   result.srMs = srTotalMs;
+  return true;
+}
+
+// ---- GPU-resident path ------------------------------------------------------------------------
+
+bool NgxSession::prepareResident(ResidentLayout& layout, std::string& error) {
+  std::lock_guard<std::mutex> guard(g_lock);
+  Impl& s = *impl_;
+  layout = ResidentLayout{};
+  if (!s.feature) {
+    error = std::string("vdlssg: ") + engineName(s.engine) + " feature is not available";
+    return false;
+  }
+  if (!s.gpu) {
+    error = "vdlssg: the session has no device";
+    return false;
+  }
+  // Only DLSS-G runs the resident branch, and it is the one engine whose back buffer is a 10-bit
+  // UNORM word (rgb10). XeSS-FG refuses that format, so a profile without the DLSS engine never
+  // asks for these buffers.
+  if (!s.rgb10) {
+    error = "vdlssg: the resident buffers need the 10-bit back buffer (config.rgb10Backbuffer)";
+    return false;
+  }
+  if (!s.gpu->enableResident(error)) return false;
+  for (int i = 0; i < 5; ++i) {
+    const Gpu::ResidentBuffer& b = s.gpu->resident(i);
+    layout.buffers[i] = b.handle;
+    layout.pitch[i] = b.pitch;
+    layout.bytes[i] = b.bytes;
+  }
+  layout.colorWidth = s.width;
+  layout.colorHeight = s.height;
+  layout.motionWidth = s.motionWidth;
+  layout.motionHeight = s.motionHeight;
+  layout.fence = s.gpu->residentFenceHandle();
+  return true;
+}
+
+bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
+                             uint64_t& signalValue, std::string& error) {
+  std::lock_guard<std::mutex> guard(g_lock);
+  Impl& s = *impl_;
+  signalValue = 0;
+  result = GenerateResult{};
+  if (!s.feature) {
+    error = std::string("vdlssg: ") + engineName(s.engine) + " feature is not available";
+    return false;
+  }
+  if (!s.gpu || !s.gpu->residentReady()) {
+    error = "vdlssg: the resident buffers were not prepared";
+    return false;
+  }
+#if defined(FG_PLUGIN_VDLSSG)
+  if (s.srSession) {
+    error = "vdlssg: the GPU-resident path does not run together with super resolution; drop sr";
+    return false;
+  }
+#endif
+  uint32_t mfCount = pass.multiFrameCount < 1 ? 1 : pass.multiFrameCount;
+  uint32_t mfIndex = pass.multiFrameIndex < 1 ? 1 : pass.multiFrameIndex;
+  if (mfIndex > mfCount) mfIndex = mfCount;
+  if (mfCount > s.multiFrameCountMax) {
+    error = "vdlssg: multiFrameCount " + std::to_string(mfCount) +
+            " exceeds DLSSG.MultiFrameCountMax " + std::to_string(s.multiFrameCountMax);
+    return false;
+  }
+  const auto wallStart = std::chrono::steady_clock::now();
+  if (!s.gpu->begin(error)) return false;
+  // The kernels that filled the shared buffers signalled this value on the exported fence; the
+  // queue must not read the buffers before it. 0 = the caller synchronised its stream by itself.
+  s.gpu->recordResidentWait(pass.cudaValue);
+  s.gpu->recordDisableReset();
+  if (pass.copyColor) s.gpu->recordResidentColorCopyIn(pass.colorSlot);
+  if (pass.copyMotion) s.gpu->recordResidentMotionCopyIn(pass.motionSlot);
+  // The textures now hold the frame, so the pass neither uploads a colour plane nor re-copies the
+  // constant motion field.
+  s.gpu->recordPreEvaluate(false, false);
+
+  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
+  buildEvalOptions(opt, s.width, s.height, pass.reset, s.camera, pass.affine);
+  // The shared buffers are R10G10B10A2 words, which is exactly the runtime's HDR colour-buffer path.
+  opt.colorBuffersHDR = true;
+  opt.mvecsSubrectSize = {s.motionWidth, s.motionHeight};
+  opt.backbufferSubrectSize = {s.width, s.height};
+  opt.multiFrameCount = mfCount;
+  opt.multiFrameIndex = mfIndex;
+
+  NVSDK_NGX_D3D12_DLSSG_Eval_Params eval{};
+  eval.pBackbuffer = eval.pHudless = s.gpu->colorTexture();
+  eval.pDepth = s.gpu->depthTexture();
+  eval.pMVecs = s.gpu->motionTexture();
+  eval.pOutputInterpFrame = s.gpu->outputTexture();
+  eval.pOutputDisableInterpolation = s.gpu->disableTexture();
+  s.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, s.frameId++);
+  const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSSG(s.gpu->list(), s.feature, s.params, &eval, &opt);
+  s.gpu->recordEvaluated();
+  // The capturing pass hands the picture back through the shared output buffer and signals the
+  // fence after the copy, so the caller's stream knows when it may read it.
+  if (!pass.reset) {
+    signalValue = pass.cudaValue ? pass.cudaValue + 1 : 0;
+    s.gpu->recordResidentCopyOut(signalValue);
+  }
+  s.gpu->recordDisableReadback();
+  if (!s.gpu->endAndWait(error)) return false;
+  if (NVSDK_NGX_FAILED(r)) {
+    error = describe("EvaluateDlssg", r);
+    return false;
+  }
+  const bool suppressed = s.gpu->readDisable(error);
+  if (!error.empty()) return false;
+  result.suppressed = suppressed && mfCount <= 1;
+  result.evaluateMs = s.gpu->timings().evaluateMs;
+  result.gpuMs = s.gpu->timings().totalMs;
+  result.copyMs = s.gpu->timings().copyMs;
+  result.wallMs = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - wallStart)
+                      .count();
   return true;
 }
 

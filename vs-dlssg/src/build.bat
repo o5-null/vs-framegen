@@ -30,8 +30,33 @@ rem name=profile pairs; the profile macro is what selects the engine. Each engin
 rem translation units it needs (the NGX ones pull in D3D12; the VFG one is CUDA-only).
 rem The filter core (frame_gen.cpp, fg_create.cpp, fg_filter.cpp, fg_props.cpp, fg_scene.cpp) is
 rem shared by every engine; the engine-specific translation units follow it in each list.
-call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
-call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp" || goto build_failed
+rem vdlssg's GPU-resident path needs the Vulkan 4.3 headers (GPU frames and plane exports) and
+rem CUDA; without either, the same sources build the CPU-only plugin and resident= is rejected at
+rem run time instead of being ignored.
+set VDLSSG_GPU=
+if exist "%VS_R82_INCLUDE%\VSVulkan4.h" if exist "%CUDA_PATH%\include\cuda.h" if exist "%CUDA_PATH%\bin\nvcc.exe" set VDLSSG_GPU=1
+set VS_INCLUDE_CPU=%VS_INCLUDE%
+if defined VDLSSG_GPU (
+  set VS_INCLUDE=%VS_R82_INCLUDE%
+  call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp dlssg_gpu.cpp dlssg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
+  echo [build] vdlssg kernels
+  "%CUDA_PATH%\bin\nvcc.exe" -Xcompiler /utf-8 -cubin -arch=sm_86 -o "%ROOT%..\bin\dlssg_kernels.cubin" dlssg_kernels.cu || goto build_failed
+  set VS_INCLUDE=%VS_INCLUDE_CPU%
+) else (
+  echo [build] vdlssg GPU path skipped: needs VS_R82_INCLUDE with VSVulkan4.h, and CUDA_PATH
+  call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp" || goto build_failed
+)
+if defined VDLSSG_GPU (
+  rem XeSS-FG runs through the same NGX frame generator and therefore the same bridge; the two
+  rem plugins share the kernels, so the cubin built above serves both. The 4.3 headers have to come
+  rem first here as well (the block above restored the configured include path).
+  set VS_INCLUDE=%VS_R82_INCLUDE%
+  call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp dlssg_gpu.cpp dlssg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
+  set VS_INCLUDE=%VS_INCLUDE_CPU%
+) else (
+  echo [build] vxessfg GPU path skipped: needs VS_R82_INCLUDE with VSVulkan4.h, and CUDA_PATH
+  call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp d3d12_ctx.cpp nvof_motion.cpp" || goto build_failed
+)
 rem vvfg has two builds. With the 4.3 headers and CUDA present it is built with FG_GPU_RESIDENT: the
 rem plugin then exports an ffGPUOutput node for GPU-resident clips and keeps the CPU path for the
 rem rest. Without them the same sources build exactly the old CPU-only plugin, and resident= is
@@ -44,7 +69,7 @@ rem GPU build swaps VS_INCLUDE for them and the CPU build keeps the configured o
 set VS_INCLUDE_CPU=%VS_INCLUDE%
 if defined VFG_GPU (
   set VS_INCLUDE=%VS_R82_INCLUDE%
-  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp vsgpu_cu.cpp vfg_gpu.cpp vfg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_GPU_RESIDENT" || goto build_failed
+  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp vsgpu_cu.cpp vfg_gpu.cpp vfg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
   rem The kernels are loaded by name from a cubin next to the DLL; sm_86 is the oldest card this
   rem path targets (the 10 GB Ampere pair it is measured on). Rebuild the cubin for other arches.
   echo [build] vvfg kernels
@@ -52,26 +77,26 @@ if defined VFG_GPU (
   set VS_INCLUDE=%VS_INCLUDE_CPU%
 ) else (
   echo [build] vvfg GPU path skipped: needs VS_R82_INCLUDE with VSVulkan4.h, and CUDA_PATH
-  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp" || goto build_failed
+  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp" || goto build_failed
 )
 rem FSR4 drives smv_fsrfg_bridge.dll over Vulkan: the bridge hands out its shared textures as raw
 rem Vulkan exports (the bundled vkd3d-proton is patched), so the host imports them with Vulkan.
 if not exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" goto no_vulkan
-call :build_one vfsr4 FG_PLUGIN_VFSR4 "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp fsr4_session.cpp fsr4_gpu.cpp fsr4_vk.cpp fsr4_vk_device.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
+call :build_one vfsr4 FG_PLUGIN_VFSR4 "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp fsr4_session.cpp fsr4_gpu.cpp fsr4_vk.cpp fsr4_vk_device.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
 rem ANR is an OptiScaler-style custom provider: the host loads its nvngx_dlssg.dll itself and drives
 rem the D3D12 exports with its own NVSDK_NGX_Parameter, so no _nvngx.dll is involved. It shares the
 rem D3D12 GPU helper and the pixel IO with the NGX engines.
-call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp" || goto build_failed
+call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp anr_session.cpp d3d12_ctx.cpp fg_io.cpp" || goto build_failed
 rem vanrvk drives the same ANR package through its Vulkan exports on a device it creates itself:
 rem one command buffer for all multi-frame slots and one staging readback. Output is still a CPU
 rem frame, so it needs the Vulkan loader but not the VS Vulkan API.
-call :build_one vanrvk FG_PLUGIN_VANRVK "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp anr_vk_session.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
+call :build_one vanrvk FG_PLUGIN_VANRVK "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp anr_vk_session.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
 rem sront: the DLSS super resolution session alone (sr_session.cpp needs d3d12_ctx and the plane
 rem helpers in ngx_session.cpp), with no frame generation feature in the process. It is the control
 rem for the supersampling repro: same source, same plugin code, only without DLSS-G in the same
 rem process. Only the frame generator's default size and format are fixed, so a plain VapourSynth
 rem script can drive it (see test/sr_probe.py).
-call :build_one sront FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp" "" "" "/DFG_SR_ONLY" || goto build_failed
+call :build_one sront FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp" "" "" "/DFG_SR_ONLY" || goto build_failed
 
 popd
 exit /b 0

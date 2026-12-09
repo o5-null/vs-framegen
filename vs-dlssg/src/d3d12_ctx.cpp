@@ -2351,10 +2351,13 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
   // Depth is a constant 0.5 plane and motion defaults to all zero, both uploaded once at init: the
   // contents never change, and re-copying them cost 66 MB of traffic per generated 2160p frame.
   // A caller-supplied motion field does change every pass, and only then is copyMotion set.
-  if (!constantInputsCopied_) {
+  if (!depthCopied_) {
     copyUploadToTexture(depthUpload_.Get(), depthFootprint_, depth_.Get(), depthState_);
+    depthCopied_ = true;
+  }
+  if (!motionCopied_) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
-    constantInputsCopied_ = true;
+    motionCopied_ = true;
   } else if (copyMotion) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
   }
@@ -2394,6 +2397,178 @@ void Gpu::recordOutputProbe() {
   src.SubresourceIndex = 0;
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+// ---- GPU-resident hand-off --------------------------------------------------------------------
+
+namespace {
+// Placed footprints need a 256-byte row pitch; the buffer is exactly that big so both APIs can walk
+// it with the same stride.
+uint32_t residentPitch(uint32_t width, uint32_t bytesPerPixel) {
+  const uint64_t exact = uint64_t(width) * bytesPerPixel;
+  const uint64_t aligned = (exact + 255u) & ~uint64_t(255u);
+  return uint32_t(aligned);
+}
+}  // namespace
+
+bool Gpu::enableResident(std::string& error) {
+  if (residentReady_) return true;
+  if (!device_) {
+    error = "no D3D12 device for the resident buffers";
+    return false;
+  }
+  if (!color_ || !motion_ || !output_) {
+    error = "the engine textures were not created";
+    return false;
+  }
+  // Colour and output share the back-buffer format; the motion field is the runtime's R16G16_FLOAT.
+  const DXGI_FORMAT colorFmt = colorFormat_;
+  const struct {
+    DXGI_FORMAT format;
+    uint32_t width, height;
+  } spec[5] = {{colorFmt, width_, height_},      {colorFmt, width_, height_},
+               {kMotionFormat, motionWidth_, motionHeight_},
+               {kMotionFormat, motionWidth_, motionHeight_},
+               {colorFmt, width_, height_}};
+
+  for (int i = 0; i < 5; ++i) {
+    ResidentBuffer& b = resident_[i];
+    b.format = spec[i].format;
+    b.width = spec[i].width;
+    b.height = spec[i].height;
+    b.pitch = residentPitch(spec[i].width, 4);  // every slot is 4 bytes per pixel
+    b.bytes = uint64_t(b.pitch) * spec[i].height;
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    // SHARED is what lets this allocation be handed to another API at all; the NT handle below is
+    // the only reference CUDA gets.
+    heap.CreationNodeMask = 1;
+    heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Alignment = 0;
+    desc.Width = b.bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc = {1, 0};
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const HRESULT r = device_->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(&b.resource));
+    if (FAILED(r)) {
+      error = std::string("CreateCommittedResource(resident ") + std::to_string(i) + ") " + hr("", r);
+      return false;
+    }
+    if (FAILED(device_->CreateSharedHandle(b.resource.Get(), nullptr, GENERIC_ALL, nullptr,
+                                           &b.handle))) {
+      error = std::string("CreateSharedHandle(resident ") + std::to_string(i) + ") failed";
+      return false;
+    }
+  }
+
+  // The fence the kernels signal and this queue waits on. Exported once; the plugin imports it as
+  // a CUDA_D3D12_FENCE semaphore.
+  if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&residentFence_)))) {
+    error = "CreateFence(resident) failed";
+    return false;
+  }
+  if (SUCCEEDED(device_->CreateSharedHandle(residentFence_.Get(), nullptr, GENERIC_ALL, nullptr,
+                                            &residentFenceHandle_))) {
+    residentFenceExported_ = true;
+  }
+  residentReady_ = true;
+  return true;
+}
+
+void Gpu::recordResidentWait(uint64_t cudaValue) {
+  if (!residentFence_ || cudaValue == 0) return;
+  // The queue side of the hand-off: the kernels that wrote the shared buffers finished on the CUDA
+  // stream, and they signalled this value there.
+  queue_->Wait(residentFence_.Get(), cudaValue);
+}
+
+void Gpu::recordResidentColorCopyIn(int slot) {
+  const ResidentBuffer& b = resident_[slot == 1 ? 1 : 0];
+  if (!b.resource || !color_) return;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = b.resource.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  src.PlacedFootprint.Offset = 0;
+  src.PlacedFootprint.Footprint.Format = b.format;
+  src.PlacedFootprint.Footprint.Width = b.width;
+  src.PlacedFootprint.Footprint.Height = b.height;
+  src.PlacedFootprint.Footprint.Depth = 1;
+  src.PlacedFootprint.Footprint.RowPitch = b.pitch;
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = color_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  // The runtime binds the colour texture as the back buffer right after; leaving it in COPY_DEST
+  // would make the next transition invalid.
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+void Gpu::recordResidentMotionCopyIn(int slot) {
+  const ResidentBuffer& b = resident_[slot == 3 ? 3 : 2];
+  if (!b.resource || !motion_) return;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = b.resource.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  src.PlacedFootprint.Offset = 0;
+  src.PlacedFootprint.Footprint.Format = b.format;
+  src.PlacedFootprint.Footprint.Width = b.width;
+  src.PlacedFootprint.Footprint.Height = b.height;
+  src.PlacedFootprint.Footprint.Depth = 1;
+  src.PlacedFootprint.Footprint.RowPitch = b.pitch;
+  transition(motion_.Get(), motionState_, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = motion_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  transition(motion_.Get(), motionState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  // The constant zero field was never copied into motion_; the copy above is the whole content, so
+  // later passes must not think it still holds it.
+  motionCopied_ = true;
+}
+
+void Gpu::recordResidentCopyOut(uint64_t cudaValue) {
+  ResidentBuffer& b = resident_[4];
+  if (b.resource && output_) {
+    transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = b.resource.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Offset = 0;
+    dst.PlacedFootprint.Footprint.Format = b.format;
+    dst.PlacedFootprint.Footprint.Width = b.width;
+    dst.PlacedFootprint.Footprint.Height = b.height;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = b.pitch;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = output_.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+  if (residentFence_ && cudaValue) queue_->Signal(residentFence_.Get(), cudaValue);
+}
+
+Gpu::~Gpu() {
+  // The NT handles are plain kernel objects; the resources release their share entries themselves.
+  for (ResidentBuffer& b : resident_) {
+    if (b.handle) CloseHandle(b.handle);
+    b.handle = nullptr;
+    b.resource.Reset();
+  }
+  if (residentFenceHandle_) CloseHandle(residentFenceHandle_);
+  residentFenceHandle_ = nullptr;
 }
 
 void Gpu::recordPostEvaluate() {
@@ -2572,10 +2747,13 @@ void Gpu::recordMultiPreEvaluate(uint32_t count, bool copyMotion) {
   flush.UAV.pResource = nullptr;
   list_->ResourceBarrier(1, &flush);
 
-  if (!constantInputsCopied_) {
+  if (!depthCopied_) {
     copyUploadToTexture(depthUpload_.Get(), depthFootprint_, depth_.Get(), depthState_);
+    depthCopied_ = true;
+  }
+  if (!motionCopied_) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
-    constantInputsCopied_ = true;
+    motionCopied_ = true;
   } else if (copyMotion) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
   }

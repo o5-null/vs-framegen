@@ -145,6 +145,45 @@ class NgxSession {
   // A fresh identifier for one filter instance's frame stream.
   uint64_t newStream();
 
+  // ---- GPU-resident path ----------------------------------------------------------------------
+  // Instead of host planes (generate) or D3D11 shared textures (generateTextures), the caller and
+  // the session meet on five D3D12 buffers that both APIs can open: two colour slots, two motion
+  // slots and one output slot. The caller's CUDA stream writes the colour/motion buffers, this
+  // session copies them into its own textures, evaluates, and copies the output back into the fifth.
+  //
+  // Three stages: prepareResident once per filter, then residentRun twice per pair (the reset pass
+  // for prev, the capturing pass for cur). Both passes are one submit each, exactly like runPass.
+  struct ResidentLayout {
+    void* buffers[5] = {};  // NT handles: 0/1 colour, 2/3 motion, 4 output (owned by the session)
+    uint32_t pitch[5] = {};  // bytes per row
+    uint64_t bytes[5] = {};
+    uint32_t colorWidth = 0, colorHeight = 0;
+    uint32_t motionWidth = 0, motionHeight = 0;
+    // NT handle of the D3D12 fence the two APIs order on, or null when it could not be shared (the
+    // caller then host-synchronises its CUDA stream before every pass).
+    void* fence = nullptr;
+  };
+  bool prepareResident(ResidentLayout& layout, std::string& error);
+
+  struct ResidentPass {
+    bool reset = false;      // pass 1 of a pair: seeds the history, its output is discarded
+    int colorSlot = 0;       // 0 = prev, 1 = cur
+    int motionSlot = 0;
+    bool copyColor = true;   // false when the colour texture already holds this frame
+    bool copyMotion = true;
+    uint32_t multiFrameCount = 1;
+    uint32_t multiFrameIndex = 1;
+    const float* affine = nullptr;
+    // Value the caller's CUDA stream already signalled on the shared fence; the queue waits for it
+    // before reading the buffers. 0 means "no fence" (the caller host-synchronised instead).
+    uint64_t cudaValue = 0;
+  };
+  // Runs one resident pass. `signalValue` comes back as the value the queue signalled after copying
+  // the result into the output buffer (0 when it signalled nothing); the caller waits for it before
+  // reading that buffer. The call itself already waits for the queue to finish.
+  bool residentRun(const ResidentPass& pass, GenerateResult& result, uint64_t& signalValue,
+                   std::string& error);
+
   // ABI 4：bridge 要在自己的输入拷贝之前 queue->Wait(滤镜的 ID3D11Fence)，需要会话的
   // D3D12 设备与命令队列；两者都只在会话存活期间返回。
   ID3D12Device* device() const;

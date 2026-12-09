@@ -21,6 +21,11 @@
 
 // The profile names the engine's session header; everything in it is declared by profiles.h above.
 #include FG_SESSION_HEADER
+// A build with a GPU bridge also sees that bridge's API header here, so every shared translation unit
+// can name FG_RESIDENT_NS without knowing which engine it wraps.
+#ifdef FG_RESIDENT_BUILD
+#include FG_RESIDENT_HEADER
+#endif
 
 #include <VapourSynth4.h>
 
@@ -98,10 +103,10 @@ struct FilterData {
   // Everything SrSession::acquire needs, so the upscale pass can find the same session the engine
   // path uses. Only srWidth/srHeight differ from the frame generator's config.
   fg::Config srConfig;
-#ifdef FG_GPU_RESIDENT
-  // The Vulkan/CUDA stage of the GPU-resident path (vfg_gpu_stage.h); null on the CPU path. Kept as
-  // void* so this header carries no CUDA or Vulkan includes: only vvfg's GPU build defines
-  // FG_GPU_RESIDENT and only its own translation units see the real type.
+#ifdef FG_RESIDENT_BUILD
+  // The GPU bridge's state for this filter instance (FG_RESIDENT_STAGE_HEADER); null on the CPU
+  // path. Kept as void* so this header carries no CUDA or Vulkan includes: only the bridge's own
+  // translation units see the real type, and fg_filter.cpp reaches it through FG_RESIDENT_NS.
   void* gpuStage = nullptr;
 #endif
 };

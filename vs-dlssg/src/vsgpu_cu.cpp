@@ -1,4 +1,4 @@
-#include "vsgpu_cu.h"
+﻿#include "vsgpu_cu.h"
 
 namespace vsgpu {
 
@@ -17,7 +17,9 @@ bool Cu::load() {
   ok &= sym(deviceGetCount, "cuDeviceGetCount");
   ok &= sym(deviceGet, "cuDeviceGet");
   ok &= sym(deviceGetUuid, "cuDeviceGetUuid", "cuDeviceGetUuid_v2");
+  ok &= sym(deviceGetLuid, "cuDeviceGetLuid");
   ok &= sym(primaryCtxRetain, "cuDevicePrimaryCtxRetain");
+  ok &= sym(primaryCtxRelease, "cuDevicePrimaryCtxRelease_v2", "cuDevicePrimaryCtxRelease");
   ok &= sym(ctxSetCurrent, "cuCtxSetCurrent", "cuCtxSetCurrent_v2");
   ok &= sym(ctxGetDevice, "cuCtxGetDevice");
   ok &= sym(memAlloc, "cuMemAlloc_v2", "cuMemAlloc");

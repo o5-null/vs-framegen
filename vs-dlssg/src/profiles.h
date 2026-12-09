@@ -19,6 +19,13 @@
 #define FG_SESSION_CLASS NgxSession
 // The extracted DLSS 4.5 engine pack (version.dll proxy + dlssg_sm86\).
 #define FG_PROXY_DIR L"dlss45"
+// This engine has a GPU bridge in the tree (dlssg_gpu*.cpp). Whether a given build carries it is
+// FG_RESIDENT_BUILD, set by build.bat once the 4.3 headers and CUDA are there; the sources below then
+// reach the bridge through these three names and never mention the engine themselves.
+#define FG_RESIDENT 1
+#define FG_RESIDENT_NS dlssg::gpu
+#define FG_RESIDENT_HEADER "dlssg_gpu.h"
+#define FG_RESIDENT_STAGE_HEADER "dlssg_gpu_stage.h"
 
 #elif defined(FG_PLUGIN_VXESSFG)
 
@@ -31,6 +38,13 @@
 // The same proxy package with Engine=XeSS in dlssg_sm86.ini: XeSS-FG model 15 runs on the proxy's
 // own CUDA kernels, so libxess_fg.dll is not needed.
 #define FG_PROXY_DIR L"xessfg"
+// XeSS-FG goes through the same NGX frame generator as DLSS-G, so it shares the bridge in
+// dlssg_gpu*.cpp (same five buffers, same kernels, same fence handshake). Compiled only in the
+// builds that pass FG_RESIDENT_BUILD (build.bat builds them beside vdlssg's).
+#define FG_RESIDENT 1
+#define FG_RESIDENT_NS dlssg::gpu
+#define FG_RESIDENT_HEADER "dlssg_gpu.h"
+#define FG_RESIDENT_STAGE_HEADER "dlssg_gpu_stage.h"
 
 #elif defined(FG_PLUGIN_VVFG)
 
@@ -43,6 +57,11 @@
 // Video Effects SDK 1.3 runtime (NVCVImage.dll, NVVideoEffects.dll, nvVFXVideoFrameGeneration.dll,
 // cudart64_12.dll). The model is sm_89-only and gets unlocked in-process on Ampere.
 #define FG_PROXY_DIR L"vfg"
+// The one engine whose bridge is shipped: frames stay on the device from the clip to the clip.
+#define FG_RESIDENT 1
+#define FG_RESIDENT_NS vfg::gpu
+#define FG_RESIDENT_HEADER "vfg_gpu.h"
+#define FG_RESIDENT_STAGE_HEADER "vfg_gpu_stage.h"
 
 #elif defined(FG_PLUGIN_VFSR4)
 
@@ -102,4 +121,18 @@
 #undef FG_DESC
 #define FG_NS "sront"
 #define FG_DESC "DLSS super resolution only (control build, no frame generation)"
+#endif
+
+// GPU-resident capability, in two levels:
+//   FG_RESIDENT        the engine has a bridge in the tree (declared by the profile above);
+//   FG_RESIDENT_BUILD  this build compiled it in (build.bat defines it when the VapourSynth 4.3
+//                      headers and the CUDA toolkit are there and the bridge's TUs are in the link).
+// The shared core (fg_create.cpp, fg_filter.cpp, frame_gen.cpp) only ever names FG_RESIDENT_NS and
+// the two headers, so adding a bridge to another engine is a profile change plus its own TUs.
+// frame_gen.cpp keys the `vnode:all` registration -- and the CPU fallback with its one-time warning
+// for cores older than API 4.3 -- on FG_RESIDENT_BUILD.
+#ifdef FG_RESIDENT_BUILD
+#ifndef FG_RESIDENT
+#error "FG_RESIDENT_BUILD is set for a profile whose engine has no GPU bridge"
+#endif
 #endif
