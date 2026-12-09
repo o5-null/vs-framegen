@@ -41,6 +41,20 @@ cd vk-interop
 
 跑之前先关闭正在播放的 mpv，否则复制 `mpv.exe` / `libmpv-2.dll` 会失败。
 
+## 上游对应仓库
+
+本地 `ffmpeg-src/`、`mpv-src/`、`vs-src/` 各自带着只有本机存在的修改，已在 GitHub 建立对应分支：
+
+| 组件 | 上游 | 本项目仓库 / 分支 |
+| --- | --- | --- |
+| mpv | `mpv-player/mpv` | `o5-null/mpv-interop` @ `vk`（38 个提交：vf_vapoursynth_gpu、vsgpu CUDA 零拷贝、GPU 输出重排等） |
+| FFmpeg | `FFmpeg/FFmpeg`（GitHub 镜像） | `o5-null/ffmpeg-interop` @ `vk`（5 个提交：D3D11↔Vulkan↔CUDA 传输、Vulkan 解码能力检查放宽） |
+| VapourSynth R82 | `vapoursynth/vapoursynth` | `o5-null/vapoursynth-interop` @ `vk`（1 个提交：`newGPUImportedFrame` 外部显存导入 API） |
+| k7sfunc | — | `o5-null/K7sfunc` @ `main` |
+| 本工作区 | — | `o5-null/vs-framegen` @ `vk` |
+
+`patches/0001-vs-import-gpu-frame.patch` 由 `vapoursynth-interop` 的 `vk` 提交导出，与 `vs-src/` 现树一致。
+
 ## 相关文档
 
 - `AGENTS.md` — 开发规则与硬性约束（先读）

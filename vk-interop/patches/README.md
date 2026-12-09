@@ -16,3 +16,5 @@
 
 
 基线链路（已决策采用）：nvdec → cuda→d3d11 → d3d11vpp → d3d11→cuda（或 d3d11→vulkan）→ Vulkan VO。
+
+- `0001-vs-import-gpu-frame.patch` — **已落到 `o5-null/vapoursynth-interop` 的 `vk` 分支**（提交 52ec4bb，`newGPUImportedFrame`，9 个文件 373 行新增）；本文件由该提交 `git format-patch` 导出，与 `vs-src/` 现树一致。
