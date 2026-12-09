@@ -172,7 +172,7 @@ grep 不到时改查 `docs/cuda-extres-interop.html`、`docs/vkspec.html`。
   再把 `resident=` 与 `stack=True` 交给 `k7f.FRAMEGEN_VPY`（模块只传插件参数、不再插 head/tail）。
   上传函数名是 `GPU` + `Upload`（小写 l）；写成 `GPUUpLoad` 会让 `hasattr` 静默为假、输出悄悄退回 CPU。
   另：`mpv.exe`（GUI 子系统）里 `sys.stdout.flush()` 会抛 `OSError(22)`，k7sfunc 的 `_warn()`
-  已改成经 `_console_stream()` 并吞掉该异常（本地 patch，见 `docs/vpy-explicit-gpu-chain-2026-12-10.md`）。
+  已改成经 `_console_stream()` 并吞掉该异常（已提交 k7sfunc `2980ca1`，写法见 wiki 的 `4_FrameGen_GPU驻留`）。
 - **旧核心兼容（硬性）**：声明 `vnode:all`/`vnode:gpu` 的插件在 API < 4.3 的核心上会注册失败，
   表现为 `API MISUSE! ... unknown argument modifier 'all'` 且命名空间为空。必须先用
   `getAPIVersion()` 判断：老核心退回普通 `clip:vnode;` 注册，并在控制台打一次性 warning
