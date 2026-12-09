@@ -123,3 +123,31 @@ VFG ×2 同样：`dur=0.016667 multi=2`，pts 每帧 +1/60，slot 0/1 交替。
   也不改变 `numFrames`，时长会退回输入帧时长（即旧行为）。
 - `vsxexport` 的 `propSrc` 复制会顺带继承 `_MP_IMAGE`（指向 mpv 的 mp_image 的裸指针）。
   GPU 分支不读它，CPU 分支才是它的使用者，目前无影响；将来若在 GPU 分支读属性要注意这点。
+
+## 附加修复：`frame order: requested 123, got 122`
+
+现象（`--msg-level=vapoursynth=v` 可见）：
+
+```
+[vapoursynth] frame order: requested 123, got 122 (seq 123)
+[vapoursynth] frame order: requested 122, got 123 (seq 124)
+```
+
+根因：`vsxexport` 的环形队列是**完成顺序**的 FIFO（`vsx_ring.h`，`vsx_ring_pop` 永远取队首），
+而 VS 在 `fmParallel` 下评估帧是并行的，两帧的「push → 回调」交错后，回调顺序可能与
+请求号顺序相反。`vfgpu_frame(n)` 拿到的是队首记录（可能是 n±1 帧），原代码只打一行
+告警继续用——于是**第 k 帧的显存图像被贴到第 k±1 帧的时间槽上**（相邻两帧互换，
+pts 还对不上）。
+
+修复（`vf_vapoursynth_gpu.c`）：按帧号重排，而不是按队列顺序硬吃。
+
+- `struct vfgpu` 增加暂存区 `held/held_valid/held_cap = 256`（索引 = 帧号 % cap）与 `hold_lock`；
+- `vfgpu_frame(n)`：先查暂存区；没有就循环 `ring_pop`，拿到别的帧就先扣进暂存区再回查
+  （两个线程各自扣下对方要的帧时，靠这个回查避免互相等死），超时前也先查一次暂存区；
+- 不再丢帧（丢帧会在时间轴上留空洞），只交换回正确位置；每帧入队数与重排数在
+  `vfgpu_destroy` 打一行 `gpu: N 帧入队，其中 M 因为完成顺序错位做过重排`；
+- 销毁时把残留的暂存记录按 slot 0 发一次空提交（`release_record`），避免导出侧
+  等 done 等死。
+
+实测（`vp9_2160p` 4K、VFG ×2、90 帧）：`gpu: 116 帧入队，其中 1 因为完成顺序错位做过重排`，
+不再出现 `frame order` 告警，`out: pts` 与 `vfgpu: req=N rec.n=N` 全程一一对应。
