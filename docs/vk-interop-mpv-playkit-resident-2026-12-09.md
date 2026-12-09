@@ -1,8 +1,11 @@
 # mpv-playkit 全驻留测试包（vk-interop，2026-12-09）
 
+> 2026-12-09 23:36：工作区根从 `work/vk-interop` 迁到仓库根的 `vk-interop`；测试包从 `pack/` 整体移到 `dev/`。mpv / FFmpeg / libvapoursynth / vsxexport 哈希复核未变。23:42 又同步了 22:46–22:47 重编的引擎（vvfg `248908797449D179`、vxessfg `479132D6E2E16402`、vfsr4 `648F380738B943CF`；vdlssg 未变 `26AB6F6DC0356A83`），`dlss45|vfg|xessfg|fsr4` 目录按源镜像（去掉 `*.log`，runtime 日志共 43 MB 不进包）。
+
+
 ## 目标
 
-用 `work/vk-interop` 本地编译的 interop mpv 打包一个本地测试用 mpv-playkit：
+用仓库根的 `vk-interop` 本地编译的 interop mpv 打包一个本地测试用 mpv-playkit：
 
 - 可用 vsaji 与 vs-framegen（vsfg）引擎；
 - 右键菜单（`MBTN_RIGHT` → `context-menu`，读 `portable_config/menu.conf`）里的 vpy 预设可用；
@@ -13,13 +16,13 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `work/vk-interop/pack/mpv-playkit-resident/` | 解压即用的 stage（约 1.3 GB，902 文件） |
-| `work/vk-interop/dist/mpv-playkit-resident-2026.12.09-dev-windows-x64.zip` | 归档（含顶层目录） |
-| `work/vk-interop/pack/mpv-playkit-resident/README-resident.md` | 包内说明 |
+| `vk-interop/dev/mpv-playkit-resident/` | 解压即用（约 1.52 GB，914 文件） |
+| （无归档） | 按用户要求**不生成 zip**，直接拷 `dev\mpv-playkit-resident` 目录即可 |
+| `vk-interop/dev/mpv-playkit-resident/README-resident.md` | 包内说明 |
 
 ## 构造
 
-基座取 `dev/mpv`（mpv-playkit 本地 dev 包，2026.12.03），然后覆盖：
+基座取仓库外的 `E:\code\dlssg-vfi\dev\mpv`（mpv-playkit 本地 dev 包，2026.12.03），然后覆盖：
 
 | 文件 | 来源 | sha256 前缀 / 大小 |
 | --- | --- | --- |
