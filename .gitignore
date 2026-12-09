@@ -21,8 +21,6 @@
 /测试数据/
 # 代理运行目录与中间产物（TRT engine 缓存、日志）
 /work/
-# vk-interop 工作区（2026-12-09 从 work/vk-interop 迁到仓库根的 vk-interop/，体积 20+ GB；测试包在 vk-interop/dev、归档在 vk-interop/dist）
-/vk-interop/
 # 本地实验目录（临时脚本 / 日志 / 二进制，从未入库）
 /.work/
 # 开发用播放器（根下一次性 mpv 副本，见 AGENT.md「开发用播放器」；只保留同步脚本）
@@ -96,3 +94,4 @@ __pycache__/
 # 线程采样器产物（HTML/JSON 每个 0.5 MB，样例已放 tools/mpv_threadwatch/samples）
 /tools/mpv_threadwatch/out*/
 /tools/mpv_threadwatch/__pycache__/
+# vk-interop 工作区按子树白名单入库，忽略规则见 vk-interop/.gitignore

@@ -1,0 +1,13 @@
+diff --git a/video/filter/vf_d3d11vpp.c b/video/filter/vf_d3d11vpp.c
+index 761eee314..d3a7e6792 100644
+--- a/video/filter/vf_d3d11vpp.c
++++ b/video/filter/vf_d3d11vpp.c
+@@ -798,6 +798,8 @@ static struct mp_filter *vf_d3d11vpp_create(struct mp_filter *parent,
+                     MP_VERBOSE(f, "Could not derive a D3D11 device from the "
+                                   "VO's Vulkan device: %s\n", av_err2str(ret));
+                     p->av_device_ref = NULL;
++                } else {
++                    MP_INFO(f, "Derived a D3D11 device from the VO Vulkan device\n");
+                 }
+             }
+             if (!p->av_device_ref) {

@@ -1,0 +1,100 @@
+# ============================================================
+# vk-interop 仓库入库范围：脚本 + 文档 + 补丁 + 测试源码
+# 以下为本地工作区/构建产物，一律不入库
+# ============================================================
+
+# ---- 第三方源码树 / 编译树 / 已安装前缀 ----
+/ffmpeg-src/
+/mpv-src/
+/vs-src/
+/vulkan-headers/
+/nvcodec-src/
+/prefix/
+/vs-build82/
+/playkit-vs82/
+/vs-dlssg-build/
+/build-*/
+
+# ---- 运行结果与采样 ----
+/results/
+/matrix/
+/shots/
+/logs/
+/pack/
+/plugins-old/
+"--screenshot-format=png"/
+
+# ---- 便携测试包（约 1.5 GB 二进制）：只保留少量文本配置 ----
+/dev/*
+!/dev/mpv-playkit-resident/
+/dev/mpv-playkit-resident/*
+!/dev/mpv-playkit-resident/portable_config/
+/dev/mpv-playkit-resident/portable_config/*
+!/dev/mpv-playkit-resident/portable_config/mpv.conf
+!/dev/mpv-playkit-resident/portable_config/script-opts/
+/dev/mpv-playkit-resident/portable_config/script-opts/*
+!/dev/mpv-playkit-resident/portable_config/script-opts/k7f_playkit.conf
+!/dev/mpv-playkit-resident/portable_config/vs/
+/dev/mpv-playkit-resident/portable_config/vs/*
+!/dev/mpv-playkit-resident/portable_config/vs/*.vpy
+!/dev/mpv-playkit-resident/README-resident.md
+
+# ---- 二进制与编译中间产物 ----
+*.exe
+*.dll
+*.a
+*.lib
+*.obj
+*.o
+*.exp
+*.pdb
+*.ilk
+*.res
+*.so
+*.pyc
+*.pyo
+*.pyd
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.engine
+*.cubin
+*.onnx
+*.ttf
+*.otf
+
+# ---- 归档 / 文档离线副本（体积大，按需抓取） ----
+*.zip
+*.7z
+*.tar.gz
+/docs/*.pdf
+/docs/*.html
+/docs/*.txt
+/docs/vulkan-guide/
+/docs/vulkan-tutorial/
+/docs/style/*.html
+/*.rst
+
+# ---- 根目录一次性运行产物（日志/转储/截图/临时 diff） ----
+*.log
+*.out
+*.err
+*.png
+*.jpg
+/*.json
+/*.txt
+/*.diff
+/*.pid
+/*.cpp
+/crash3.txt
+/vs-diag.txt
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.history/
+Thumbs.db
+desktop.ini
+
+# �����ڴ���ת��
+/test/*_err.txt

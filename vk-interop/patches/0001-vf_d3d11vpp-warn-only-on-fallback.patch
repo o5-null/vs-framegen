@@ -1,0 +1,18 @@
+diff --git a/video/filter/vf_d3d11vpp.c b/video/filter/vf_d3d11vpp.c
+index 761eee314..e287f8531 100644
+--- a/video/filter/vf_d3d11vpp.c
++++ b/video/filter/vf_d3d11vpp.c
+@@ -809,10 +809,10 @@ static struct mp_filter *vf_d3d11vpp_create(struct mp_filter *parent,
+                 p->av_device_ref = fns->create_dev(f->global, f->log, &dev_params);
+                 if (!p->av_device_ref)
+                     goto fail;
++                MP_WARN(f, "No D3D11 video output, using a separate device. "
++                           "Frames are copied through system memory, which is "
++                           "slow. Use --gpu-api=d3d11 to avoid this.\n");
+             }
+-            MP_WARN(f, "No D3D11 video output, using a separate device. "
+-                       "Frames are copied through system memory, which is "
+-                       "slow. Use --gpu-api=d3d11 to avoid this.\n");
+         }
+         // Advertise the device so that the generic upload/download filters can
+         // move frames in and out of it. Every instance registers its own entry
