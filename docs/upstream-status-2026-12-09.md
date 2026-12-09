@@ -44,7 +44,51 @@
 - mpv master 会 `dlsym("getVSScriptAPILastError")`，但我们的 R82 `VSScript.dll` 没导出该符号
   （之前诊断过）——这解释了我们那边"Last error unknown"的次要现象。
 
-## 3. 影响与建议
+## 3. 联网查到的 PR 页面状态（2026-12-09）
+
+### FFmpeg #24316（code.ffmpeg.org，页面可读）
+
+- **仍 Open、未合并**。作者 flowreen，首次贡献者；4 个提交、CI 全绿（含 `Fate (Full, Wine, win64)`），
+  **最后 rebase 2026-09-13**（`9e35e99e4823..022320ebd3`），只测过 NVIDIA，未在当前 master 重测。
+- 评审仍挂在 **Lynne、haasn** 两人身上（`/pulls/24316/reviews` 显示 pending，无提交的 review）。
+- 讨论了 80+ 条，大部分是自动/LLM 评审（GPT-5.6/6-ASTRA、GLM 等），提出过的实质问题：
+  - 未加检查的可选函数调用 → 可达的空函数指针解引用；D3D11 signal 未检查 → 可能变成无界等待（"major issues"，主张修好再合）；
+  - `IDXGIResource1::CreateSharedHandle()` 每个共享资源只能调用一次，重试/复用必须走 `DuplicateHandle()`；
+  - fence 延迟需要向 NVIDIA 报障（尚未提交，反复要求提供 standalone probe 与驱动版本）。
+- 作者自述 **GitHub 账号被封约两周、无法推送**，只能通过邮件回复 → 这是 PR 从 9 月起停滞的直接原因。
+- 关联问题：**#24451 已关闭**，确认是 NVIDIA 内部 bug；上游已有 workaround
+  **`6789df8b4e` = avutil/hwcontext_vulkan: disable host image transfers for multi-plane images on NVIDIA**
+  （2026-09-11）。我在本地 `origin/master` 上确认**该提交已在 master**——它正是昨天 RGB 回归
+  "`No memory type found for flags 0x1`" 的上游修复，而我们构建的 PR 分支早于它，所以没吃到。
+  `FFmpeg/nv-codec-headers#6` 提供缺失声明。
+
+### mpv #18300 / #18301（GitHub）
+
+- `https://github.com/mpv-player/mpv/pull/18300` 与 `/18301` **在 GitHub 上返回 404**（不是 "Not Found 页面"，
+  是 API 也 404），而 `patch-diff.githubusercontent.com` 仍能取到 18300 的补丁：
+  - 补丁头：`From e823f837be6e...`，作者 **flowreen**，日期 **2026-08-01**，标题
+    `[PATCH 1/2] mp_image_pool: create shareable D3D11 textures`（"Shareable textures are cheap and allow
+    libavutil to transfer frames directly to another device, for example d3d11 to vulkan. Every D3D11 pool
+    mpv creates gets the flag."），共 2 个补丁。
+- 结合作者 GitHub 账号被封的同一事件，最合理解释是 **PR 页面被连带删/隐藏**，而不是被正常关闭；
+  但**无法从公开渠道确认**是"closed"还是"deleted"。
+- 本地仓库仍保留 `refs/pull/18300/head`、`refs/pull/18301/head` 与我们自己的 `pr18300`/`pr18301` 分支，
+  所以我们的构建不依赖页面是否可达。
+
+### 搜索无法确认的部分
+
+- mpv 两个 PR 的关闭原因、是否有维护者回复；GitHub 方面无索引、无快照可查。
+- #24316 的 PR 帖子仍在更新（最新一条是回复评审的说明），但作者无法推送新版本。
+
+
+```bash
+cd work/vk-interop
+bash 93-upstream-diff.sh      # PR 是否在 master、上游相关代码现状
+bash 93-upstream-diff2.sh     # mpv 的 GPU 节点支持、PR refs
+bash 93-upstream-diff3.sh     # fork 相对 master 的提交清单
+```
+
+## 4. 影响与建议
 
 1. **升级上游不会自动解决任何已发现的问题**：master 上 CUDA 导出限制、解码帧池平面数、
    D3D11 派生全都是缺口。换 master 只会丢掉 PR #24316 的传输能力。
@@ -59,11 +103,4 @@
    在上游化时会被丢弃；真正需要上游关注的是 GPU 导入/导出（`aa7725e73`、`7dfe32f10`、
    `5e2fa4596`、`be799eca7`）。
 
-## 4. 复现
-
-```bash
-cd work/vk-interop
-bash 93-upstream-diff.sh      # PR 是否在 master、上游相关代码现状
-bash 93-upstream-diff2.sh     # mpv 的 GPU 节点支持、PR refs
-bash 93-upstream-diff3.sh     # fork 相对 master 的提交清单
-```
+## 5. 复现
