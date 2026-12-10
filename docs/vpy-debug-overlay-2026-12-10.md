@@ -158,3 +158,48 @@ clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__)
 - 中文标签不支持；需要中文得另装字体渲染插件。
 - 调试用，默认关闭；打开后每帧约 +1 ms（1080p）。
 - `DUP` 在驻留路径不会出现；要看旧内建去重，把 `Resident` 设为 `0`。
+
+## 追加：CUT 累计与背景色（同日）
+
+### 显示
+
+- `CUT{n}`：`n` 是**上次 seek 后**切镜点的累计数量。逐帧正常输出时递增；输出帧号不连续（seek/跳帧）或后退时清零；同一帧号重复请求不重复累加。`CUT0` 表示当前段还没有切镜。
+- `RUN1/2/3`：仍来自 `_CadenceRun`，`1` 不在节奏组，`2/3` 一拍二 / 一拍三。
+- 背景色：`default` 绿、`cut` 黄、`run1` 绿、`run2` 黄、`run3` 橙；文字始终白色；同一帧多状态优先级 `cut > run3 > run2 > run1 > default`。每个状态只改自己的背景色。
+
+### 用法
+
+```python
+DebugColors = None   # 或 {"default":(0,255,0), "cut":(255,255,0), "run1":(0,255,0), "run2":(255,255,0), "run3":(255,165,0)}
+...
+out = k7f.VPY_DEBUG_OVERLAY(
+    out, colors=DebugColors, gpu=bool(Resident == 2),
+) if Debug else out
+```
+
+- `VPY_DEBUG_OVERLAY(input, *, scale=None, alignment=9, colors=None, gpu=None)`。
+- `gpu=None` 自动读第一帧 `gpu_resident`；vpy 里显式传 `bool(Resident == 2)`，避免构图阶段先求值第一帧。
+- `colors` 键 `default/cut/run1/run2/run3`，值 RGB 0..255；未知键/非 3 元组 warning 后忽略。
+- 当前 resident `MEMC_VFG_NV.vpy` 的调试叠加是常开（该文件没有 `Debug` 开关）；其余 7 个模板是 `Debug = False` + 条件调用。
+
+### 实现
+
+- 黑底 `text.Text` 画彩色盒 + 白字；GRAY 底再画一份做 mask；`Lut` 生成背景/文字 mask 与目标色；两次 `MaskedMerge`（先盒、后文字）。GRAY mask 让 YUV 的 U/V 也按同一形状合并，避免只染 Y。
+- 节点按 `(类型, CUT 计数, RUN)` 缓存；每出现新的切镜计数新建一组节点。非整数/未知帧数/无 `GPUUpload` 时退化为只画文字。
+- 360 高自动 `scale=2`、1080 高 `scale=3`；测试里统一显式 `scale=3` 对齐参考。
+
+### 验证
+
+- `test_overlay_colors.py`：标签/textdiff 全 0；CUT 跨帧递增，跳到 n20 后从 `CUT1` 重置；绿/黄/橙与自定义蓝/红正确；CPU/GPU 三平面差 ≤1 LSB。
+- `test_overlay_formats.py`：RGB24、GRAY10 的 CPU/GPU 逐像素差 0。
+- `test_overlay_fallback.py`：缺属性显示 `???` + 默认绿；RGBS 浮点退化为只画文字，不报错。
+- `Resident=2` vpy 端到端（vvfg）：输出 16 帧、GPU 帧 `True`、`cadence=0.005`、`_CadenceRun=3`，右上角 ink 3264；RUN3 盒子为橙色。
+- 1080p 调试开销：GPU 约 4–10 ms/帧、CPU 约 10–30 ms/帧（随机器负载波动；仅调试用）。640×360 约 1.2 ms/帧。
+
+### 提交
+
+- `k7sfunc`：`0ee8eaa feat(resident): 调试叠加支持 CUT 累计与背景色`
+- 主仓库：`21bf991 docs: 调试叠加改为 CUT 累计与背景色`（resident 模板 + 会话文档）
+- `k7sfunc-wiki`：`b220c95 docs: 调试叠加 CUT 累计与背景色配置`
+- 安装副本已同步：`vk-interop/dev/mpv-playkit-resident/Lib/site-packages/k7sfunc/mod_vpy.py`、`dev/mpv/Lib/site-packages/k7sfunc/mod_vpy.py`，与源文件 hash `AD180F18…` 一致。
+- 未 push GitHub；全部本地提交。
