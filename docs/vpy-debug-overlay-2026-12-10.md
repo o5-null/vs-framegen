@@ -50,7 +50,7 @@ out.set_output()
 - 状态只有 `3 × 2 × 2 = 12` 种，预先建 12 个固定文字的 `core.text.Text` 节点，再用
   `core.std.FrameEval(input, pick, prop_src=[input])` 按当前帧属性选一个。
   不在回调里逐帧新建节点，避免节点缓存增长。
-- `core.text.Text` 在 R82 注册为 `vnode:all`，显存帧直接进、直接出，输出仍是 GPU 帧。
+- `core.text.Text` 在 R82 注册为 `vnode:all`，接受显存帧、输出仍是显存帧，输出仍是 GPU 帧。
   实测 1080p 约 1.0–1.4 ms/帧。
 - `scale=None` 按帧高自动选：`max(2, min(6, round(height / 360)))`，1080p → 3，2160p → 6。
 - `alignment=9` 是右上角（VapourSynth 九宫格 1..9）。
