@@ -54,7 +54,7 @@ out = k7f.FRAMEGEN_VPY(
 	clip, __file__, engine="vvfg", fps_in=container_fps,
 	user_data=globals().get("user_data"),
 	multi=Multi, resident=Resident, mode=Mode, scene=Scene,
-	duplicate=0 if Resident else Dup, pre_h=Pre_H, gpu=Gpu, log=Log,
+	duplicate=0, cadence=Dup, pre_h=Pre_H, gpu=Gpu, log=Log,
 	stats=Stats, stack=bool(Resident),
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out

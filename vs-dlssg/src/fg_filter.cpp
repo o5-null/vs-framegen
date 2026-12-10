@@ -197,6 +197,18 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
         vsapi->requestFrameFilter(srcA + 1 + mvOff, data->mvNode, frameCtx);
       }
     }
+#if defined(FG_PLUGIN_VVFG) || defined(FG_PLUGIN_VDLSSG)
+    // 非驻留节奏检测：组首与组后的下一张可能在 srcA 前后两帧内。
+    if (data->cadenceThreshold > 0.0 && !upscaleOnly) {
+      for (int i = srcA - 2; i <= srcA + 3; ++i) {
+        if (i < 0 || i >= data->numFrames) continue;
+        // 一次给帧上下文（a / 组首），一次给测量与配对。
+        vsapi->requestFrameFilter(i, data->node, frameCtx);
+        vsapi->requestFrameFilter(i, data->node, frameCtx);
+        if (data->mvNode) vsapi->requestFrameFilter(i, data->mvNode, frameCtx);
+      }
+    }
+#endif
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
@@ -237,6 +249,164 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     vsapi->freeFrame(a);
     return out;  // nullptr already carries the filter error
   }
+
+#if defined(FG_PLUGIN_VVFG) || defined(FG_PLUGIN_VDLSSG)
+  // 一拍二 / 一拍三（非驻留）：与 GPU 路径同一个公式——组 [g, g+run-1] 只留 g，用
+  // g→g+run 拉长插值，每个位置重复 run 次。run=1 时与原逐对路径完全一致，落到下面。
+  if (data->cadenceThreshold > 0.0 && !kFeedAhead) {
+    const int last = data->numFrames - 1;
+    const fg::ColorFormat cf = fg::applySourceColor(vsapi, a, data->format);
+    const int mw = vsapi->getFrameWidth(a, 0);
+    const int mh = vsapi->getFrameHeight(a, 0);
+    // 本次调用的取帧集合：每个下标只取一次，作用域结束时统一释放。
+    struct FrameBag {
+      const VSAPI* v;
+      std::map<int, const VSFrame*> m;
+      ~FrameBag() {
+        for (auto& kv : m) v->freeFrame(kv.second);
+      }
+      const VSFrame* get(int i, VSNode* node, VSFrameContext* ctx) {
+        auto it = m.find(i);
+        if (it != m.end()) return it->second;
+        const VSFrame* f = v->getFrameFilter(i, node, ctx);
+        if (f) m[i] = f;
+        return f;
+      }
+    } bag{vsapi};
+    auto repeatAt = [&](int i) -> int {
+      if (i <= 0) return 0;
+      {
+        std::lock_guard<std::mutex> lk(data->cadenceLock);
+        auto it = data->cadenceRepeat.find(i);
+        if (it != data->cadenceRepeat.end()) return it->second ? 1 : 0;
+      }
+      const VSFrame* f0 = bag.get(i - 1, data->node, frameCtx);
+      const VSFrame* f1 = bag.get(i, data->node, frameCtx);
+      if (!f0 || !f1) return -1;
+      const fg::SceneMeasure m = fg::measureScene(vsapi, f0, f1, mw, mh, cf);
+      const bool rep = m.blockMax < data->cadenceThreshold;
+      std::lock_guard<std::mutex> lk(data->cadenceLock);
+      data->cadenceRepeat[i] = rep;
+      for (auto it = data->cadenceRepeat.begin(); it != data->cadenceRepeat.end();) {
+        if (it->first < i - 16)
+          it = data->cadenceRepeat.erase(it);
+        else
+          ++it;
+      }
+      return rep ? 1 : 0;
+    };
+
+    int g = srcA;
+    while (g > 0 && srcA - g < 2) {
+      if (repeatAt(g) != 1) break;
+      --g;
+    }
+    int run = 1;
+    while (run < 3 && g + run <= last) {
+      if (repeatAt(g + run) != 1) break;
+      ++run;
+    }
+    if (run > 1 && g + run <= last) {
+      const long long j = (long long)n - (long long)g * mult;
+      const int pos = int(j / run);
+      if (pos == 0) {
+        const VSFrame* gf = (g == srcA) ? a : bag.get(g, data->node, frameCtx);
+        if (!gf) {
+          vsapi->freeFrame(a);
+          fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the group head");
+          return nullptr;
+        }
+        VSFrame* out = makeSourceFrame(vsapi, core, data, gf, frameCtx);
+        vsapi->freeFrame(a);
+        return out;
+      }
+
+      // 组尾是切镜：不复用跨组插值。
+      bool cutEnd = false;
+      {
+        const VSFrame* e0 = bag.get(g + run - 1, data->node, frameCtx);
+        const VSFrame* e1 = bag.get(g + run, data->node, frameCtx);
+        if (!e0 || !e1) {
+          vsapi->freeFrame(a);
+          fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the group end frames");
+          return nullptr;
+        }
+        const fg::SceneMeasure cm = fg::measureScene(vsapi, e0, e1, mw, mh, cf);
+        cutEnd = data->sceneThreshold > 0.0 && cm.hog >= data->sceneThreshold;
+      }
+      if (cutEnd) {
+        resetHistoryOnHold(data);
+        VSFrame* held = makeHold(vsapi, core, data, a, slot, frameCtx, "held");
+        vsapi->freeFrame(a);
+        if (!held) return nullptr;
+        fg::markFrame(held, vsapi, 1, FB_SCENE_CUT, 1, slot);
+        return held;
+      }
+
+      PairFrames pair;
+      if (!fg::fetchPairAt(vsapi, data, g, g + run, frameCtx, pair)) {
+        vsapi->freeFrame(a);
+        return nullptr;
+      }
+      const fg::ColorFormat pf = fg::applySourceColor(vsapi, pair.a, data->format);
+      if (pf.dolbyVision) {
+        resetHistoryOnHold(data);
+        VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "dolby-vision");
+        releasePair(vsapi, pair);
+        vsapi->freeFrame(a);
+        if (!held) return nullptr;
+        fg::markFrame(held, vsapi, 1, FB_SUPPRESSED, 0, slot);
+        return held;
+      }
+
+      const int ow =
+          data->srWidth && data->srOrder == 0 ? data->srWidth : vsapi->getFrameWidth(pair.a, 0);
+      const int oh =
+          data->srWidth && data->srOrder == 0 ? data->srHeight : vsapi->getFrameHeight(pair.a, 0);
+      VSFrame* out = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(pair.a), ow, oh, pair.a, core);
+      if (!out) {
+        releasePair(vsapi, pair);
+        vsapi->freeFrame(a);
+        fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the output frame");
+        return nullptr;
+      }
+      PlaneView prev{};
+      PlaneView cur{};
+      PlaneSink sink{};
+      PlaneView prevMv{};
+      PlaneView curMv{};
+      buildViews(vsapi, pair, out, prev, cur, sink, prevMv, curMv);
+      GenerateResult result{};
+      std::string error;
+      if (!data->session->generate(prev, cur, pair.mvA ? &prevMv : nullptr,
+                                   pair.mvA ? &curMv : nullptr, data->streamId, g,
+                                   uint32_t(mult - 1), uint32_t(pos), pf, sink, result, error)) {
+        vsapi->freeFrame(out);
+        releasePair(vsapi, pair);
+        vsapi->freeFrame(a);
+        fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+        return nullptr;
+      }
+      if (result.suppressed) {
+        resetHistoryOnHold(data);
+        VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "held");
+        vsapi->freeFrame(out);
+        releasePair(vsapi, pair);
+        vsapi->freeFrame(a);
+        if (!held) return nullptr;
+        fg::markFrame(held, vsapi, 1, FB_SUPPRESSED, 0, slot);
+        return held;
+      }
+      fg::Timeline tl = data->timeline;
+      tl.slot = slot;
+      fg::applyTimelineProps(vsapi, out, pair.a, tl);
+      fg::markFrame(out, vsapi, 1, FB_NONE, 0, slot);
+      releasePair(vsapi, pair);
+      vsapi->freeFrame(a);
+      return out;
+    }
+  }
+#endif
 
   // Slot 0 is the source frame itself, handed on as a frame that shares its planes: no pixel is
   // copied, but the output frame gets its own properties, because the timeline doubled and the

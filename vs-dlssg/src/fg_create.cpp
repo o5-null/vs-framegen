@@ -411,10 +411,11 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   }
 
   err = 0;
-  data->sceneThreshold = vsapi->mapGetFloat(in, "scene_threshold", 0, &err);
+  const double sceneArg = vsapi->mapGetFloat(in, "scene_threshold", 0, &err);
+  const bool sceneProvided = err == 0;
+  data->sceneThreshold = sceneProvided ? sceneArg : 0.12;
   // Gradient-orientation distance, so 0.12 has nothing to do with the old differences-of-brightness
   // scale: true cuts measure 0.17+, effects and motion under 0.07.
-  if (err) data->sceneThreshold = 0.12;
   err = 0;
   data->duplicateThreshold = vsapi->mapGetFloat(in, "duplicate_threshold", 0, &err);
   // Block-max luma difference in [0,1] luma units: two 10-bit code values. Real pairs bottom out
@@ -424,6 +425,13 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   if (err) data->duplicateThreshold = 0.005;
   if (data->duplicateThreshold < 0.0) data->duplicateThreshold = 0.0;
   if (data->duplicateThreshold > 1.0) data->duplicateThreshold = 1.0;
+  err = 0;
+  const double cadenceArg = vsapi->mapGetFloat(in, "cadence_threshold", 0, &err);
+  if (err == 0 && cadenceArg > 0.0) {
+    // 一拍二 / 一拍三接管：不再做整组复制，改由组调度处理重复帧。
+    data->cadenceThreshold = cadenceArg < 1.0 ? cadenceArg : 1.0;
+    data->duplicateThreshold = 0.0;
+  }
   data->log = vsapi->mapGetInt(in, "log", 0, &err) != 0 && err == 0;
 
   Config config;
@@ -503,6 +511,19 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
 #endif
     }
   }
+  // 全驻留时检测由 k7 的 GPU 公用函数完成，插件只读属性；这里收到的阈值无效，提示一次。
+  if (resident == 2 && ((sceneProvided && sceneArg > 0.0) || data->cadenceThreshold > 0.0)) {
+    std::fprintf(stderr,
+                 "[%s] warning: scene_threshold/cadence_threshold are ignored in resident=2; "
+                 "scene and cadence detection come from k7 (GPU_SCENE/GPU_CADENCE) via frame "
+                 "properties\n",
+                 FG_NS);
+  }
+  if (resident != 2 && data->log && (data->sceneThreshold > 0.0 || data->cadenceThreshold > 0.0)) {
+    std::fprintf(stderr, "[%s] built-in detection on the CPU path: scene=%.3f cadence=%.3f\n",
+                 FG_NS, data->sceneThreshold, data->cadenceThreshold);
+  }
+
   // Super resolution changes the size the filter node reports: every frame it returns is already at
   // the target, whichever order is used. sr_order 0 upscales first and lets the engine interpolate
   // between two upscaled frames, so its sessions run at the target too; sr_order 1 interpolates at the

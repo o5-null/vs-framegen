@@ -45,6 +45,10 @@
 - `GPU_CADENCE(input, *, cadence_threshold=0.005, script_file=None)`；
   两者都在插件缺失/未编对应模式时捕获 `vs.Error`、`_warn` 一次并返回原 clip。
 - 删除 `FRAMEGEN_VPY` 内部自动插入的检测块；两个函数加入 `__all__`。
+- 参数面：`scene_threshold` 仍可选（只对非驻留有效），`duplicate_threshold` 保留为旧名，
+  新增 `cadence_threshold`；驻留时 `FRAMEGEN_VPY` 不再发送这三个阈值，直接调用插件且传了
+  >0 的值会在日志里 warning 一次。非驻留时阈值生效，`log=1` 下打印内建检测一行。
+  原生滤镜 bridge（`pk_abi.h` 的 desc 字段）本次不动，仍是旧语义。
 
 ### 2.4 模板（显式调用）
 
@@ -92,5 +96,7 @@ out = core.std.GPUDownload(out) if Resident == 1 else out
   也只生成 2 张插值帧，不会超过 8 个输出面。
 - 节奏检测每帧最多新测 1 条边界（缓存），但窗口请求 6 帧（明文+导出各一次），
   在 10 GB 卡上未见显存问题；4K 大倍率仍需实测。
-- 插件内建 `duplicate_threshold`（CPU/非驻留路径）保留未删。
+- 插件内建 `duplicate_threshold`（CPU/非驻留路径）保留未删；一拍二/三在非驻留由
+  `cadence_threshold` 接管，CPU 路径已按同一 `p = ⌊j/k⌋` 公式实现（`fg_filter.cpp`）。
+- 原生滤镜 bridge ABI 未改。
 - mpv 播放链路不删帧：去重仍不可能改变输出帧数，这一点与 `DEDUP` 的离线删帧区分开。

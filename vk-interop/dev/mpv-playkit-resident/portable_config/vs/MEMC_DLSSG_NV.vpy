@@ -58,7 +58,7 @@ clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
 out = k7f.FRAMEGEN_VPY(
 	clip, __file__, engine="vdlssg", fps_in=container_fps,
 	user_data=globals().get("user_data"),
-	multi=Multi, resident=Resident, scene=Scene, duplicate=0 if Resident else Dup,
+	multi=Multi, resident=Resident, scene=Scene, duplicate=0, cadence=Dup,
 	preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
 	sr=Sr, sr_order=Sr_Order, stats=Stats,
 	stack=bool(Resident),

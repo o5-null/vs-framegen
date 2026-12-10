@@ -95,21 +95,21 @@ VSFrame* makeHold(const VSAPI* vsapi, VSCore* frameCtxCore, const FilterData* da
 
 // Fetches the frames one generated slot needs: the pair, the look-ahead frame when the engine asks
 // for one, and the motion fields. On failure the pair is already released and the error is set.
-bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameContext* frameCtx,
-               PairFrames& pair) {
-  pair.a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
+bool fetchPairAt(const VSAPI* vsapi, const FilterData* data, int prevIdx, int curIdx,
+                 VSFrameContext* frameCtx, PairFrames& pair) {
+  pair.a = vsapi->getFrameFilter(prevIdx, data->node, frameCtx);
   if (!pair.a) {
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
     return false;
   }
-  pair.b = vsapi->getFrameFilter(srcA + 1, data->node, frameCtx);
+  pair.b = vsapi->getFrameFilter(curIdx, data->node, frameCtx);
   if (!pair.b) {
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the next source frame");
     return false;
   }
-  if (kFeedAhead && srcA + 2 < data->numFrames) {
-    pair.c = vsapi->getFrameFilter(srcA + 2, data->node, frameCtx);
+  if (kFeedAhead && curIdx + 1 < data->numFrames) {
+    pair.c = vsapi->getFrameFilter(curIdx + 1, data->node, frameCtx);
     if (!pair.c) {
       releasePair(vsapi, pair);
       fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the second next source frame");
@@ -119,8 +119,8 @@ bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameCont
   if (data->mvNode) {
     // The motion field belongs to the frame it describes, so it follows the fed pair, not a/b.
     const int mvOff = kFeedAhead ? 1 : 0;
-    pair.mvA = vsapi->getFrameFilter(srcA + mvOff, data->mvNode, frameCtx);
-    pair.mvB = vsapi->getFrameFilter(srcA + 1 + mvOff, data->mvNode, frameCtx);
+    pair.mvA = vsapi->getFrameFilter(prevIdx + mvOff, data->mvNode, frameCtx);
+    pair.mvB = vsapi->getFrameFilter(curIdx + mvOff, data->mvNode, frameCtx);
     if (!pair.mvA || !pair.mvB) {
       releasePair(vsapi, pair);
       fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the motion frame");
@@ -128,6 +128,11 @@ bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameCont
     }
   }
   return true;
+}
+
+bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameContext* frameCtx,
+               PairFrames& pair) {
+  return fetchPairAt(vsapi, data, srcA, srcA + 1, frameCtx, pair);
 }
 
 

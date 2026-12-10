@@ -202,7 +202,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   // GPUDownload, which is exactly the CPU path's contract.
   const char* const cpuArgs =
       "clip:vnode;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
-      "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
+      "scene_threshold:float:opt;duplicate_threshold:float:opt;cadence_threshold:float:opt;"
+      "camera:int:opt;"
       "log:int:opt;force8bit:int:opt;preset:data:opt;"
       "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;";
   const char* const cpuReturn = "clip:vnode;";
@@ -225,7 +226,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
     vspapi->registerFunction(
         "FrameGen",
         "clip:vnode:all;multi:int:opt;mv:vnode:opt;proxy_dir:data:opt;gpu:int:opt;"
-        "scene_threshold:float:opt;duplicate_threshold:float:opt;camera:int:opt;"
+        "scene_threshold:float:opt;duplicate_threshold:float:opt;cadence_threshold:float:opt;"
+        "camera:int:opt;"
         "log:int:opt;force8bit:int:opt;preset:data:opt;"
         "mode:int:opt;sr:data:opt;sr_order:int:opt;resident:int:opt;",
         "clip:vnode:all;", frameGenCreate, nullptr, plugin);

@@ -32,6 +32,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <map>
+#include <mutex>
 #include <string>
 
 // The one backend this DLL was built with; same four calls whichever engine it is. The header it
@@ -77,6 +79,11 @@ struct FilterData {
   // The scale is [0,1] luma units, so 1.0 is the top of the range and means "every pair is a
   // duplicate": the test is then answered without measuring anything. 0 disables the test.
   double duplicateThreshold = 0.005;
+  // 一拍二 / 一拍三（非驻留路径）：blockMax 低于它就判为同一组；>0 时启用组调度，
+  // 同时 duplicateThreshold 不再用于整组复制。边界结果按对缓存，顺序取帧时每帧只新测一条。
+  double cadenceThreshold = 0.0;
+  std::mutex cadenceLock;
+  std::map<int, bool> cadenceRepeat;
   bool log = false;
   int numFrames = 0;
   // Output frames per source frame: 2 = one interpolated frame per pair, up to 6 = five. Every

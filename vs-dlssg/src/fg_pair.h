@@ -40,6 +40,8 @@ VSFrame* makeSourceFrame(const VSAPI* vsapi, VSCore* core, const FilterData* dat
                          const VSFrame* a, VSFrameContext* frameCtx);
 VSFrame* makeHold(const VSAPI* vsapi, VSCore* frameCtxCore, const FilterData* data,
                   const VSFrame* src, int slot, VSFrameContext* frameCtx, const char* what);
+bool fetchPairAt(const VSAPI* vsapi, const FilterData* data, int prevIdx, int curIdx,
+                 VSFrameContext* frameCtx, PairFrames& pair);
 bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameContext* frameCtx,
                PairFrames& pair);
 PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const VSFrame* a,
