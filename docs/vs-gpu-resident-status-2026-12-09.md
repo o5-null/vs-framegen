@@ -59,8 +59,10 @@
   0.5–1.1 ms 打包/拆分；只有上下游都在显存里才划算）。
 - 分发：`bin/vsaji.dll` 为 GPU 构建（`Version()["gpu"]==1`），`aji_gpu.cubin` 必须与 DLL 同层，
   `scripts/pack.ps1:59-60` 已自动带上。
-- 未覆盖：双卡 `device=` 指错、老驱动/WSL 缺 `exportHandleType` 的文案、`vf_vapoursynth` 边界仍
+- 未覆盖：老驱动/WSL 缺 `exportHandleType` 的文案、`vf_vapoursynth` 边界仍
   每帧下载、48 个导入上限与 seek/倒放下的导入复用稳定性。
+  （双卡 `device=` 指错已处理：驻留链上传前按 mpv VO 卡的 UUID/LUID 钉 Vulkan，
+  见 `mpv-playkit/docs/DECISIONS.md` 第 47 条。）
 
 ### 部署副本
 
