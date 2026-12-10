@@ -85,8 +85,9 @@ out = core.std.GPUDownload(out) if Resident == 1 else out
 
 ## 5. 已知限制 / 后续
 
-- `vdlssg` 的节奏（跨组插值）尚未接入：现在会忽略 `_CadenceStart/_CadenceRun`，按逐对插值。
-  接入点同 vvfg，但它的 `residentRun` 走 pass1/pass2 两步。
+- `vdlssg` 已按同一公式接入：`residentRun` 的 pass1 用组首 `g` 播种、pass2 用 `g+k` 与
+  `multiFrameIndex = p`；本机独立 NGX 测试 `CreateDlssgFeature` 失败（0xbad00002），
+  只做了编译验证，需在 playkit 包里跑一遍确认。
 - 引擎的 `FrameMultiplier` 只跟 `multi` 走（`multi ≤ 8`），与一拍几无关；一拍三 + multi=3
   也只生成 2 张插值帧，不会超过 8 个输出面。
 - 节奏检测每帧最多新测 1 条边界（缓存），但窗口请求 6 帧（明文+导出各一次），

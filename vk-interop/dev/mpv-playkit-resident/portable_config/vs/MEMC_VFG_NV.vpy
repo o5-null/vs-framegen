@@ -37,7 +37,7 @@ Debug = False
 ## 整数，>0 时先把源预缩到这个高度再补帧
 ## <True|False> 每帧向 stderr 打一行 evaluate 耗时
 ## <True|False> 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
-## <True|False> 在帧右上角叠加调试文字：SRC/GEN + CUT/DUP（调试专用，约 +1 ms/帧）
+## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD + CUT/DUP（调试专用，约 +1 ms/帧）
 
 #### OSD 参数通道 ####
 # 前端脚本用 vf set 的 user-data 子参数传值，例如
@@ -46,7 +46,7 @@ Debug = False
 
 clip = core.std.GPUUpload(video_in) if Resident else video_in
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
-clip = k7f.GPU_SCENE(clip, scene=Scene, script_file=__file__) if Resident else clip
+clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__) if Resident else clip
 # 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
 clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
 
@@ -58,7 +58,7 @@ out = k7f.FRAMEGEN_VPY(
 	stats=Stats, stack=bool(Resident),
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
-# 调试叠加：右上角显示 SRC/GEN + CUT/DUP；GPU 帧直接画，不打断驻留
+# 调试叠加：右上角显示 SRC/GEN/HOLD + CUT/DUP；GPU 帧直接画，不打断驻留
 out = k7f.VPY_DEBUG_OVERLAY(out) if Debug else out
 
 out.set_output()

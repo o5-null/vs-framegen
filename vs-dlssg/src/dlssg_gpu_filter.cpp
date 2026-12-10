@@ -104,16 +104,16 @@ const VSFrame* fetchExportable(Stage& stage, const VSNode* node, int n, VSFrameC
 // Fetches the frames one generated slot needs with export permission: the pair, and the motion
 // fields when the clip has a motion node. Everything fetched here is imported by the kernels, so it
 // all has to be exportable; on failure the pair is already released and the error is set.
-bool fetchPairForExport(Stage& stage, const FilterData* data, int srcA, VSFrameContext* frameCtx,
-                        PairFrames& pair) {
+bool fetchPairForExport(Stage& stage, const FilterData* data, int prevIdx, int curIdx,
+                        VSFrameContext* frameCtx, PairFrames& pair) {
   const VSAPI* vsapi = stage.vsapi;
   char msg[512] = {};
-  pair.a = fetchExportable(stage, data->node, srcA, frameCtx, "source", msg, sizeof msg);
+  pair.a = fetchExportable(stage, data->node, prevIdx, frameCtx, "source", msg, sizeof msg);
   if (!pair.a) {
     fgFrameError(vsapi, frameCtx, msg);
     return false;
   }
-  pair.b = fetchExportable(stage, data->node, srcA + 1, frameCtx, "source", msg, sizeof msg);
+  pair.b = fetchExportable(stage, data->node, curIdx, frameCtx, "source", msg, sizeof msg);
   if (!pair.b) {
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, msg);
@@ -121,13 +121,13 @@ bool fetchPairForExport(Stage& stage, const FilterData* data, int srcA, VSFrameC
   }
   if (data->mvNode) {
     // The field belongs to the frame it describes; both passes need the one of their own frame.
-    pair.mvA = fetchExportable(stage, data->mvNode, srcA, frameCtx, "motion", msg, sizeof msg);
+    pair.mvA = fetchExportable(stage, data->mvNode, prevIdx, frameCtx, "motion", msg, sizeof msg);
     if (!pair.mvA) {
       releasePair(vsapi, pair);
       fgFrameError(vsapi, frameCtx, msg);
       return false;
     }
-    pair.mvB = fetchExportable(stage, data->mvNode, srcA + 1, frameCtx, "motion", msg, sizeof msg);
+    pair.mvB = fetchExportable(stage, data->mvNode, curIdx, frameCtx, "motion", msg, sizeof msg);
     if (!pair.mvB) {
       releasePair(vsapi, pair);
       fgFrameError(vsapi, frameCtx, msg);
@@ -147,24 +147,29 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const int srcA = n / mult;
   const int slot = n % mult;
 
+  const int last = data->numFrames > 0 ? data->numFrames - 1 : -1;
+  constexpr int kSpan = 2;
+
   if (activationReason == arInitial) {
-    vsapi->requestFrameFilter(srcA, data->node, frameCtx);
-    if (slot != 0 && (data->numFrames < 0 || srcA + 1 < data->numFrames))
-      vsapi->requestFrameFilter(srcA + 1, data->node, frameCtx);
-    // The motion clip matches the source frame for frame: pass 1 needs the field of prev, pass 2 the
-    // field of cur. Both are requested up front so the producer can run once.
-    if (data->mvNode && slot != 0) {
-      vsapi->requestFrameFilter(srcA, data->mvNode, frameCtx);
-      if (data->numFrames < 0 || srcA + 1 < data->numFrames)
-        vsapi->requestFrameFilter(srcA + 1, data->mvNode, frameCtx);
+    if (mult == 1) {
+      vsapi->requestFrameFilter(srcA, data->node, frameCtx);
+      return nullptr;
+    }
+    // A cadence group needs the group head and the frame after it; request the plain and the
+    // exportable copy of the window, plus the matching motion frames when the clip has them.
+    for (int i = srcA - kSpan; i <= srcA + kSpan + 1; ++i) {
+      if (i < 0) continue;
+      if (last >= 0 && i > last) continue;
+      vsapi->requestFrameFilter(i, data->node, frameCtx);  // plain: properties / group head
+      vsapi->requestFrameFilter(i, data->node, frameCtx);  // exportable: engine pair
+      if (data->mvNode) vsapi->requestFrameFilter(i, data->mvNode, frameCtx);
     }
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
 
-  // Slot 0 is the source frame itself with a new property map: nothing goes to the engine, and its
-  // planes are shared.
-  if (slot == 0) {
+  // mult=1 is "no interpolation": every frame is itself.
+  if (mult == 1) {
     const VSFrame* a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
     if (!a) {
       fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
@@ -193,23 +198,70 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   std::snprintf(pairArgs, sizeof(pairArgs), "{\"n\":%d,\"slot\":%d,\"mult\":%d}", n, slot, mult);
   const vtrace::Span pairSpan("dlssg", "pair", pairArgs);
 
+  // Cadence: the group's k source frames share `multi` positions, each held k times. The group is
+  // interpolated from its head g to the next distinct frame g+k, so a frame inside the group that is
+  // not its head is an interpolated slot even at slot 0.
+  const VSFrame* plainA = vsapi->getFrameFilter(srcA, data->node, frameCtx);
+  if (!plainA) {
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
+    return nullptr;
+  }
+  int64_t groupStart = srcA;
+  int64_t run = 1;
+  const bool haveCadence = fg::framePropInt(vsapi, plainA, "_CadenceStart", groupStart) &&
+                           fg::framePropInt(vsapi, plainA, "_CadenceRun", run);
+  if (haveCadence) {
+    if (groupStart < 0 || groupStart > srcA) groupStart = srcA;
+    if (run < 1) run = 1;
+    if (run > kSpan + 1) run = kSpan + 1;
+    if (last >= 0 && groupStart + run > last) run = 1;
+    if (run > 1 && groupStart + run > srcA + kSpan + 1) run = 1;
+  } else {
+    groupStart = srcA;
+    run = 1;
+  }
+  const int64_t j = int64_t(n) - groupStart * mult;
+  const int pos = int(j / run);
+  if (pos == 0) {
+    VSFrame* out = repeatSource(vsapi, core, data, plainA, frameCtx);
+    vsapi->freeFrame(plainA);
+    return out;
+  }
+
   // The tail: no frame after this one, so the source frame is held.
-  if (!(data->numFrames < 0 || srcA + 1 < data->numFrames)) {
-    const VSFrame* a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
-    if (!a) {
-      fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
-      return nullptr;
-    }
+  if (run <= 1 && !(data->numFrames < 0 || srcA + 1 < data->numFrames)) {
     resetHistoryOnHold(data);
-    VSFrame* held = holdSource(vsapi, core, data, a, slot, frameCtx);
-    vsapi->freeFrame(a);
+    VSFrame* held = holdSource(vsapi, core, data, plainA, slot, frameCtx);
+    vsapi->freeFrame(plainA);
     if (!held) return nullptr;
     fg::markFrame(held, vsapi, 1, fg::FB_TAIL, 0, slot);
     return held;
   }
 
+  // A cut at the end of the group must not be interpolated across: hold the group head instead.
+  bool cutEnd = false;
+  if (run > 1) {
+    const VSFrame* endFrame = plainA;
+    bool ownEnd = false;
+    if (groupStart + run - 1 != srcA) {
+      endFrame = vsapi->getFrameFilter(int(groupStart + run - 1), data->node, frameCtx);
+      ownEnd = true;
+    }
+    if (!endFrame) {
+      vsapi->freeFrame(plainA);
+      fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the group end frame");
+      return nullptr;
+    }
+    int64_t cut = 0;
+    cutEnd = fg::framePropInt(vsapi, endFrame, "_SceneChangeNext", cut) && cut != 0;
+    if (ownEnd) vsapi->freeFrame(endFrame);
+  }
+  vsapi->freeFrame(plainA);
+
+  const int pairA = int(run > 1 ? groupStart : srcA);
+  const int pairB = int(run > 1 ? groupStart + run : srcA + 1);
   PairFrames pair;
-  if (!fetchPairForExport(*s, data, srcA, frameCtx, pair)) return nullptr;
+  if (!fetchPairForExport(*s, data, pairA, pairB, frameCtx, pair)) return nullptr;
 
   // The colour encoding is a frame property and may change mid-stream.
   const fg::ColorFormat format = fg::applySourceColor(vsapi, pair.a, data->format);
@@ -232,14 +284,15 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   }
 
   // Cut flags from an outside detector (k7's GPU_SCENE stage) own the cut decision; the device
-  // measurement only runs when neither side supplied them.
+  // measurement only runs when neither side supplied them. A cadence stage makes the pair a group
+  // span, so the built-in duplicate measurement is skipped entirely.
   int64_t probe = 0;
   const bool haveExternal =
       fg::framePropInt(vsapi, pair.a, "_SceneChangeNext", probe) ||
       fg::framePropInt(vsapi, pair.b, "_SceneChangePrev", probe);
   fg::SceneMeasure measure;
   const bool needsMeasure =
-      !haveExternal && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
+      !haveCadence && !haveExternal && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
   if (needsMeasure && !measurePair(*s, prev, cur, format, measure, error)) {
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -248,8 +301,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   // The decision order and thresholds are fg_pair's, with the measurement coming from the device.
   const PairDecision decision =
-      decidePairFromMeasure(vsapi, data, pair.a, pair.b, s->width, s->height,
-                            needsMeasure ? &measure : nullptr, core);
+      haveCadence ? PairDecision{}
+                  : decidePairFromMeasure(vsapi, data, pair.a, pair.b, s->width, s->height,
+                                          needsMeasure ? &measure : nullptr, core);
 
   auto hold = [&](int fallback, const char* what) -> VSFrame* {
     VSFrame* out = s->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height,
@@ -280,7 +334,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return out;
   }
 
-  if (decision.sceneCut || decision.duplicate) {
+  if (cutEnd || decision.sceneCut || decision.duplicate) {
     if (vtrace::enabled()) {
       char args[176];
       std::snprintf(args, sizeof(args),
@@ -290,7 +344,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       vtrace::instant("dlssg", decision.sceneCut ? "cut" : "duplicate", args);
     }
     resetHistoryOnHold(data);
-    VSFrame* out = hold(decision.sceneCut ? fg::FB_SCENE_CUT : fg::FB_NONE, "held");
+    VSFrame* out = hold(cutEnd || decision.sceneCut ? fg::FB_SCENE_CUT : fg::FB_NONE, "held");
     releasePair(vsapi, pair);
     return out;
   }
@@ -340,7 +394,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   pass2.copyColor = true;
   pass2.copyMotion = sendMotion;
   pass2.multiFrameCount = uint32_t(mult - 1);
-  pass2.multiFrameIndex = uint32_t(slot);
+  pass2.multiFrameIndex = uint32_t(haveCadence ? pos : slot);
   pass2.cudaValue = cudaValue;
   if (!s->session->residentRun(pass2, result, signal2, error)) {
     releasePair(vsapi, pair);

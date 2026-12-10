@@ -152,5 +152,5 @@
 - 口径：与插件内建 HOG/blockMax 同一个核与同一份归约；vvfg 旧插件与新插件在合成源上
   10/10 帧字节相同。一拍二合成源上组 `[V,V]` 的 4 个输出由 V 逐步过渡到 H
   （8,224,224 → 54,101,197 → 77,71,149 → 86,43,111）。
-- 限制：`k*multi > 8` 时退回逐对插值（引擎只有 8 个输出面）；`vdlssg` 暂未接节奏；
-  CPU/非驻留路径仍用插件内建 `scene_threshold` / `duplicate_threshold`。
+- 限制：`p = ⌊j/k⌋` 的公式 vvfg / vdlssg 共用；CPU/非驻留路径仍用插件内建
+  `scene_threshold` / `duplicate_threshold`。
