@@ -1,5 +1,8 @@
 ﻿#include "vsgpu_cu.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace vsgpu {
 
 bool Cu::load() {
@@ -37,6 +40,9 @@ bool Cu::load() {
   ok &= sym(waitExternalSemaphoresAsync, "cuWaitExternalSemaphoresAsync");
   ok &= sym(memcpy2DAsync, "cuMemcpy2DAsync_v2", "cuMemcpy2DAsync");
   ok &= sym(moduleLoad, "cuModuleLoad");
+  ok &= sym(moduleUnload, "cuModuleUnload");
+  // 只用于诊断打点，缺了不影响功能，所以不进 ok。
+  sym(memGetInfo, "cuMemGetInfo_v2", "cuMemGetInfo");
   ok &= sym(moduleGetFunction, "cuModuleGetFunction");
   ok &= sym(launchKernel, "cuLaunchKernel");
   ok &= sym(getErrorName, "cuGetErrorName");
@@ -83,7 +89,15 @@ bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std
 }
 
 void Imports::clear(Cu& cu) {
-  for (auto& kv : map) cu.destroyExternalMemory(kv.second.mem);
+  for (auto& kv : map) {
+    /* cuda.h 对 cuExternalMemoryGetMappedBuffer 写得很清楚："The returned pointer devPtr must be
+       freed using ::cuMemFree."。只销毁外部内存对象不够：映射出来的 devPtr 是上下文里的一笔
+       分配，它钉住整块外部内存（VS 的分配器块是 128 MiB）。不 cuMemFree 的表现是：VS 那边
+       vkFreeMemory 执行了、显存却不回来，每个 seek 精确漏一块 128 MiB，直到 CUDA 上下文销毁
+       （VSFG_KEEP=0）才一次性还回来。 */
+    if (kv.second.ptr && cu.memFree) cu.memFree(kv.second.ptr);
+    cu.destroyExternalMemory(kv.second.mem);
+  }
   map.clear();
 }
 
@@ -152,8 +166,12 @@ bool Kernels::load(Cu& cu, const std::wstring& cubinPath, std::string& error) {
 }
 
 void Kernels::unload(Cu& cu) {
-  // cuModuleUnload 未绑定：进程退出时由驱动回收，这里不主动卸载。
-  (void)cu;
+  // cubin 是逐个 filter 实例加载的（mpv 每次 seek 重建整条链），而模块内存归 CUDA
+  // 上下文所有：只要上下文被跨代复用（VSFG_KEEP 默认开），不卸载就是每步一行泄漏。
+  if (module && cu.moduleUnload) {
+    if (cu.moduleUnload(module) != CUDA_SUCCESS && std::getenv("VFG_MEM_TRACE"))
+      std::fprintf(stderr, "[vvfg] cuModuleUnload failed\n");
+  }
   module = nullptr;
   yuvToRgb = nullptr;
   rgbToYuv = nullptr;

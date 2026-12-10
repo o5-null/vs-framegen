@@ -528,17 +528,21 @@ static void pf_release_teardown(struct VsxInstance *ins, const VSAPI *vsapi)
             ins->get_sem_value(ins->vkdev, ins->done_sem_vk, &cur);
     }
 
-    /* 宿主从没取走的帧（seq > 最近一次 pop）：它永远不会 signal，producer 对也永远
-     * 不会推进，而 freeFrame 会在 VSPlaneData 析构里按 UINT64_MAX 等这个对——不补
-     * 一条 host signal 就是挂死（实测第 5 次重建停住）。这些帧没有任何外来读取，
-     * 补 signal 是诚实的。宿主取过的帧不补：它的 signal 可能还在队列里，撞值。
-     * 依据：vkSignalSemaphore 不允许在还有队列 signal 在飞时从宿主 signal；从没被
-     * pop 的 seq 根本不存在对应的提交。 */
+    /* 宿主要么从没取走这一帧（seq > 最近一次 pop），要么取走了却在 500 ms 里没确认
+     * （它的 done 提交丢了或永远不来）：两种情况的 producer 对都不会推进，而 freeFrame
+     * 会在 VSPlaneData 析构里按 UINT64_MAX 等这个对——不补一条 host signal 就是挂死
+     * （实测「take frame seq=N not confirmed → reclaiming」之后 mpv 永久冻结）。
+     * 安全前提：本函数只有 vsxFree（core 销毁）一个调用点，而 interop 宿主在那个点
+     * 之前已经 vkDeviceWaitIdle，队列里不可能还有本代的 done 提交在飞，所以补 signal
+     * 不会撞值；vkSignalSemaphore 的「不得与在飞队列 signal 撞值」由此成立。
+     * VSX_NO_RECLAIM_SIGNAL=1 保留旧行为，供 A/B 与排查用。 */
     uint64_t signal_to = 0;
-    for (int i = 0; i < n; i++) {
-        int done = !pubs[i] || (query_ok && cur >= seqs[i]) || reached;
-        if (!done && seqs[i] > last_popped && seqs[i] > signal_to)
-            signal_to = seqs[i];
+    if (!vsx_env_on("VSX_NO_RECLAIM_SIGNAL")) {
+        for (int i = 0; i < n; i++) {
+            int done = !pubs[i] || (query_ok && cur >= seqs[i]) || reached;
+            if (!done && seqs[i] > signal_to)
+                signal_to = seqs[i];
+        }
     }
     uint64_t cur_before = cur;
     int signalled = 0;
@@ -554,10 +558,11 @@ static void pf_release_teardown(struct VsxInstance *ins, const VSAPI *vsapi)
         }
     }
     if (signalled)
-        fprintf(stderr, "[vsx] WARN: vsxFree: take frame seq=%llu never taken by host "
-                "(done counter=%llu), host-signalled and reclaiming during core "
-                "teardown\n",
-                (unsigned long long)signal_to, (unsigned long long)cur_before);
+        fprintf(stderr, "[vsx] WARN: vsxFree: take frame seq=%llu unconfirmed "
+                "(done counter=%llu, host_taken=%d), host-signalled and reclaiming during "
+                "core teardown\n",
+                (unsigned long long)signal_to, (unsigned long long)cur_before,
+                signal_to <= last_popped);
 
     int freed = 0, unconfirmed = 0;
     for (int i = 0; i < n; i++) {

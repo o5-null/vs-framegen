@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -46,6 +47,17 @@ float chromaOutIn8(const fg::YuvQuant& quant) {
 
 std::string cudaError(const vsgpu::Cu& cu, CUresult rc) {
   return cu.err(rc);
+}
+
+// 诊断打点（VFG_MEM_TRACE=1）：在 stage 生命周期的边界报空闲显存。
+// 会话的 CUDA 上下文跨代复用，所以「destroy 后的空闲」比「上一代 create 后的空闲」低，
+// 就说明有东西留在上下文里；这一对数字能直接把泄漏定位到某一侧。
+void memTrace(const char* what, const vsgpu::Cu& cu) {
+  if (!std::getenv("VFG_MEM_TRACE") || !cu.memGetInfo) return;
+  size_t freeBytes = 0, totalBytes = 0;
+  if (cu.memGetInfo(&freeBytes, &totalBytes) != CUDA_SUCCESS) return;
+  std::fprintf(stderr, "[vvfg] %s: free %.1f of %.1f MiB\n", what,
+               double(freeBytes) / 1048576.0, double(totalBytes) / 1048576.0);
 }
 
 }  // namespace
@@ -241,6 +253,7 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
     return fail("cuMemAlloc(measure) failed");
   stage->reservation = stage->vk->reserveGPUMemory(core, 0, msg, sizeof msg);
   if (!stage->reservation) return fail(msg[0] ? msg : "reserveGPUMemory failed");
+  memTrace("createStage done", stage->cu);
   return stage.release();
 }
 
@@ -251,6 +264,10 @@ void destroyStage(Stage* stage, VSCore* core) {
   // valid here; bind it before touching anything CUDA owns. A stage that failed before it had a
   // context has nothing CUDA but the loader.
   if (stage->ctx) stage->cu.ctxSetCurrent(stage->ctx);
+  memTrace("destroyStage enter", stage->cu);
+  // cuMemFree 要求映射上没有在飞访问：帧路径只靠外部信号量做 GPU 侧同步，主机侧从不同步，
+  // 所以在归还映射（clear 里的 cuMemFree）之前先把这条流排空。teardown 点等一次没有代价。
+  if (stage->stream) stage->cu.streamSynchronize(stage->stream);
   stage->imports.clear(stage->cu);
   if (stage->reservation) {
     stage->vk->updateGPUMemoryReservation(stage->reservation, 0);
@@ -261,6 +278,7 @@ void destroyStage(Stage* stage, VSCore* core) {
   if (stage->timeline) stage->vk->freeGPUTimeline(stage->timeline);
   if (stage->measure) stage->cu.memFree(stage->measure);
   stage->kernels.unload(stage->cu);
+  memTrace("destroyStage done", stage->cu);
   delete stage;
 }
 

@@ -47,7 +47,10 @@ struct Cu {
                                           CUstream) = nullptr;
   CUresult (*memcpy2DAsync)(const CUDA_MEMCPY2D*, CUstream) = nullptr;
   CUresult (*moduleLoad)(CUmodule*, const char*) = nullptr;
+  CUresult (*moduleUnload)(CUmodule) = nullptr;
   CUresult (*moduleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
+  // 空闲/总显存，只为诊断打点（VFG_MEM_TRACE），不在功能路径上。
+  CUresult (*memGetInfo)(size_t*, size_t*) = nullptr;
   CUresult (*launchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
                            unsigned, CUstream, void**, void**) = nullptr;
   CUresult (*getErrorName)(CUresult, const char**) = nullptr;

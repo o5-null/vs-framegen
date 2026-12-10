@@ -174,6 +174,12 @@ $SyncFiles = @{
         @{ Src = 'vs-build82\libvapoursynthfilters.dll';    Dst = 'libvapoursynthfilters.dll' }
         @{ Src = 'vs-build82\libvapoursynthfilters_avx2.dll'; Dst = 'libvapoursynthfilters_avx2.dll' }
         @{ Src = 'vs-build82\libvapoursynthfilters_zn4.dll'; Dst = 'libvapoursynthfilters_zn4.dll' }
+        # 包是走 Python 模块载入 VS 核心的（vapoursynth.pyd -> 同目录的 libvapoursynth.dll），
+        # 只同步包根目录会让测试继续用旧核心，所以 site-packages 下的副本一起同步。
+        @{ Src = 'vs-build82\libvapoursynth.dll';           Dst = 'Lib\site-packages\vapoursynth\libvapoursynth.dll' }
+        @{ Src = 'vs-build82\libvapoursynthfilters.dll';    Dst = 'Lib\site-packages\vapoursynth\libvapoursynthfilters.dll' }
+        @{ Src = 'vs-build82\libvapoursynthfilters_avx2.dll'; Dst = 'Lib\site-packages\vapoursynth\libvapoursynthfilters_avx2.dll' }
+        @{ Src = 'vs-build82\libvapoursynthfilters_zn4.dll'; Dst = 'Lib\site-packages\vapoursynth\libvapoursynthfilters_zn4.dll' }
     )
 }
 

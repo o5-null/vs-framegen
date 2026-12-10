@@ -393,8 +393,14 @@ void destroyStage(Stage* stage, VSCore* core) {
   (void)core;
   if (!stage) return;
   if (stage->ctx) stage->cu.ctxSetCurrent(stage->ctx);
+  // 同 vfg_gpu.cpp：imports.clear() 里的 cuMemFree 要求映射上没有在飞访问，先排空这条流。
+  if (stage->stream) stage->cu.streamSynchronize(stage->stream);
   if (stage->fenceSem) stage->cu.destroyExternalSemaphore(stage->fenceSem);
   for (int i = 0; i < kResidentCount; ++i) {
+    // 同 Imports::clear：cuExternalMemoryGetMappedBuffer 的返回指针必须自己 cuMemFree，
+    // 否则这块外部内存被上下文钉住，宿主 vkFreeMemory 之后显存也不回来。
+    if (stage->resident[i] && stage->cu.memFree) stage->cu.memFree(stage->resident[i]);
+    stage->resident[i] = 0;
     if (stage->residentMem[i]) stage->cu.destroyExternalMemory(stage->residentMem[i]);
   }
   stage->imports.clear(stage->cu);
