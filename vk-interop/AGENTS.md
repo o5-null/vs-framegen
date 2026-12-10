@@ -111,6 +111,14 @@ grep 不到时改查 `docs/cuda-extres-interop.html`、`docs/vkspec.html`。
     `vf_vsgpu.c` 的 `swfmt_from_imgfmt()`。
 17. **slot 等待分两遍**：先找从未用过的 slot 直接返回，再进入等待。VO 首次初始化 swapchain
     可能要 2 s 以上，单遍顺序等待会让第一帧就白等。
+18. **GPU 输出帧必须带输入帧的色彩元数据**（2026-12-10）：`vsxexport` 只搬平面，色彩全靠
+    `vf_vapoursynth_gpu.c` 的 `setup_image()`；那里写死的 BT.709/SDR 是占位，必须由
+    `vf_vapoursynth.c` 的 `vs_frame_done()` 用当帧输入参数覆盖（color / repr / chroma_location /
+    light / `*_orig`）。否则 HDR 源被当 SDR 渲染，`target-colorspace-hint=auto` 也永远走不到 HDR 直通。
+19. **DV 帧要把 dovi 元数据一起搬**（同上）：`repr.sys = PL_COLOR_SYSTEM_DOLBYVISION`（ICtCp）
+    而 `repr.dovi == NULL` 时 libplacebo 会崩（0xC0000005）。做法是滤镜里 `av_buffer_ref`
+    持一份 `mpi->dovi`，输出帧挂 `gimg->dovi` 并把 `params.repr.dovi` 指到它的 `data`；
+    `repr.dovi` 是指针，不能像其它字段那样直接按值复制。
 
 ## 4. 验证纪律
 
