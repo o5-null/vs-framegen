@@ -6,7 +6,7 @@
 直接在帧右上角显示：
 
 - 当前帧是原始帧、真正插出来的帧、hold，还是旧内建去重的复制帧；
-- 切镜状态 `CUT0/1`；
+- 切镜累计 `CUT{n}`（`n` 是上次 seek 后切镜点数量）；
 - 节奏组长度 `RUN1/2/3`（`1` 不在组内，`2/3` 一拍二 / 一拍三）。
 
 去重已经全部并入节奏组，不再作为独立阶段；`DUP` 只是旧内建去重路径的帧类型。
@@ -16,23 +16,29 @@
 `k7sfunc/src/k7sfunc/mod_vpy.py` 新增公开函数：
 
 ```python
-VPY_DEBUG_OVERLAY(input, *, scale=None, alignment=9)
+VPY_DEBUG_OVERLAY(input, *, scale=None, alignment=9, colors=None, gpu=None)
 ```
 
 `MEMC_VFG_NV.vpy` / `MEMC_DLSSG_NV.vpy` 里新增开关，默认关闭：
 
 ```python
 Debug = False
+DebugColors = None
 ...
 out = core.std.GPUDownload(out) if Resident == 1 else out
-out = k7f.VPY_DEBUG_OVERLAY(out) if Debug else out
+out = k7f.VPY_DEBUG_OVERLAY(
+    out, colors=DebugColors, gpu=bool(Resident == 2),
+) if Debug else out
 out.set_output()
 ```
 
 调试时把 `Debug` 改 `True`。放在链尾回读之后：
 
 - `Resident=1`：已经是 CPU 帧，叠加不会重复上传；
-- `Resident=2`：仍是 GPU 帧，`text.Text` 直接画，不触发 `GPUDownload`。
+- `Resident=2`：仍是 GPU 帧，直接画，不触发 `GPUDownload`。
+
+当前 resident `MEMC_VFG_NV.vpy` 已被改成调试叠加**常开**（没有 `Debug` 这一行），
+本会话保留了这个改动；不需要时把调用改回 `if Debug else out` 或注释掉。
 
 ## 标签
 

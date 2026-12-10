@@ -25,7 +25,7 @@ Gpu = None
 Pre_H = 0
 Log = False
 Stats = False
-Debug = False
+DebugColors = None
 ## 整数 2..8：输出倍数。插件用单个 CUDA context 连续出帧（模型只加载一份），
 ##   vfg 模型本身能连续内插，不需要"只填中点"；越界会被钳回 2..8
 ## 整数 0..2：模型档位，0 低 / 1 中（默认）/ 2 高。medium 已接近 high 的画质，
@@ -37,7 +37,8 @@ Debug = False
 ## 整数，>0 时先把源预缩到这个高度再补帧
 ## <True|False> 每帧向 stderr 打一行 evaluate 耗时
 ## <True|False> 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
-## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT/RUN（调试专用，约 +1 ms/帧）
+## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT 累计/RUN1/2/3（背景色可配，调试专用，1080p GPU 约 +4 ms/帧）
+## <dict|None> 调试叠加背景色：键 default/cut/run1/run2/run3，值 (R,G,B) 0..255；None 用内置颜色
 
 #### OSD 参数通道 ####
 # 前端脚本用 vf set 的 user-data 子参数传值，例如
@@ -59,6 +60,6 @@ out = k7f.FRAMEGEN_VPY(
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
 # 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
-out = k7f.VPY_DEBUG_OVERLAY(out) if Debug else out
+out = k7f.VPY_DEBUG_OVERLAY(out, colors=DebugColors, gpu=bool(Resident == 2))
 
 out.set_output()

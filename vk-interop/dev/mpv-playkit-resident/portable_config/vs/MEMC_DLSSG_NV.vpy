@@ -25,6 +25,7 @@ Preset = "a"
 Log = False
 Stats = False
 Debug = False
+DebugColors = None
 ## <1|2|3|4|5|6> 整数，帧率倍数；每对相邻源帧插 Multi-1 张
 ##   1 = 只超分不插帧，必须同时给 Sr（超分目标）
 ## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
@@ -42,14 +43,19 @@ Debug = False
 ##   代价：插件会在装载代理前改写引擎包里的 <proxy_dir>\dlssg_sm86.ini，跑过 c 之后包里就停在 C
 ## <True|False> 每帧向 stderr 打一行 evaluate 耗时
 ## <True|False> 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
-## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT/RUN（调试专用，约 +1 ms/帧）
+## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT 累计/RUN1/2/3（背景色可配，调试专用，1080p GPU 约 +4 ms/帧）
+## <dict|None> 调试叠加背景色：键 default/cut/run1/run2/run3，值 (R,G,B) 0..255；None 用内置颜色
 
 #### OSD 参数通道 ####
 # 前端脚本用 vf set 的 user-data 子参数传值，例如
 #   vf set @VDLSSG:vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy":user-data="multi=4;scene=0.12;duplicate=0.005"
 # 优先级：字面量 < 环境变量（VDLSSG_*）< user_data；解析/插件定位/上行报告都在 k7f.FRAMEGEN_VPY 里
 
-clip = core.std.GPUUpload(video_in) if Resident else video_in
+# 驻留链头：经 k7f 而不是裸 std.GPUUpload，才能在上传前把 Vulkan 选到代理那张卡
+# （双卡机器上默认「最强大设备」和代理卡常不是同一张，插件会报 different GPUs）
+_Gpu_Chain = k7f.VPY_GPU_CHAIN(Resident) if Resident else None
+Resident = _Gpu_Chain.resident if _Gpu_Chain else Resident
+clip = _Gpu_Chain.head(video_in, "vdlssg") if _Gpu_Chain else video_in
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
 clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__) if Resident else clip
 # 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
@@ -65,6 +71,6 @@ out = k7f.FRAMEGEN_VPY(
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
 # 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
-out = k7f.VPY_DEBUG_OVERLAY(out) if Debug else out
+out = k7f.VPY_DEBUG_OVERLAY(out, colors=DebugColors, gpu=bool(Resident == 2)) if Debug else out
 
 out.set_output()
