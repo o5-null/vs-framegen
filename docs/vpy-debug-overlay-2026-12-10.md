@@ -140,8 +140,10 @@ clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__)
 - `k7sfunc`：`674aca4 feat(resident): 驻留不发检测阈值，新增 cadence 参数`（并行节奏提交，
   含本次 `mod_vpy.py` 的 `CUT/RUN`/`DUP` 改动）；`05181ce fix(vpy): Dup 作为节奏阈值传给
   GPU_CADENCE，调试叠加标签改为 CUT/RUN`。
-- 主仓库：`1d984b0 fix(vpy): 节奏阈值传给 GPU_CADENCE，调试叠加改为 CUT/RUN`。
-- `k7sfunc-wiki`：`6088b9d docs: 去重改为节奏组，调试叠加显示 RUN`。
+- 主仓库：`1d984b0 fix(vpy): 节奏阈值传给 GPU_CADENCE，调试叠加改为 CUT/RUN`；
+  `2e8b054 docs: 调试叠加改为 CUT/RUN，去重并入节奏组`。
+- `k7sfunc-wiki`：`6088b9d docs: 去重改为节奏组，调试叠加显示 RUN`；
+  `9456d8e docs: 补 cadence 参数与节奏措辞`。
 - 未 push GitHub，全部为本地提交。
 
 ## 已知限制
