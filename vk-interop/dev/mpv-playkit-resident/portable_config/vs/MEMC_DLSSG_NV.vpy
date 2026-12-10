@@ -29,7 +29,7 @@ Debug = False
 ##   1 = 只超分不插帧，必须同时给 Sr（超分目标）
 ## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
 ##   闪光/曝光跳变不会误判；快节奏素材可调到 0.15~0.2
-## 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧、跳过引擎；0 关闭
+## 浮点，节奏阈值（一拍二/三，32px 块内亮度最大差）；驻留时传给 GPU_CADENCE，非驻留时传给插件内建检测；0 关闭
 ## 字符串，超分目标：2x / 1.5x / 1080p / 4k / 1920x1080；空 = 不超分
 ##   只放大不缩小，目标必须大于源；具体像素由模块按源尺寸折算
 ## 整数，超分位置：0 = 先超分再插帧（零拷贝）；1 = 先插帧再超分
@@ -42,7 +42,7 @@ Debug = False
 ##   代价：插件会在装载代理前改写引擎包里的 <proxy_dir>\dlssg_sm86.ini，跑过 c 之后包里就停在 C
 ## <True|False> 每帧向 stderr 打一行 evaluate 耗时
 ## <True|False> 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
-## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD + CUT/DUP（调试专用，约 +1 ms/帧）
+## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT/RUN（调试专用，约 +1 ms/帧）
 
 #### OSD 参数通道 ####
 # 前端脚本用 vf set 的 user-data 子参数传值，例如
@@ -53,7 +53,7 @@ clip = core.std.GPUUpload(video_in) if Resident else video_in
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
 clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__) if Resident else clip
 # 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
-clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
+clip = k7f.GPU_CADENCE(clip, cadence_threshold=Dup, script_file=__file__) if Resident else clip
 
 out = k7f.FRAMEGEN_VPY(
 	clip, __file__, engine="vdlssg", fps_in=container_fps,
@@ -64,7 +64,7 @@ out = k7f.FRAMEGEN_VPY(
 	stack=bool(Resident),
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
-# 调试叠加：右上角显示 SRC/GEN/HOLD + CUT/DUP；GPU 帧直接画，不打断驻留
+# 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
 out = k7f.VPY_DEBUG_OVERLAY(out) if Debug else out
 
 out.set_output()

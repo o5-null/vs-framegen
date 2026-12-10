@@ -32,12 +32,12 @@ Debug = False
 ##   却快一倍多；high 留给静态画面/画质优先的场景。越界会被钳回 0..2
 ## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
 ##   闪光/曝光跳变不会误判；快节奏素材可调到 0.15~0.2
-## 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧、跳过引擎；0 关闭
+## 浮点，节奏阈值（一拍二/三，32px 块内亮度最大差）；驻留时传给 GPU_CADENCE，非驻留时传给插件内建检测；0 关闭
 ## 整数，DXGI 显卡序号，0 为排序一号；None 用 0（本引擎不经过 sm86 代理，没有"跟随代理"这回事）
 ## 整数，>0 时先把源预缩到这个高度再补帧
 ## <True|False> 每帧向 stderr 打一行 evaluate 耗时
 ## <True|False> 往 <本脚本>.k7f-stats.json 写耗时统计（OSD 常驻行读它，约 0.5s 一次）
-## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD + CUT/DUP（调试专用，约 +1 ms/帧）
+## <True|False> 在帧右上角叠加调试文字：SRC/GEN/HOLD/DUP + CUT/RUN（调试专用，约 +1 ms/帧）
 
 #### OSD 参数通道 ####
 # 前端脚本用 vf set 的 user-data 子参数传值，例如
@@ -48,7 +48,7 @@ clip = core.std.GPUUpload(video_in) if Resident else video_in
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
 clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__) if Resident else clip
 # 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
-clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
+clip = k7f.GPU_CADENCE(clip, cadence_threshold=Dup, script_file=__file__) if Resident else clip
 
 out = k7f.FRAMEGEN_VPY(
 	clip, __file__, engine="vvfg", fps_in=container_fps,
@@ -58,7 +58,7 @@ out = k7f.FRAMEGEN_VPY(
 	stats=Stats, stack=bool(Resident),
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
-# 调试叠加：右上角显示 SRC/GEN/HOLD + CUT/DUP；GPU 帧直接画，不打断驻留
+# 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
 out = k7f.VPY_DEBUG_OVERLAY(out) if Debug else out
 
 out.set_output()
