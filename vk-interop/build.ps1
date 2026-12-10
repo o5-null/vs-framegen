@@ -159,6 +159,7 @@ $SyncFiles = @{
         @{ Src = 'vs-dlssg\bin\vfsr4.dll';         Dst = 'vs-plugins\vfsr4.dll' }
         @{ Src = 'vs-dlssg\bin\dlssg_kernels.cubin'; Dst = 'vs-plugins\dlssg_kernels.cubin' }
         @{ Src = 'vs-dlssg\bin\vsgpu_kernels.cubin'; Dst = 'vs-plugins\vsgpu_kernels.cubin' }
+        @{ Src = 'vs-dlssg\bin\vsgpucopy.dll';     Dst = 'vs-plugins\vsgpucopy.dll' }
     )
     ffmpeg     = @(
         @{ Src = 'prefix\bin\avcodec-63.dll';   Dst = '' }

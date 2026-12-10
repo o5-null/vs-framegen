@@ -52,8 +52,16 @@ bool decide(Stage& stage, FilterData* data, const VSFrame* a, const VSFrame* b,
   if (haveCutNext || haveCutPrev) data->sceneMode.store(1);
   decision.external = data->sceneMode.load() == 1;
 
+  // Duplicate flags from an outside detector; when present they own the duplicate decision and the
+  // block-max measurement is skipped (k7's GPU-resident Scene stage writes them next to the cut
+  // flags).
+  int64_t dupNext = 0, dupPrev = 0;
+  const bool haveDupNext = fg::framePropInt(vsapi, a, "_DuplicateNext", dupNext);
+  const bool haveDupPrev = fg::framePropInt(vsapi, b, "_DuplicatePrev", dupPrev);
+  const bool externalDuplicate = haveDupNext || haveDupPrev;
+
   const bool runBuiltin = !decision.external && data->sceneThreshold > 0.0;
-  const bool checkDuplicate = data->duplicateThreshold > 0.0;
+  const bool checkDuplicate = data->duplicateThreshold > 0.0 && !externalDuplicate;
   decision.duplicateAll = checkDuplicate && data->duplicateThreshold >= 1.0;
   const bool measure = runBuiltin || (checkDuplicate && !decision.duplicateAll);
   if (measure && !measurePair(stage, ia, ib, format, decision.measure, error)) return false;
@@ -69,8 +77,11 @@ bool decide(Stage& stage, FilterData* data, const VSFrame* a, const VSFrame* b,
     }
     decision.sceneCut = decision.measure.hog >= data->sceneThreshold;
   }
-  decision.duplicate = decision.duplicateAll ||
-                       (checkDuplicate && decision.measure.blockMax < data->duplicateThreshold);
+  decision.duplicate = externalDuplicate
+                           ? ((haveDupNext && dupNext != 0) || (haveDupPrev && dupPrev != 0))
+                           : (decision.duplicateAll ||
+                              (checkDuplicate &&
+                               decision.measure.blockMax < data->duplicateThreshold));
   return true;
 }
 

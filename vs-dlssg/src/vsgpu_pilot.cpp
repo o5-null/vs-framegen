@@ -4,6 +4,11 @@
 // FromRGB 反向转回 YUV。三者都在 GPU 上完成，帧始终是 GPU 驻留帧（ffGPUOutput），
 // 不经过 CPU 回读。
 //
+// Scene 是本轮新增的“切镜 + 重复帧”GPU 驻留检测：拿相邻两帧的亮度平面跑 scene_measure
+// 内核，主机只回读 88 字节的测量块，然后把 _SceneChangeNext / _DuplicateNext 写进一帧
+// 共享原帧平面的新帧，像素始终在显存里。它的口径与原来的插件内建检测完全一致，供 k7
+// 在调用帧生成插件之前使用，插件此后只读 props。
+//
 // CUDA 绑定、导入缓存与 cubin 加载在 vsgpu_cu.{h,cpp}，算子在 yuv_kernels.cu。
 #include <windows.h>
 #include <cuda.h>
@@ -19,12 +24,14 @@
 #include "VSVulkan4.h"
 #include "vsgpu_cu.h"
 #include "vfg_session.h"
+#include "vfg_measure.h"
+#include "yuv.h"
 
 namespace {
 
 #define PKG_NS "vsgpucopy"
 
-enum class Mode { Copy, ToRgb, FromRgb, Interp };
+enum class Mode { Copy, ToRgb, FromRgb, Interp, Scene };
 
 // 一个平面的导入结果：基址 + 本平面在导出块里的偏移与行跨度。
 struct PlaneRef {
@@ -57,6 +64,11 @@ struct Data {
   vfg::VfgSession* session = nullptr;
   bool eightBit = false;
   std::mutex lock;  // 插帧要在同一对源面/插值面上串行执行
+
+  // Scene 模式：一次测量只回读一个小结构体，像素不落主机。
+  CUdeviceptr measure = 0;
+  float sceneThreshold = 0.12f;
+  float duplicateThreshold = 0.005f;
 
   bool ready = false;
   char initError[512] = {};
@@ -144,6 +156,17 @@ bool initCuda(Data& d, std::string& error) {
   if (d.mode != Mode::Copy) {
     if (!d.kernels.load(d.cu, vsgpu::moduleDirectory(g_self) + L"\\vsgpu_kernels.cubin", error))
       return false;
+  }
+  if (d.mode == Mode::Scene) {
+    // The cubin's scene_measure is optional for the other modes; Scene cannot run without it.
+    if (!d.kernels.sceneMeasure) {
+      error = "cubin carries no scene_measure kernel (rebuild vsgpu_kernels.cubin)";
+      return false;
+    }
+    if (d.cu.memAlloc(&d.measure, sizeof(VfgGpuMeasure)) != CUDA_SUCCESS) {
+      error = "cuMemAlloc(measure) failed";
+      return false;
+    }
   }
   d.ready = true;
   return true;
@@ -613,6 +636,187 @@ const VSFrame* VS_CC getFrameInterp(int n, int activationReason, void* instanceD
   return out;
 }
 
+/* 一对帧的切镜/重复帧测量：与插件内建检测同口径，只回读 88 字节的测量块。 */
+bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeight, bool& cut,
+                      bool& duplicate, std::string& error) {
+  cut = false;
+  duplicate = false;
+  const VSVideoInfo& vi = d.srcVi;
+  const int w = vi.width;
+  const int h = planeHeight;
+  const int step = 4;  // 与 fg_scene.cpp / scene_measure 的网格一致
+  const int cols = (w + step - 1) / step;
+  const int rows = (h + step - 1) / step;
+  if (w <= 0 || h <= 0 || cols < 3 || rows < 3) return true;  // 太小，没东西可判
+
+  char msg[512] = {};
+  VSVulkanExportedMemory ea{}, eb{};
+  if (d.vk->exportGPUPlane(a, 0, &ea, msg, sizeof msg)) {
+    error = msg[0] ? msg : "exportGPUPlane(a) failed";
+    return false;
+  }
+  if (d.vk->exportGPUPlane(b, 0, &eb, msg, sizeof msg)) {
+    CloseHandle(reinterpret_cast<HANDLE>(ea.handle));
+    error = msg[0] ? msg : "exportGPUPlane(b) failed";
+    return false;
+  }
+  PlaneRef pa{}, pb{};
+  const bool ok = planeRef(d, ea, h, pa, error) && planeRef(d, eb, h, pb, error);
+  CloseHandle(reinterpret_cast<HANDLE>(ea.handle));
+  CloseHandle(reinterpret_cast<HANDLE>(eb.handle));
+  if (!ok) return false;
+
+  // 亮度归一化口径与 fg_scene.cpp 一致：full 用峰值，limited 用 16~235 这段。
+  int err = 0;
+  const bool full =
+      d.vsapi->mapGetInt(d.vsapi->getFramePropertiesRO(a), "_Range", 0, &err) == 1 && err == 0;
+  const fg::YuvQuant quant = fg::yuvQuant(vi.format.bitsPerSample, full);
+
+  if (d.cu.memsetD8Async(d.measure, 0, sizeof(VfgGpuMeasure), d.stream) != CUDA_SUCCESS) {
+    error = "cuMemsetD8Async(measure) failed";
+    return false;
+  }
+  const unsigned char* ya = reinterpret_cast<const unsigned char*>(pa.base + pa.offset);
+  const unsigned char* yb = reinterpret_cast<const unsigned char*>(pb.base + pb.offset);
+  int yaPitch = pa.pitch, ybPitch = pb.pitch;
+  int wi = w, hi = h, bytesv = vi.format.bytesPerSample, stepv = step;
+  float lumaOffset = quant.lumaOffset, lumaScale = quant.lumaScale;
+  VfgGpuMeasure* target = reinterpret_cast<VfgGpuMeasure*>(d.measure);
+  void* args[] = {(void*)&ya,   (void*)&yaPitch, (void*)&yb,        (void*)&ybPitch,
+                  (void*)&wi,   (void*)&hi,      (void*)&bytesv,    (void*)&stepv,
+                  (void*)&lumaOffset, (void*)&lumaScale, (void*)&target};
+  const unsigned bx = 16, by = 16;
+  const CUresult rc = d.cu.launchKernel(d.kernels.sceneMeasure, unsigned((cols + bx - 1) / bx),
+                                        unsigned((rows + by - 1) / by), 1, bx, by, 1, 0,
+                                        d.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(scene_measure): ") + d.cu.err(rc);
+    return false;
+  }
+  VfgGpuMeasure host{};
+  CUDA_MEMCPY2D cp{};
+  cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+  cp.srcDevice = d.measure;
+  cp.srcPitch = sizeof(VfgGpuMeasure);
+  cp.dstMemoryType = CU_MEMORYTYPE_HOST;
+  cp.dstHost = &host;
+  cp.dstPitch = sizeof(VfgGpuMeasure);
+  cp.WidthInBytes = sizeof(VfgGpuMeasure);
+  cp.Height = 1;
+  if (d.cu.memcpy2DAsync(&cp, d.stream) != CUDA_SUCCESS) {
+    error = "cuMemcpy2DAsync(measure) failed";
+    return false;
+  }
+  if (d.cu.streamSynchronize(d.stream) != CUDA_SUCCESS) {
+    error = "cuStreamSynchronize(measure) failed";
+    return false;
+  }
+
+  // 与 vfg_gpu.cpp 的 host 归约逐句一致。
+  const int sampleCount = (cols - 1) * (rows - 1);
+  double totalA = 0.0, totalB = 0.0;
+  for (int i = 0; i < 9; ++i) {
+    totalA += host.histA[i];
+    totalB += host.histB[i];
+  }
+  double hog = 0.0;
+  if (sampleCount > 0 && host.coverA >= 0.05 * sampleCount &&
+      host.coverB >= 0.05 * sampleCount && totalA > 1e-8 && totalB > 1e-8) {
+    double distance = 0.0;
+    for (int i = 0; i < 9; ++i)
+      distance += std::fabs(host.histA[i] / totalA - host.histB[i] / totalB);
+    hog = 0.5 * distance;
+  }
+  cut = d.sceneThreshold > 0.0f && hog >= d.sceneThreshold;
+  duplicate = !cut && d.duplicateThreshold > 0.0f &&
+              double(host.blockMax) < double(d.duplicateThreshold);
+  return true;
+}
+
+/* 切镜/重复帧检测：相邻两帧在 GPU 上测一次，把 flags 写进一帧共享原帧平面的新帧。 */
+const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceData, void** frameData,
+                                   VSFrameContext* frameCtx, VSCore* core, const VSAPI* vsapi) {
+  auto* d = static_cast<Data*>(instanceData);
+  (void)frameData;
+  const int last = d->srcVi.numFrames > 0 ? d->srcVi.numFrames - 1 : -1;
+  const bool wantNext = last < 0 || n + 1 <= last;
+
+  if (activationReason == arInitial) {
+    // 对 n 请求两次：一次留给返回的原帧，一次给导出版（导出会做一次共享的 D2D 复制）。
+    vsapi->requestFrameFilter(n, d->src, frameCtx);
+    vsapi->requestFrameFilter(n, d->src, frameCtx);
+    if (wantNext) vsapi->requestFrameFilter(n + 1, d->src, frameCtx);
+    return nullptr;
+  }
+  if (activationReason != arAllFramesReady) return nullptr;
+  if (!d->ready) {
+    vsapi->setFilterError(d->initError, frameCtx);
+    return nullptr;
+  }
+  if (d->cu.ctxSetCurrent(d->ctx) != CUDA_SUCCESS) {
+    vsapi->setFilterError("cuCtxSetCurrent failed", frameCtx);
+    return nullptr;
+  }
+  // 测量缓冲与流是每个实例一份，而节点是 fmUnordered：同一对帧的请求不能并发进同一个
+  // 缓冲/流。加锁串行化（与 Interp 同一做法）。
+  std::lock_guard<std::mutex> guard(d->lock);
+
+  char msg[512] = {};
+  const VSFrame* a = vsapi->getFrameFilter(n, d->src, frameCtx);
+  if (!a) {
+    vsapi->setFilterError("getFrameFilter(n) failed", frameCtx);
+    return nullptr;
+  }
+  const VSFrame* aExp = d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
+  if (!aExp) {
+    vsapi->freeFrame(a);
+    vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter(n) failed", frameCtx);
+    return nullptr;
+  }
+  const VSFrame* bExp = nullptr;
+  if (wantNext) {
+    bExp = d->vk->getExportableFrameFilter(n + 1, d->src, frameCtx, msg, sizeof msg);
+    if (!bExp) {
+      vsapi->freeFrame(aExp);
+      vsapi->freeFrame(a);
+      vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter(n+1) failed", frameCtx);
+      return nullptr;
+    }
+  }
+
+  bool cut = false, duplicate = false;
+  std::string error;
+  bool ok = true;
+  if (wantNext) {
+    ok = waitInput(*d, aExp, 1, error) && waitInput(*d, bExp, 1, error) &&
+         measureScenePair(*d, aExp, bExp, vsapi->getFrameHeight(aExp, 0), cut, duplicate, error);
+  }
+  if (bExp) vsapi->freeFrame(bExp);
+  vsapi->freeFrame(aExp);
+  if (!ok) {
+    vsapi->freeFrame(a);
+    vsapi->setFilterError(error.c_str(), frameCtx);
+    return nullptr;
+  }
+
+  // 共享原帧平面、只换属性：像素零拷贝，帧仍是 GPU 驻留帧（与 vfg_gpu_filter 的 repeatSource 同法）。
+  const VSFrame* planes[3] = {a, a, a};
+  const int indices[3] = {0, 1, 2};
+  VSFrame* out = vsapi->newVideoFrame2(vsapi->getVideoFrameFormat(a), vsapi->getFrameWidth(a, 0),
+                                       vsapi->getFrameHeight(a, 0), planes, indices, a, core);
+  if (!out) {
+    vsapi->freeFrame(a);
+    vsapi->setFilterError("newVideoFrame2 failed", frameCtx);
+    return nullptr;
+  }
+  VSMap* props = vsapi->getFramePropertiesRW(out);
+  // 每帧都写（含 0）：“有 props 就说明由外部检测接管”，插件据此不再自己测。
+  vsapi->mapSetInt(props, "_SceneChangeNext", cut ? 1 : 0, maReplace);
+  vsapi->mapSetInt(props, "_DuplicateNext", duplicate ? 1 : 0, maReplace);
+  vsapi->freeFrame(a);
+  return out;
+}
+
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
   (void)core;
   auto* d = static_cast<Data*>(instanceData);
@@ -622,6 +826,7 @@ void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
     if (d->outSem) d->cu.destroyExternalSemaphore(d->outSem);
     if (d->stream) d->cu.streamDestroy(d->stream);
     if (d->timeline) d->vk->freeGPUTimeline(d->timeline);
+    if (d->measure) d->cu.memFree(d->measure);
     d->kernels.unload(d->cu);
   }
   if (d->session) vfg::VfgSession::release(d->session);
@@ -633,6 +838,12 @@ int mapInt(const VSMap* in, const VSAPI* vsapi, const char* key, int def) {
   int err = 0;
   const int64_t v = vsapi->mapGetInt(in, key, 0, &err);
   return err ? def : static_cast<int>(v);
+}
+
+float mapFloat(const VSMap* in, const VSAPI* vsapi, const char* key, float def) {
+  int err = 0;
+  const double v = vsapi->mapGetFloat(in, key, 0, &err);
+  return err ? def : static_cast<float>(v);
 }
 
 void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
@@ -709,8 +920,23 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
     d->vi.numFrames = svi.numFrames;
     d->vi.fpsNum = svi.fpsNum;
     d->vi.fpsDen = svi.fpsDen;
+  } else if (mode == Mode::Scene) {
+    // 切镜/重复帧检测只吃平面 YUV：scene_measure 读亮度平面，RGB 源请先转 YUV。
+    if (svi.format.colorFamily != cfYUV || svi.format.numPlanes != 3) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, PKG_NS ": Scene needs a 3-plane YUV source");
+      return;
+    }
+    d->subX = svi.format.subSamplingW;
+    d->subY = svi.format.subSamplingH;
+    d->vi = svi;  // 帧数与格式都不变，只加属性
+    d->sceneThreshold = mapFloat(in, vsapi, "scene_threshold", 0.12f);
+    d->duplicateThreshold = mapFloat(in, vsapi, "duplicate_threshold", 0.005f);
+    // 与插件一致：1.0 表示“全部判重复”，越界钳回。
+    if (d->duplicateThreshold < 0.0f) d->duplicateThreshold = 0.0f;
+    if (d->duplicateThreshold > 1.0f) d->duplicateThreshold = 1.0f;
   } else {
-    // Interp：YUV 进、YUV 出，帧数翻倍（2×）。
     if (svi.format.colorFamily != cfYUV || svi.format.numPlanes != 3) {
       vsapi->freeNode(node);
       delete d;
@@ -749,14 +975,18 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
   if (!initCuda(*d, error))
     snprintf(d->initError, sizeof d->initError, PKG_NS ": %s", error.c_str());
 
-  VSFilterDependency deps[1] = {{node, rpStrictSpatial}};
+  VSFilterDependency deps[1] = {{node, mode == Mode::Scene ? rpGeneral : rpStrictSpatial}};
   const char* name = mode == Mode::Copy     ? PKG_NS ".Copy"
                      : mode == Mode::ToRgb  ? PKG_NS ".ToRGB"
                      : mode == Mode::FromRgb ? PKG_NS ".FromRGB"
+                     : mode == Mode::Scene  ? PKG_NS ".Scene"
                                              : PKG_NS ".Interp";
-  VSFilterGetFrame get = mode == Mode::Interp ? getFrameInterp : getFrame;
-  VSNode* outNode = vsapi->createVideoFilterEx2(name, &d->vi, get, freeFilter, fmParallel,
-                                                ffGPUOutput, deps, 1, d, core);
+  VSFilterGetFrame get = mode == Mode::Interp ? getFrameInterp
+                          : mode == Mode::Scene ? getFrameScene
+                                                : getFrame;
+  VSNode* outNode = vsapi->createVideoFilterEx2(
+      name, &d->vi, get, freeFilter, mode == Mode::Scene ? fmUnordered : fmParallel, ffGPUOutput,
+      deps, 1, d, core);
   if (!outNode) {
     vsapi->freeNode(node);
     delete d;
@@ -782,6 +1012,10 @@ void VS_CC createInterp(const VSMap* in, VSMap* out, void*, VSCore* core, const 
   createCommon(in, out, Mode::Interp, core, vsapi);
 }
 
+void VS_CC createScene(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) {
+  createCommon(in, out, Mode::Scene, core, vsapi);
+}
+
 }  // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
@@ -801,4 +1035,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   vspapi->registerFunction("FromRGB",
                            "clip:vnode:gpu;subsampling:int:opt;depth:int:opt;matrix:int:opt;",
                            "clip:vnode:gpu;", createFromRgb, nullptr, plugin);
+  // 切镜/重复帧检测：不改帧数与格式，只往帧属性写 _SceneChangeNext / _DuplicateNext。
+  vspapi->registerFunction("Scene",
+                           "clip:vnode:gpu;scene_threshold:float:opt;duplicate_threshold:float:opt;",
+                           "clip:vnode:gpu;", createScene, nullptr, plugin);
 }

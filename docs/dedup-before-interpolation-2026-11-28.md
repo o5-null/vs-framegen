@@ -126,3 +126,28 @@
 - `bench/src/mpv_smoke.py`：部署后 mpv 冒烟。
 - 现有口径：`docs/scene-detect-hog-2026-11-27.md` 的分档（重复帧 0、近重复 0.0011、
   最静正常运动 0.027 以上）说明 0.005 的分离度充足，没必要再调阈值。
+ 
+
+
+## 八、后续（2026-12-10）：检测移出插件，改为 k7 的 GPU 驻留公用函数
+
+本文件第六节之前描述的 `DEDUP` 是离线删帧路线（会改时间轴）；插件内的
+`duplicate_threshold` / `scene_threshold` 一直是"省 GPU + 保时长"的整组复制。
+本轮把这两项检测从 vsfg 插件里移出，改成 k7 的公用阶段，仍然不改时间轴：
+
+- 新公用函数 `k7f.GPU_SCENE(clip, scene_threshold, duplicate_threshold)`：加载
+  `vsgpucopy.dll`，用 `scene_measure` 核在显存里测相邻两帧，主机只回读
+  88 字节的 `VfgGpuMeasure`，然后返回一帧**共享输入平面**、只多写
+  `_SceneChangeNext` / `_DuplicateNext` 的 GPU 帧。像素不出显存，所以驻留链上零额外拷贝。
+- `FRAMEGEN_VPY` 在 `vvfg` / `vdlssg` 的驻留链上自动插入该阶段，并给插件传
+  `scene_threshold=0`、`duplicate_threshold=0`；`fg_pair.cpp` /
+  `vfg_gpu_filter.cpp` / `dlssg_gpu_filter.cpp` 先探测这两个属性，存在就只按属性决策，
+  不再自己做测量或 HOG。
+- 口径不变：同一个核、同一份主机归约（9 个方向 bin、coverage 0.05、`hog=0.5·Σ|hA/ΣA−hB/ΣB|`、
+  `blockMax` 门限）。vvfg 旧插件（内建检测）与新插件（读 `GPU_SCENE` 属性）在
+  5 帧合成源（重复对 + 朝向切镜 + 重复对）上输出 10/10 帧逐字节相同。
+- 回退：`Resident=0` 仍用插件内建检测；`vsgpucopy.dll` 缺失或未编 `Scene` 时
+  `GPU_SCENE` 抛错被捕获，warning 一次后保留内建检测；`vdlssg` + `sr=` 的 RGBS 输入
+  跳过该阶段（`Scene` 只收平面 YUV）。
+- 插件内建检测代码暂留（`vfg_gpu` 的 `measurePair`、`fg_scene` 的 CPU 实现），
+  作为旧 DLL / 非驻留路径的兼容回退；若确认不再需要，可再删。

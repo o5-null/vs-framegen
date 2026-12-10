@@ -231,10 +231,17 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
 
-  // One measurement serves both the cut and the duplicate question, like the CPU path: it is the
-  // only threshold work and runs on the kernel so the host never needs the pixels.
+  // Cut/duplicate flags from an outside detector (k7's GPU-resident Scene stage) own the decision;
+  // the device measurement only runs when neither side supplied them.
+  int64_t probe = 0;
+  const bool haveExternal =
+      fg::framePropInt(vsapi, pair.a, "_SceneChangeNext", probe) ||
+      fg::framePropInt(vsapi, pair.b, "_SceneChangePrev", probe) ||
+      fg::framePropInt(vsapi, pair.a, "_DuplicateNext", probe) ||
+      fg::framePropInt(vsapi, pair.b, "_DuplicatePrev", probe);
   fg::SceneMeasure measure;
-  const bool needsMeasure = data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0;
+  const bool needsMeasure =
+      !haveExternal && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
   if (needsMeasure && !measurePair(*s, prev, cur, format, measure, error)) {
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -243,7 +250,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   // The decision order and thresholds are fg_pair's, with the measurement coming from the device.
   const PairDecision decision =
-      decidePairFromMeasure(vsapi, data, pair.a, pair.b, s->width, s->height, &measure, core);
+      decidePairFromMeasure(vsapi, data, pair.a, pair.b, s->width, s->height,
+                            needsMeasure ? &measure : nullptr, core);
 
   auto hold = [&](int fallback, const char* what) -> VSFrame* {
     VSFrame* out = s->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height,
