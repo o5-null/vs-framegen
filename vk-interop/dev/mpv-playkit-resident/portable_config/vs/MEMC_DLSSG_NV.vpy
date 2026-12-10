@@ -47,17 +47,20 @@ Stats = False
 #   vf set @VDLSSG:vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy":user-data="multi=4;scene=0.12;duplicate=0.005"
 # 优先级：字面量 < 环境变量（VDLSSG_*）< user_data；解析/插件定位/上行报告都在 k7f.FRAMEGEN_VPY 里
 
-# GPU 链：链头一次上传；Resident=1 时链尾回读；Resident=2 输出 GPU 帧交给 interop 宿主。
-# FRAMEGEN_VPY 的 stack=True 表示头尾已在这里处理，它只把 resident=2 交给插件。
 clip = core.std.GPUUpload(video_in) if Resident else video_in
+# 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
+clip = k7f.GPU_SCENE(clip, scene=Scene, script_file=__file__) if Resident else clip
+# 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
+clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
 
 out = k7f.FRAMEGEN_VPY(
 	clip, __file__, engine="vdlssg", fps_in=container_fps,
 	user_data=globals().get("user_data"),
-	multi=Multi, resident=Resident, scene=Scene, duplicate=Dup, preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
+	multi=Multi, resident=Resident, scene=Scene, duplicate=0 if Resident else Dup,
+	preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
 	sr=Sr, sr_order=Sr_Order, stats=Stats,
 	stack=bool(Resident),
 )
-
 out = core.std.GPUDownload(out) if Resident == 1 else out
+
 out.set_output()

@@ -129,25 +129,22 @@
  
 
 
-## 八、后续（2026-12-10）：检测移出插件，改为 k7 的 GPU 驻留公用函数
+## 八、后续（2026-12-10）：检测移出插件；去重改为节奏检测，不删帧也不 hold
 
-本文件第六节之前描述的 `DEDUP` 是离线删帧路线（会改时间轴）；插件内的
-`duplicate_threshold` / `scene_threshold` 一直是"省 GPU + 保时长"的整组复制。
-本轮把这两项检测从 vsfg 插件里移出，改成 k7 的公用阶段，仍然不改时间轴：
+本文件第六节之前的 `DEDUP` 是离线删帧路线（会改时间轴）。插件内的 `duplicate_threshold`
+一直是"整组复制、保时长"。这一轮按用户要求把检测整体移出 vsfg：
 
-- 新公用函数 `k7f.GPU_SCENE(clip, scene_threshold, duplicate_threshold)`：加载
-  `vsgpucopy.dll`，用 `scene_measure` 核在显存里测相邻两帧，主机只回读
-  88 字节的 `VfgGpuMeasure`，然后返回一帧**共享输入平面**、只多写
-  `_SceneChangeNext` / `_DuplicateNext` 的 GPU 帧。像素不出显存，所以驻留链上零额外拷贝。
-- `FRAMEGEN_VPY` 在 `vvfg` / `vdlssg` 的驻留链上自动插入该阶段，并给插件传
-  `scene_threshold=0`、`duplicate_threshold=0`；`fg_pair.cpp` /
-  `vfg_gpu_filter.cpp` / `dlssg_gpu_filter.cpp` 先探测这两个属性，存在就只按属性决策，
-  不再自己做测量或 HOG。
-- 口径不变：同一个核、同一份主机归约（9 个方向 bin、coverage 0.05、`hog=0.5·Σ|hA/ΣA−hB/ΣB|`、
-  `blockMax` 门限）。vvfg 旧插件（内建检测）与新插件（读 `GPU_SCENE` 属性）在
-  5 帧合成源（重复对 + 朝向切镜 + 重复对）上输出 10/10 帧逐字节相同。
-- 回退：`Resident=0` 仍用插件内建检测；`vsgpucopy.dll` 缺失或未编 `Scene` 时
-  `GPU_SCENE` 抛错被捕获，warning 一次后保留内建检测；`vdlssg` + `sr=` 的 RGBS 输入
-  跳过该阶段（`Scene` 只收平面 YUV）。
-- 插件内建检测代码暂留（`vfg_gpu` 的 `measurePair`、`fg_scene` 的 CPU 实现），
-  作为旧 DLL / 非驻留路径的兼容回退；若确认不再需要，可再删。
+- **切镜**：`k7f.GPU_SCENE(clip, scene_threshold)` → `vsgpucopy.Scene`，在显存里测相邻两帧的
+  方向直方图距离，写 `_SceneChangeNext`；插件只读属性，不再自己测。
+- **节奏**：`k7f.GPU_CADENCE(clip, cadence_threshold)` → `vsgpucopy.Cadence`，标出
+  `_CadenceStart`（组首）/`_CadenceRun`（组长度 1..3），即一拍二 / 一拍三。
+  插件对组 `[g, g+k-1]` 用 `(g, g+k)` 整组插值（`FrameMultiplier = k*multi`），
+  组内每个输出取对应 in-between，帧数不变、时间轴不变。
+- **去重/删帧不做**：不删帧（mpv 的 `vf=vapoursynth` 输入长度未知，删帧会错位），
+  也不再让插件以 `duplicate_threshold` 整组复制；驻留模板传 `duplicate=0` 关闭它。
+- 两个公用函数由 `.vpy` 显式调用，`FRAMEGEN_VPY` 不再隐式插入。
+- 口径：与插件内建 HOG/blockMax 同一个核与同一份归约；vvfg 旧插件与新插件在合成源上
+  10/10 帧字节相同。一拍二合成源上组 `[V,V]` 的 4 个输出由 V 逐步过渡到 H
+  （8,224,224 → 54,101,197 → 77,71,149 → 86,43,111）。
+- 限制：`k*multi > 8` 时退回逐对插值（引擎只有 8 个输出面）；`vdlssg` 暂未接节奏；
+  CPU/非驻留路径仍用插件内建 `scene_threshold` / `duplicate_threshold`。

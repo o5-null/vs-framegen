@@ -4,10 +4,10 @@
 // FromRGB 反向转回 YUV。三者都在 GPU 上完成，帧始终是 GPU 驻留帧（ffGPUOutput），
 // 不经过 CPU 回读。
 //
-// Scene 是本轮新增的“切镜 + 重复帧”GPU 驻留检测：拿相邻两帧的亮度平面跑 scene_measure
-// 内核，主机只回读 88 字节的测量块，然后把 _SceneChangeNext / _DuplicateNext 写进一帧
+// Scene 是本轮新增的“切镜”GPU 驻留检测：拿相邻两帧的亮度平面跑 scene_measure
+// 内核，主机只回读 88 字节的测量块，然后把 _SceneChangeNext 写进一帧
 // 共享原帧平面的新帧，像素始终在显存里。它的口径与原来的插件内建检测完全一致，供 k7
-// 在调用帧生成插件之前使用，插件此后只读 props。
+// 在调用帧生成插件之前使用，插件此后只读 props（重复帧改由 k7 的节奏检测处理）。
 //
 // CUDA 绑定、导入缓存与 cubin 加载在 vsgpu_cu.{h,cpp}，算子在 yuv_kernels.cu。
 #include <windows.h>
@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <string>
 #include "VapourSynth4.h"
@@ -31,7 +32,7 @@ namespace {
 
 #define PKG_NS "vsgpucopy"
 
-enum class Mode { Copy, ToRgb, FromRgb, Interp, Scene };
+enum class Mode { Copy, ToRgb, FromRgb, Interp, Scene, Cadence };
 
 // 一个平面的导入结果：基址 + 本平面在导出块里的偏移与行跨度。
 struct PlaneRef {
@@ -68,7 +69,10 @@ struct Data {
   // Scene 模式：一次测量只回读一个小结构体，像素不落主机。
   CUdeviceptr measure = 0;
   float sceneThreshold = 0.12f;
-  float duplicateThreshold = 0.005f;
+
+  // Cadence 模式：一拍二 / 一拍三检测。边界是否重复按 pair 缓存，避免每帧重复测量。
+  float cadenceThreshold = 0.005f;
+  std::map<int, bool> repeatCache;
 
   bool ready = false;
   char initError[512] = {};
@@ -157,8 +161,8 @@ bool initCuda(Data& d, std::string& error) {
     if (!d.kernels.load(d.cu, vsgpu::moduleDirectory(g_self) + L"\\vsgpu_kernels.cubin", error))
       return false;
   }
-  if (d.mode == Mode::Scene) {
-    // The cubin's scene_measure is optional for the other modes; Scene cannot run without it.
+  if (d.mode == Mode::Scene || d.mode == Mode::Cadence) {
+    // The cubin's scene_measure is optional for the other modes; these two cannot run without it.
     if (!d.kernels.sceneMeasure) {
       error = "cubin carries no scene_measure kernel (rebuild vsgpu_kernels.cubin)";
       return false;
@@ -638,9 +642,9 @@ const VSFrame* VS_CC getFrameInterp(int n, int activationReason, void* instanceD
 
 /* 一对帧的切镜/重复帧测量：与插件内建检测同口径，只回读 88 字节的测量块。 */
 bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeight, bool& cut,
-                      bool& duplicate, std::string& error) {
+                      float& blockMax, std::string& error) {
   cut = false;
-  duplicate = false;
+  blockMax = 0.0f;
   const VSVideoInfo& vi = d.srcVi;
   const int w = vi.width;
   const int h = planeHeight;
@@ -728,8 +732,7 @@ bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeig
     hog = 0.5 * distance;
   }
   cut = d.sceneThreshold > 0.0f && hog >= d.sceneThreshold;
-  duplicate = !cut && d.duplicateThreshold > 0.0f &&
-              double(host.blockMax) < double(d.duplicateThreshold);
+  blockMax = host.blockMax;
   return true;
 }
 
@@ -784,12 +787,13 @@ const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceDa
     }
   }
 
-  bool cut = false, duplicate = false;
+  bool cut = false;
+  float blockMax = 0.0f;
   std::string error;
   bool ok = true;
   if (wantNext) {
     ok = waitInput(*d, aExp, 1, error) && waitInput(*d, bExp, 1, error) &&
-         measureScenePair(*d, aExp, bExp, vsapi->getFrameHeight(aExp, 0), cut, duplicate, error);
+         measureScenePair(*d, aExp, bExp, vsapi->getFrameHeight(aExp, 0), cut, blockMax, error);
   }
   if (bExp) vsapi->freeFrame(bExp);
   vsapi->freeFrame(aExp);
@@ -810,9 +814,122 @@ const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceDa
     return nullptr;
   }
   VSMap* props = vsapi->getFramePropertiesRW(out);
-  // 每帧都写（含 0）：“有 props 就说明由外部检测接管”，插件据此不再自己测。
+  // 每帧都写（含 0）：“有 props 就说明由外部检测接管”，插件据此不再自己测切镜。
   vsapi->mapSetInt(props, "_SceneChangeNext", cut ? 1 : 0, maReplace);
-  vsapi->mapSetInt(props, "_DuplicateNext", duplicate ? 1 : 0, maReplace);
+  vsapi->freeFrame(a);
+  return out;
+}
+
+/* 一拍二 / 一拍三检测：找出本帧所在重复组 [g, g+k-1]，写 _CadenceStart / _CadenceRun。
+
+   判据与重复帧阈值同口径（blockMax < cadenceThreshold），但结果按"组"表达，插件据此
+   跳过整组、拿组首与组后的真正下一张做插值。边界是否重复按对缓存，顺序取帧时每帧
+   只需要新测一条边界。
+*/
+const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instanceData,
+                                     void** frameData, VSFrameContext* frameCtx, VSCore* core,
+                                     const VSAPI* vsapi) {
+  auto* d = static_cast<Data*>(instanceData);
+  (void)frameData;
+  const int last = d->srcVi.numFrames > 0 ? d->srcVi.numFrames - 1 : -1;
+  const int maxRun = 3;
+  int w0 = n - (maxRun - 1);
+  if (w0 < 0) w0 = 0;
+  int w1 = n + (maxRun - 1);
+  if (last >= 0 && w1 > last) w1 = last;
+
+  if (activationReason == arInitial) {
+    vsapi->requestFrameFilter(n, d->src, frameCtx);  // 返回帧（共享平面用）
+    for (int i = w0 - 1; i <= w1; ++i)
+      if (i >= 0 && (last < 0 || i <= last)) vsapi->requestFrameFilter(i, d->src, frameCtx);
+    return nullptr;
+  }
+  if (activationReason != arAllFramesReady) return nullptr;
+  if (!d->ready) {
+    vsapi->setFilterError(d->initError, frameCtx);
+    return nullptr;
+  }
+  if (d->cu.ctxSetCurrent(d->ctx) != CUDA_SUCCESS) {
+    vsapi->setFilterError("cuCtxSetCurrent failed", frameCtx);
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> guard(d->lock);
+
+  const VSFrame* a = vsapi->getFrameFilter(n, d->src, frameCtx);
+  if (!a) {
+    vsapi->setFilterError("getFrameFilter(n) failed", frameCtx);
+    return nullptr;
+  }
+
+  std::map<int, const VSFrame*> exported;
+  auto getExp = [&](int idx) -> const VSFrame* {
+    auto it = exported.find(idx);
+    if (it != exported.end()) return it->second;
+    char msg[512] = {};
+    const VSFrame* f = d->vk->getExportableFrameFilter(idx, d->src, frameCtx, msg, sizeof msg);
+    if (f) exported[idx] = f;
+    return f;
+  };
+
+  bool ok = true;
+  std::string error;
+  for (int i = w0; i <= w1 && ok; ++i) {
+    if (i <= 0) {
+      d->repeatCache[i] = false;
+      continue;
+    }
+    if (d->repeatCache.find(i) != d->repeatCache.end()) continue;
+    const VSFrame* pa = getExp(i - 1);
+    const VSFrame* pb = getExp(i);
+    if (!pa || !pb) {
+      error = "getExportableFrameFilter(cadence window) failed";
+      ok = false;
+      break;
+    }
+    if (!waitInput(*d, pa, 1, error) || !waitInput(*d, pb, 1, error)) {
+      ok = false;
+      break;
+    }
+    bool cut = false;
+    float blockMax = 0.0f;
+    if (!measureScenePair(*d, pa, pb, vsapi->getFrameHeight(pa, 0), cut, blockMax, error)) {
+      ok = false;
+      break;
+    }
+    d->repeatCache[i] = blockMax < d->cadenceThreshold;
+  }
+  for (auto& kv : exported) vsapi->freeFrame(kv.second);
+  if (!ok) {
+    vsapi->freeFrame(a);
+    vsapi->setFilterError(error.empty() ? "cadence measure failed" : error.c_str(), frameCtx);
+    return nullptr;
+  }
+
+  int g = n;
+  while (g > 0 && n - g < maxRun - 1 && d->repeatCache[g]) --g;
+  int k = 1;
+  while (k < maxRun && (last < 0 || g + k <= last) && d->repeatCache[g + k]) ++k;
+
+  // 缓存只留最近的窗口，避免长时间播放一直增长。
+  for (auto it = d->repeatCache.begin(); it != d->repeatCache.end();) {
+    if (it->first < n - 8)
+      it = d->repeatCache.erase(it);
+    else
+      ++it;
+  }
+
+  const VSFrame* planes[3] = {a, a, a};
+  const int indices[3] = {0, 1, 2};
+  VSFrame* out = vsapi->newVideoFrame2(vsapi->getVideoFrameFormat(a), vsapi->getFrameWidth(a, 0),
+                                       vsapi->getFrameHeight(a, 0), planes, indices, a, core);
+  if (!out) {
+    vsapi->freeFrame(a);
+    vsapi->setFilterError("newVideoFrame2 failed", frameCtx);
+    return nullptr;
+  }
+  VSMap* props = vsapi->getFramePropertiesRW(out);
+  vsapi->mapSetInt(props, "_CadenceStart", g, maReplace);
+  vsapi->mapSetInt(props, "_CadenceRun", k, maReplace);
   vsapi->freeFrame(a);
   return out;
 }
@@ -932,10 +1049,20 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
     d->subY = svi.format.subSamplingH;
     d->vi = svi;  // 帧数与格式都不变，只加属性
     d->sceneThreshold = mapFloat(in, vsapi, "scene_threshold", 0.12f);
-    d->duplicateThreshold = mapFloat(in, vsapi, "duplicate_threshold", 0.005f);
-    // 与插件一致：1.0 表示“全部判重复”，越界钳回。
-    if (d->duplicateThreshold < 0.0f) d->duplicateThreshold = 0.0f;
-    if (d->duplicateThreshold > 1.0f) d->duplicateThreshold = 1.0f;
+  } else if (mode == Mode::Cadence) {
+    // 一拍二 / 一拍三检测同样只吃平面 YUV。
+    if (svi.format.colorFamily != cfYUV || svi.format.numPlanes != 3) {
+      vsapi->freeNode(node);
+      delete d;
+      vsapi->mapSetError(out, PKG_NS ": Cadence needs a 3-plane YUV source");
+      return;
+    }
+    d->subX = svi.format.subSamplingW;
+    d->subY = svi.format.subSamplingH;
+    d->vi = svi;
+    d->cadenceThreshold = mapFloat(in, vsapi, "cadence_threshold", 0.005f);
+    if (d->cadenceThreshold < 0.0f) d->cadenceThreshold = 0.0f;
+    if (d->cadenceThreshold > 1.0f) d->cadenceThreshold = 1.0f;
   } else {
     if (svi.format.colorFamily != cfYUV || svi.format.numPlanes != 3) {
       vsapi->freeNode(node);
@@ -975,18 +1102,22 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
   if (!initCuda(*d, error))
     snprintf(d->initError, sizeof d->initError, PKG_NS ": %s", error.c_str());
 
-  VSFilterDependency deps[1] = {{node, mode == Mode::Scene ? rpGeneral : rpStrictSpatial}};
+  VSFilterDependency deps[1] = {
+      {node, (mode == Mode::Scene || mode == Mode::Cadence) ? rpGeneral : rpStrictSpatial}};
   const char* name = mode == Mode::Copy     ? PKG_NS ".Copy"
                      : mode == Mode::ToRgb  ? PKG_NS ".ToRGB"
                      : mode == Mode::FromRgb ? PKG_NS ".FromRGB"
                      : mode == Mode::Scene  ? PKG_NS ".Scene"
+                     : mode == Mode::Cadence ? PKG_NS ".Cadence"
                                              : PKG_NS ".Interp";
   VSFilterGetFrame get = mode == Mode::Interp ? getFrameInterp
                           : mode == Mode::Scene ? getFrameScene
-                                                : getFrame;
-  VSNode* outNode = vsapi->createVideoFilterEx2(
-      name, &d->vi, get, freeFilter, mode == Mode::Scene ? fmUnordered : fmParallel, ffGPUOutput,
-      deps, 1, d, core);
+                          : mode == Mode::Cadence ? getFrameCadence
+                                                 : getFrame;
+  const VSFilterMode filterMode =
+      (mode == Mode::Scene || mode == Mode::Cadence) ? fmUnordered : fmParallel;
+  VSNode* outNode = vsapi->createVideoFilterEx2(name, &d->vi, get, freeFilter, filterMode,
+                                                ffGPUOutput, deps, 1, d, core);
   if (!outNode) {
     vsapi->freeNode(node);
     delete d;
@@ -1016,6 +1147,10 @@ void VS_CC createScene(const VSMap* in, VSMap* out, void*, VSCore* core, const V
   createCommon(in, out, Mode::Scene, core, vsapi);
 }
 
+void VS_CC createCadence(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI* vsapi) {
+  createCommon(in, out, Mode::Cadence, core, vsapi);
+}
+
 }  // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
@@ -1035,8 +1170,10 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   vspapi->registerFunction("FromRGB",
                            "clip:vnode:gpu;subsampling:int:opt;depth:int:opt;matrix:int:opt;",
                            "clip:vnode:gpu;", createFromRgb, nullptr, plugin);
-  // 切镜/重复帧检测：不改帧数与格式，只往帧属性写 _SceneChangeNext / _DuplicateNext。
-  vspapi->registerFunction("Scene",
-                           "clip:vnode:gpu;scene_threshold:float:opt;duplicate_threshold:float:opt;",
+  // 切镜检测：不改帧数与格式，只往帧属性写 _SceneChangeNext。
+  vspapi->registerFunction("Scene", "clip:vnode:gpu;scene_threshold:float:opt;",
                            "clip:vnode:gpu;", createScene, nullptr, plugin);
+  // 一拍二 / 一拍三检测：只写 _CadenceStart / _CadenceRun，帧数与像素不变。
+  vspapi->registerFunction("Cadence", "clip:vnode:gpu;cadence_threshold:float:opt;",
+                           "clip:vnode:gpu;", createCadence, nullptr, plugin);
 }

@@ -4,6 +4,11 @@
 // thresholds, the same held slots -- but every picture stays on the device: slot 0 shares the source
 // planes, a held slot is one GPU copy (its source frame was handed to the foreign side, so its planes
 // cannot be shared), and an interpolated slot goes yuv -> packed RGBA -> the VFG session -> yuv.
+//
+// Cadence: when k7's GPU_CADENCE stage marked a repeat group [g, g+k-1] (on-two / on-three), the
+// interpolation for the whole group runs against (g, g+k) instead of (srcA, srcA+1), so the motion
+// is spread over the group's k*multi output frames. The engine is asked for the whole group once
+// (FrameMultiplier = k*multi) and every output frame reads its own in-between.
 
 #include "vfg_gpu_stage.h"
 
@@ -30,6 +35,11 @@ using fg::FB_SUPPRESSED;
 using fg::FB_TAIL;
 using fg::SceneMeasure;
 
+// One step of the cadence search either side of the current frame.
+constexpr int kCadenceSpan = 2;
+// The engine writes its in-betweens into dst[8]; a group cannot ask for more.
+constexpr int kMaxDst = 8;
+
 struct Decision {
   bool sceneCut = false;
   bool duplicate = false;
@@ -52,16 +62,8 @@ bool decide(Stage& stage, FilterData* data, const VSFrame* a, const VSFrame* b,
   if (haveCutNext || haveCutPrev) data->sceneMode.store(1);
   decision.external = data->sceneMode.load() == 1;
 
-  // Duplicate flags from an outside detector; when present they own the duplicate decision and the
-  // block-max measurement is skipped (k7's GPU-resident Scene stage writes them next to the cut
-  // flags).
-  int64_t dupNext = 0, dupPrev = 0;
-  const bool haveDupNext = fg::framePropInt(vsapi, a, "_DuplicateNext", dupNext);
-  const bool haveDupPrev = fg::framePropInt(vsapi, b, "_DuplicatePrev", dupPrev);
-  const bool externalDuplicate = haveDupNext || haveDupPrev;
-
   const bool runBuiltin = !decision.external && data->sceneThreshold > 0.0;
-  const bool checkDuplicate = data->duplicateThreshold > 0.0 && !externalDuplicate;
+  const bool checkDuplicate = data->duplicateThreshold > 0.0;
   decision.duplicateAll = checkDuplicate && data->duplicateThreshold >= 1.0;
   const bool measure = runBuiltin || (checkDuplicate && !decision.duplicateAll);
   if (measure && !measurePair(stage, ia, ib, format, decision.measure, error)) return false;
@@ -77,11 +79,8 @@ bool decide(Stage& stage, FilterData* data, const VSFrame* a, const VSFrame* b,
     }
     decision.sceneCut = decision.measure.hog >= data->sceneThreshold;
   }
-  decision.duplicate = externalDuplicate
-                           ? ((haveDupNext && dupNext != 0) || (haveDupPrev && dupPrev != 0))
-                           : (decision.duplicateAll ||
-                              (checkDuplicate &&
-                               decision.measure.blockMax < data->duplicateThreshold));
+  decision.duplicate = decision.duplicateAll ||
+                       (checkDuplicate && decision.measure.blockMax < data->duplicateThreshold);
   return true;
 }
 
@@ -145,11 +144,22 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const int mult = data->multi;
   const int srcA = n / mult;
   const int slot = n % mult;
+  const int last = data->numFrames > 0 ? data->numFrames - 1 : -1;
 
   if (activationReason == arInitial) {
-    vsapi->requestFrameFilter(srcA, data->node, frameCtx);
-    if (slot != 0 && (data->numFrames < 0 || srcA + 1 < data->numFrames))
-      vsapi->requestFrameFilter(srcA + 1, data->node, frameCtx);
+    if (mult == 1) {
+      vsapi->requestFrameFilter(srcA, data->node, frameCtx);
+      return nullptr;
+    }
+    // Repeat groups need frames either side of srcA: the group head and the first frame after it.
+    // Request the plain and the exportable copy of the window; a frame outside it is not needed by
+    // the group [srcA-2, srcA+3].
+    for (int i = srcA - kCadenceSpan; i <= srcA + kCadenceSpan + 1; ++i) {
+      if (i < 0) continue;
+      if (last >= 0 && i > last) continue;
+      vsapi->requestFrameFilter(i, data->node, frameCtx);  // plain: properties / group head
+      vsapi->requestFrameFilter(i, data->node, frameCtx);  // exportable: engine pair
+    }
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
@@ -162,9 +172,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   std::lock_guard<std::mutex> guard(stage->lock);
   std::string error;
 
-  // Slot 0 is the source frame itself with a new property map. Nothing is taken from the foreign
-  // side, so the output shares the source planes.
-  if (slot == 0 || mult == 1) {
+  // mult=1 is "no interpolation": every frame is itself.
+  if (mult == 1) {
     const VSFrame* a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
     if (!a) {
       fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
@@ -180,28 +189,77 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
 
+  // Cadence: read the repeat group this frame belongs to. Absent properties mean "no cadence
+  // stage" and every frame is its own group (the old per-pair behaviour). A frame inside a group
+  // that is not its head is an interpolated slot, even at slot 0.
+  const VSFrame* plainA = vsapi->getFrameFilter(srcA, data->node, frameCtx);
+  if (!plainA) {
+    fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
+    return nullptr;
+  }
+  int64_t groupStart = srcA;
+  int64_t run = 1;
+  if (fg::framePropInt(vsapi, plainA, "_CadenceStart", groupStart) &&
+      fg::framePropInt(vsapi, plainA, "_CadenceRun", run)) {
+    if (groupStart < 0 || groupStart > srcA) groupStart = srcA;
+    if (run < 1) run = 1;
+    if (run > kCadenceSpan + 1) run = kCadenceSpan + 1;
+    // No distinct frame after the group (end of clip, unknown length): keep the per-pair path.
+    if (last >= 0 && groupStart + run > last) run = 1;
+    if (run > 1 && groupStart + run > srcA + kCadenceSpan + 1) run = 1;
+  } else {
+    groupStart = srcA;
+    run = 1;
+  }
+  if (run > 1 && run * mult > kMaxDst) run = 1;  // the session has only dst[8]
+
+  const int64_t j = int64_t(n) - groupStart * mult;
+  if (j == 0) {
+    // First frame of its group: the source itself.
+    VSFrame* out = repeatSource(vsapi, core, data, plainA, frameCtx);
+    vsapi->freeFrame(plainA);
+    return out;
+  }
+
   // The tail: there is no frame after this one to interpolate against, so the source frame is held.
-  if (!(data->numFrames < 0 || srcA + 1 < data->numFrames)) {
-    const VSFrame* a = vsapi->getFrameFilter(srcA, data->node, frameCtx);
-    if (!a) {
-      fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the source frame");
-      return nullptr;
-    }
-    VSFrame* out = holdSource(vsapi, core, data, a, slot, frameCtx);
-    vsapi->freeFrame(a);
+  if (run <= 1 && !(data->numFrames < 0 || srcA + 1 < data->numFrames)) {
+    VSFrame* out = holdSource(vsapi, core, data, plainA, slot, frameCtx);
+    vsapi->freeFrame(plainA);
     if (!out) return nullptr;
     fg::markFrame(out, vsapi, 1, FB_TAIL, 0, slot);
     return out;
   }
 
+  // A cut at the end of the group must not be interpolated across: hold the group head instead.
+  // The flag sits on the group's last frame, which may be srcA itself.
+  bool cutEnd = false;
+  if (run > 1) {
+    const VSFrame* endFrame = plainA;
+    bool ownEnd = false;
+    if (groupStart + run - 1 != srcA) {
+      endFrame = vsapi->getFrameFilter(int(groupStart + run - 1), data->node, frameCtx);
+      ownEnd = true;
+    }
+    if (!endFrame) {
+      vsapi->freeFrame(plainA);
+      fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the group end frame");
+      return nullptr;
+    }
+    int64_t cut = 0;
+    cutEnd = fg::framePropInt(vsapi, endFrame, "_SceneChangeNext", cut) && cut != 0;
+    if (ownEnd) vsapi->freeFrame(endFrame);
+  }
+  vsapi->freeFrame(plainA);
+
+  const int pairA = int(run > 1 ? groupStart : srcA);
+  const int pairB = int(run > 1 ? groupStart + run : srcA + 1);
   char msg[512] = {};
-  const VSFrame* a = stage->vk->getExportableFrameFilter(srcA, data->node, frameCtx, msg, sizeof msg);
+  const VSFrame* a = stage->vk->getExportableFrameFilter(pairA, data->node, frameCtx, msg, sizeof msg);
   if (!a) {
     fgFrameError(vsapi, frameCtx, msg[0] ? msg : FG_NS ": getExportableFrameFilter(a) failed");
     return nullptr;
   }
-  const VSFrame* b =
-      stage->vk->getExportableFrameFilter(srcA + 1, data->node, frameCtx, msg, sizeof msg);
+  const VSFrame* b = stage->vk->getExportableFrameFilter(pairB, data->node, frameCtx, msg, sizeof msg);
   if (!b) {
     vsapi->freeFrame(a);
     fgFrameError(vsapi, frameCtx, msg[0] ? msg : FG_NS ": getExportableFrameFilter(b) failed");
@@ -224,13 +282,14 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // Dolby Vision: the RPU/enhancement layer is not in these planes; interpolating would invent
   // pictures the renderer cannot tone map. Hold the real frame, exactly like the CPU path.
   Decision decision;
-  const bool holdOnly = format.dolbyVision;
-  if (!holdOnly && !decide(*stage, data, a, b, ia, ib, format, decision, error)) {
+  const bool holdOnly = format.dolbyVision || cutEnd;
+  if (!holdOnly && run <= 1 && !decide(*stage, data, a, b, ia, ib, format, decision, error)) {
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
+  if (run > 1) decision.sceneCut = cutEnd;
 
   VSFrame* out = stage->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height, a,
                                              core);
@@ -262,14 +321,29 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return out;
   }
 
-  // The real interpolation: two source frames into the session's source surfaces, one evaluation,
-  // one result out of its first output surface.
+  // The real interpolation. A cadence group is generated once and every output frame of the group
+  // reads its own in-between; a plain pair asks for the midpoint as before.
   bool prepared = toSourceSlot(*stage, ia, 0, format, error) &&
                   toSourceSlot(*stage, ib, 1, format, error) && sync(*stage, error);
-  if (prepared && !data->session->generateDevice(1, error)) prepared = false;
-  if (prepared && (!bindContext(*stage, error) || !fromDstSlot(*stage, out, 0, format, error) ||
+  int dstSlot = 0;
+  if (prepared && run > 1) {
+    if (stage->cadenceG != pairA || stage->cadenceK != int(run)) {
+      if (!data->session->generateDevice(uint32_t(run * mult - 1), error))
+        prepared = false;
+      else {
+        stage->cadenceG = pairA;
+        stage->cadenceK = int(run);
+      }
+    }
+    dstSlot = int(j) - 1;
+  } else if (prepared && !data->session->generateDevice(1, error)) {
+    prepared = false;
+  }
+  if (prepared && (!bindContext(*stage, error) ||
+                   !fromDstSlot(*stage, out, dstSlot, format, error) ||
                    !publishOutput(*stage, out, error)))
     prepared = false;
+  if (prepared && run <= 1) stage->cadenceG = -1;  // the next group must regenerate
   if (!prepared) {
     vsapi->freeFrame(out);
     vsapi->freeFrame(a);
@@ -284,8 +358,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (data->log || std::getenv("VFG_TIMING")) {
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[vvfg] frame %d src %d/%d slot %d gpu-resident %.2f ms\n", n, srcA,
-                 srcA + 1, slot, ms);
+    std::fprintf(stderr, "[vvfg] frame %d src %d/%d slot %d group %d/%d gpu-resident %.2f ms\n", n,
+                 srcA, srcA + 1, slot, int(groupStart), int(run), ms);
   }
   vsapi->freeFrame(a);
   vsapi->freeFrame(b);

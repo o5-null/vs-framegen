@@ -26,7 +26,7 @@ v, h = ramp(True), ramp(False)
 src = core.std.Splice([v, v, h, h, v])
 gpu = core.std.GPUUpload(src)
 feed = core.vsgpucopy.Scene(gpu) if mode == "new" else gpu
-opts = dict(scene_threshold=0.0, duplicate_threshold=0.0) if mode == "new" else {}
+opts = dict(scene_threshold=0.0) if mode == "new" else {}
 fg = core.vvfg.FrameGen(feed, multi=2, **opts)
 out = core.std.GPUDownload(fg)
 

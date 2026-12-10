@@ -25,7 +25,7 @@ def ramp(vertical):
 static = core.std.BlankClip(width=640, height=360, length=4, format=vs.YUV420P8,
                             color=[80, 128, 128])
 g = core.std.GPUUpload(static)
-s = core.vsgpucopy.Scene(g, scene_threshold=0.12, duplicate_threshold=0.005)
+s = core.vsgpucopy.Scene(g, scene_threshold=0.12)
 d = core.std.GPUDownload(s)
 rows = [props(d, n) for n in range(4)]
 print("static flags:", [(r[0], r[1]) for r in rows])
@@ -40,8 +40,8 @@ s2 = core.vsgpucopy.Scene(core.std.GPUUpload(cut))
 d2 = core.std.GPUDownload(s2)
 flags = [(props(d2, n)[0], props(d2, n)[1]) for n in range(4)]
 print("cut flags:", flags)
-assert flags[0] == (0, 1), "identical neighbours must be duplicate, not cut"
-assert flags[1] == (1, 0), "orientation jump must be cut, not duplicate"
-assert flags[2] == (0, 1), "identical neighbours must be duplicate"
-assert flags[3] == (0, 0), "tail frame has no successor"
+assert flags[0][0] == 0, "identical neighbours must not cut"
+assert flags[1][0] == 1, "orientation jump must cut"
+assert flags[2][0] == 0, "identical neighbours must not cut"
+assert flags[3][0] == 0, "tail frame has no successor"
 print("OK")

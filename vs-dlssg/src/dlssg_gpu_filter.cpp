@@ -231,14 +231,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
 
-  // Cut/duplicate flags from an outside detector (k7's GPU-resident Scene stage) own the decision;
-  // the device measurement only runs when neither side supplied them.
+  // Cut flags from an outside detector (k7's GPU_SCENE stage) own the cut decision; the device
+  // measurement only runs when neither side supplied them.
   int64_t probe = 0;
   const bool haveExternal =
       fg::framePropInt(vsapi, pair.a, "_SceneChangeNext", probe) ||
-      fg::framePropInt(vsapi, pair.b, "_SceneChangePrev", probe) ||
-      fg::framePropInt(vsapi, pair.a, "_DuplicateNext", probe) ||
-      fg::framePropInt(vsapi, pair.b, "_DuplicatePrev", probe);
+      fg::framePropInt(vsapi, pair.b, "_SceneChangePrev", probe);
   fg::SceneMeasure measure;
   const bool needsMeasure =
       !haveExternal && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);

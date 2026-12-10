@@ -1,90 +1,93 @@
-# 切镜/去重从 vsfg 移出，改为 k7 的 GPU 驻留公用阶段（2026-12-10）
+# 切镜/节奏检测移入 k7，去重改为节奏检测（2026-12-10）
 
-## 1. 需求与取舍
+## 1. 需求演进
 
-用户（原文）：「把切镜去重逻辑从 vsfg 中移出，改为 k7 的公用函数，当前是全驻留所以应该不会有任何性能损耗」。
-表单选择 A，备注原文：「把 dlssg 和 vfg 的之前新增的 HOG 切镜和去重提取出来移到 k7 内做成 GPU 驻留检测」。
-
-取舍（可逆）：
-
-- 驻留链（`Resident=1/2`）上的 `vvfg` / `vdlssg`：检测移出到 k7，插件只读帧属性。
-- 非驻留链与旧 DLL：保留插件内建检测（`fg_scene.cpp measureScene` / `vfg_gpu` 的
-  `measurePair`），因为那是唯一能覆盖 CPU 路径的实现；若确认不再需要可再删。
-- 只移 HOG 切镜 + 重复帧测量，不引入"删帧/改时间轴"（那属于 `DEDUP` 离线路线）。
+1. 最初（m00001 / m00139）：把 vsfg 的 HOG 切镜与重复帧检测移出，做成 k7 的 GPU 驻留公用函数。
+2. 中途（m00534）：检测不应由 `FRAMEGEN_VPY` 隐式插入，要在 `.vpy` 里显式调用 k7 公用函数；
+   切镜通过参数告诉插帧组件，去重应在流上处理。
+3. 最终（m00538 / 表单 m00551）：**重复帧去除不需要了**，替代为一拍二 / 一拍三检测；
+   节奏交给 framegen，作为帧属性传入，插件跳 k 帧取真正的下一张做插值；公用函数拆成
+   `GPU_SCENE`（切镜）与 `GPU_CADENCE`（节奏）两个。
 
 ## 2. 实现
 
-### 2.1 新插件阶段 `vsgpucopy.Scene`
+### 2.1 vsgpucopy 的两个新阶段
 
 `vs-dlssg/src/vsgpu_pilot.cpp`：
 
-- `enum class Mode { Copy, ToRgb, FromRgb, Interp, Scene }`；`Scene` 只收 3 平面 YUV。
-- `getFrameScene(n)`：
-  - `arInitial` 对 `n` 请求两次（一次给透传的原帧、一次给 `getExportableFrameFilter` 的导出版），
-    并按 `numFrames` 守 `n+1`（尾帧不请求，避免自己比自己误判重复）；
-  - `arAllFramesReady`：`cuCtxSetCurrent` → `d->lock` 串行化（节点是 `fmUnordered`）→
-    `getFrameFilter(n)` / `getExportableFrameFilter(n)` / `getExportableFrameFilter(n+1)` →
-    逐平面 `waitInput` → `measureScenePair` → 释放导出帧 →
-    `newVideoFrame2(..., {a,a,a}, {0,1,2}, a, core)` 共享原帧平面 → 写
-    `_SceneChangeNext` / `_DuplicateNext`（含 0，每帧都写）。
-  - 不调用 `setGPUPlaneProducer`（共享平面时是 fatal）；返回帧仍是 GPU 驻留帧。
-- `measureScenePair`：`exportGPUPlane` → CUDA import → `memsetD8Async` →
-  `scene_measure` 核（16×16 网格，step=4）→ D2H 回读 `sizeof(VfgGpuMeasure)`（88 字节）→
-  `cuStreamSynchronize` → 主机归约，口径与 `vfg_gpu.cpp` / `fg_scene.cpp` 逐句一致：
-  9 个方向 bin、coverage ≥ 5% 采样、`hog = 0.5·Σ|hA/ΣA − hB/ΣB|`，
-  `cut = scene>0 && hog>=scene`，`duplicate = !cut && duplicate>0 && blockMax<duplicate`。
-- `createCommon` 的 `Scene` 分支读 `scene_threshold`（0.12）/`duplicate_threshold`（0.005，钳 0..1）；
-  依赖改成 `rpGeneral`，filterMode 改成 `fmUnordered`（与 vvfg 的 GPU 节点一致）。
-- 注册：`vsgpucopy.Scene(clip:vnode:gpu; scene_threshold:float:opt; duplicate_threshold:float:opt;)`。
+- `Mode::Scene`（切镜）：对 `(n, n+1)` 的亮度跑 `scene_measure`（step=4，16×16 网格），
+  主机回读 88 字节，`hog = 0.5·Σ|hA/ΣA − hB/ΣB|`，`cut = hog ≥ scene_threshold`；
+  输出帧共享原帧平面，只写 `_SceneChangeNext`（每帧都写，含 0）。
+- `Mode::Cadence`（节奏）：按 `blockMax < cadence_threshold` 判定帧 `i` 与 `i-1` 重复，
+  边界结果按对缓存；对每个输出帧求组 `[g, g+k-1]`（k ≤ 3），写
+  `_CadenceStart` / `_CadenceRun`。窗口只需 `[n-2, n+3]`。
+- 两者都是 `rpGeneral` + `fmUnordered` + 实例锁；`initCuda` 为两者分配测量块并要求 cubin
+  带 `scene_measure`。
 
-### 2.2 插件侧只读属性
+### 2.2 插件侧
 
-- `vs-dlssg/src/fg_pair.cpp` `decidePairFromMeasure`：读 `_DuplicateNext`(a) /
-  `_DuplicatePrev`(b) 得 `externalDuplicate`；存在时 `checkDuplicate=false`，
-  `duplicate` 直接取属性；cut 仍读 `_SceneChangeNext` / `_SceneChangePrev`。
-- `vs-dlssg/src/vfg_gpu_filter.cpp` `decide()`：同样读取 duplicate 属性，存在时跳过 `measurePair`。
-- `vs-dlssg/src/dlssg_gpu_filter.cpp`：先探测四种属性得 `haveExternal`，
-  `needsMeasure = !haveExternal && (sceneThreshold>0 || duplicateThreshold>0)`，
-  把 `needsMeasure ? &measure : nullptr` 交给 `decidePairFromMeasure`。
-- CPU 路径 `fg_filter.cpp` 不改，仍走 `fg_scene.cpp`。
+- `fg_pair.cpp` / `vfg_gpu_filter.cpp` / `dlssg_gpu_filter.cpp`：切镜只读
+  `_SceneChangeNext` / `_SceneChangePrev`，存在即不再测量；删掉上一版临时加的
+  `_DuplicateNext/_DuplicatePrev` 读法。
+- `vfg_gpu_filter.cpp`（vvfg GPU 驻留）：读 `_CadenceStart/_CadenceRun`，对组用
+  `(g, g+k)` 整组插值——引擎 `FrameMultiplier = k*multi`，输出第 j 帧取 `dst[j-1]`，
+  同组只生成一次（`Stage.cadenceG/cadenceK` 缓存）。`k*multi > 8`、组后没有不同帧、
+  组尾是切镜时退回逐对插值 / 整组复制。
+- `dlssg_gpu_filter.cpp`：只接切镜，节奏暂未接入（仍逐对插值）。
 
-### 2.3 k7 公用函数
+### 2.3 k7
 
 `k7sfunc/src/k7sfunc/mod_vpy.py`：
 
-- 新增导出 `GPU_SCENE(input, *, scene_threshold=0.12, duplicate_threshold=0.005, script_file=None)`：
-  `VPY_LOAD_PLUGIN("vsgpucopy", …)` 后 `core.vsgpucopy.Scene(input, …)`；加入 `__all__`。
-- `FRAMEGEN_VPY` 在 `_announce_engine(...)` 之后插入：`chain.resident` 且引擎在
-  `("vvfg","vdlssg")` 且 `src.format.color_family != vs.RGB` 时，`src = GPU_SCENE(src, …)`，
-  成功则把已存在的 `args["scene_threshold"]` / `args["duplicate_threshold"]` 置 0，
-  并记 `detect` 阶段；`vs.Error` 则 `_warn` 一次并保留插件内建检测。
-- 部署副本 `vk-interop/dev/mpv-playkit-resident/Lib/site-packages/k7sfunc/mod_vpy.py` 已同步
-  （与源码 md5 一致 `f8884e99ad1c…`）。
+- `GPU_SCENE(input, *, scene_threshold=0.12, script_file=None)`；
+- `GPU_CADENCE(input, *, cadence_threshold=0.005, script_file=None)`；
+  两者都在插件缺失/未编对应模式时捕获 `vs.Error`、`_warn` 一次并返回原 clip。
+- 删除 `FRAMEGEN_VPY` 内部自动插入的检测块；两个函数加入 `__all__`。
 
-### 2.4 构建与部署
+### 2.4 模板（显式调用）
 
-- `vs-dlssg/src/build_pilot.bat` 重建 `vsgpucopy.dll` + `vsgpu_kernels.cubin`（sm_86）。
-- `vk-interop/build.ps1` 部署表新增 `vs-dlssg\bin\vsgpucopy.dll → vs-plugins\vsgpucopy.dll`。
-- 本机已把 `vsgpucopy.dll` 复制到
-  `vk-interop/dev/mpv-playkit-resident/vs-plugins` 与 `dev/mpv/vs-plugins`。
+`MEMC_VFG_NV.vpy` / `MEMC_DLSSG_NV.vpy`（k7sfunc 源模板与 `dev/mpv`、
+`vk-interop/dev/mpv-playkit-resident` 两个部署包）：
 
-## 3. 验证（证据）
+```python
+clip = core.std.GPUUpload(video_in) if Resident else video_in
+clip = k7f.GPU_SCENE(clip, scene=Scene, script_file=__file__) if Resident else clip
+clip = k7f.GPU_CADENCE(clip, script_file=__file__) if Resident else clip
+out = k7f.FRAMEGEN_VPY(clip, __file__, …, resident=Resident, stack=bool(Resident),
+                       scene=Scene, duplicate=0 if Resident else Dup)
+out = core.std.GPUDownload(out) if Resident == 1 else out
+```
+
+驻留时 `duplicate=0`，插件不再做重复帧测量/整组复制；非驻留仍用插件自己的阈值。
+两个部署包的 `Resident` 默认仍为 2。
+
+## 3. 验证
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
-| Scene 节点行为 | `C:\\msys64\\clang64\\bin\\python.exe vk-interop\\test\\pilot_scene.py` | `static flags: [(0,1),(0,1),(0,1),(0,0)]`、`cut flags: [(0,1),(1,0),(0,1),(0,0)]`、`OK`；像素透传逐字节相同 |
-| 三个改动 TU 编译 | 临时 `cl /c`（vvfg / vdlssg 两套宏） | `fg_pair.cpp`、`vfg_gpu_filter.cpp`、`dlssg_gpu_filter.cpp` 全部编译通过（仅 `dlssg_gpu_filter.cpp:84` 既有 C4267 警告） |
-| vvfg 旧/新输出一致 | `vvfg_props_e2e.py old` vs `new` | 10/10 帧字节相同；旧插件打印"falling back to built-in"，新插件无该 warning（说明属性生效） |
-| k7 导出 | `import k7sfunc; GPU_SCENE` | `True k7sfunc.mod_vpy` |
+| 切镜 | `test/pilot_scene.py` | 静态无切镜；朝向突变在第 1 帧给出 `_SceneChangeNext=1`；像素透传；`OK` |
+| 节奏 | `test/pilot_cadence.py` | 一拍二 `(0,2)(0,2)(2,2)(2,2)(4,2)(4,2)`；一拍三 `(0,3)×3 + (3,3)×3`；`OK` |
+| vvfg 跨组插值 | `test/vvfg_cadence.py` | 4 帧源 `[V,V,H,H]`、multi=2 → 8 帧；采样 `8,224,224 → 54,101,197 → 77,71,149 → 86,43,111 → 72,8,72`，组内逐步过渡，不再停一格 |
+| 切镜属性等价 | `test/vvfg_props_e2e.py new` | 与旧插件（内建检测）10/10 帧字节相同 |
+| 插件编译 | `_b.bat`（临时） | `vvfg`、`vdlssg` 链接通过；`vsgpucopy` 通过 |
 
-`pilot_scene.py` 与 `vvfg_props_e2e.py` 保留为回归用例；`probe_*` 临时脚本已删除。
+注：vvfg 跨组插值测试样例里最后两个源帧是片尾的重复组，没有"下一张不同帧"，按设计退回
+逐对插值，所以 4..7 帧基本停在 H。
 
-## 4. 已知限制 / 后续
+## 4. 部署
 
-- `vdlssg` 只做了编译验证；其属性探测逻辑与 `vfg_gpu_filter` 相同，且共用 `fg_pair` 的
-  `decidePairFromMeasure`（已在 vvfg E2E 覆盖）。如需逐字节对照，补一条 `vdlssg` 的 E2E。
-- `vdlssg` + `sr=` 时 `src` 已转 RGBS，Scene 跳过，仍用插件内建检测（行为不变）。
-- 插件内建检测代码暂时保留作回退；若要彻底"移出"，下一步删 `vfg_gpu` 的 `measurePair`
-  调用与 `fg_scene.cpp` 的 HOG 实现（会同时影响 CPU 路径，属于单独决策）。
-- `vsgpucopy` 仍未申报 `reserveGPUMemory`（试点插件原有缺口），多导入一张源帧的显存
-  预算在 10 GB 卡上可能偏小；如出现预算告警再补。
+- `vs-dlssg/bin/{vvfg.dll, vdlssg.dll, vsgpucopy.dll, vsgpu_kernels.cubin}` 已复制到
+  `vk-interop/dev/mpv-playkit-resident/vs-plugins` 与 `dev/mpv/vs-plugins`；
+- k7sfunc `mod_vpy.py` 已同步到两个包的 `Lib/site-packages/k7sfunc/`；
+- `vk-interop/build.ps1` 部署表含 `vsgpucopy.dll`。
+
+## 5. 已知限制 / 后续
+
+- `vdlssg` 的节奏（跨组插值）尚未接入：现在会忽略 `_CadenceStart/_CadenceRun`，按逐对插值。
+  接入点同 vvfg，但它的 `residentRun` 走 pass1/pass2 两步。
+- vvfg 组内插值要求 `k*multi ≤ 8`（引擎只有 8 个输出面），超出退回逐对；
+  一拍三 + multi=3 正好 9，会用逐对。
+- 节奏检测每帧最多新测 1 条边界（缓存），但窗口请求 6 帧（明文+导出各一次），
+  在 10 GB 卡上未见显存问题；4K 大倍率仍需实测。
+- 插件内建 `duplicate_threshold`（CPU/非驻留路径）保留未删。
+- mpv 播放链路不删帧：去重仍不可能改变输出帧数，这一点与 `DEDUP` 的离线删帧区分开。

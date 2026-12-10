@@ -59,6 +59,10 @@ struct Stage {
   bool eightBit = false;
   bool log = false;
   std::mutex lock;  // 会话只有两张源面和八个输出面，同一时刻只能有一对在用
+
+  // 一拍二/三：同一重复组只生成一次，组内各输出帧直接取 dst[j-1]。
+  int cadenceG = -1;
+  int cadenceK = 0;
 };
 
 // ---- device half (vfg_gpu.cpp) ----

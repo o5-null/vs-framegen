@@ -152,18 +152,8 @@ PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const V
   if (haveCutNext || haveCutPrev) data->sceneMode.store(1);
   decision.external = data->sceneMode.load() == 1;
 
-  // Duplicate flags from an outside detector (k7's GPU-resident scene stage writes
-  // _DuplicateNext/_DuplicatePrev next to the _SceneChange* pair). When present, they own the
-  // duplicate decision the same way _SceneChange* owns the cut decision, and the block-max
-  // measurement is skipped.
-  int64_t dupNext = 0;
-  int64_t dupPrev = 0;
-  const bool haveDupNext = fg::framePropInt(vsapi, a, "_DuplicateNext", dupNext);
-  const bool haveDupPrev = fg::framePropInt(vsapi, b, "_DuplicatePrev", dupPrev);
-  const bool externalDuplicate = haveDupNext || haveDupPrev;
-
   const bool runBuiltin = !decision.external && data->sceneThreshold > 0.0;
-  const bool checkDuplicate = data->duplicateThreshold > 0.0 && !externalDuplicate;
+  const bool checkDuplicate = data->duplicateThreshold > 0.0;
   // 1.0 is the top of the block-max scale, so it asks for "every pair is a duplicate". Answering
   // that without measuring keeps the promise even where blockMax itself can exceed 1.0 (superwhite
   // codes in limited range scale past the nominal top), which a strict `<` would not catch.
@@ -192,11 +182,8 @@ PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const V
     }
     decision.sceneCut = decision.measure.hog >= data->sceneThreshold;
   }
-  decision.duplicate = externalDuplicate
-                           ? ((haveDupNext && dupNext != 0) || (haveDupPrev && dupPrev != 0))
-                           : (decision.duplicateAll ||
-                              (checkDuplicate &&
-                               decision.measure.blockMax < data->duplicateThreshold));
+  decision.duplicate = decision.duplicateAll ||
+                       (checkDuplicate && decision.measure.blockMax < data->duplicateThreshold);
   return decision;
 }
 
