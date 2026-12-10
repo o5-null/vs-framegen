@@ -138,8 +138,14 @@
   方向直方图距离，写 `_SceneChangeNext`；插件只读属性，不再自己测。
 - **节奏**：`k7f.GPU_CADENCE(clip, cadence_threshold)` → `vsgpucopy.Cadence`，标出
   `_CadenceStart`（组首）/`_CadenceRun`（组长度 1..3），即一拍二 / 一拍三。
-  插件对组 `[g, g+k-1]` 用 `(g, g+k)` 整组插值（`FrameMultiplier = k*multi`），
-  组内每个输出取对应 in-between，帧数不变、时间轴不变。
+  实际处理就是“去重 + 拉长插值 + 复制保帧率”：
+  1. 组 `[g, g+k-1]` 内只保留 g，重复的 k-1 帧概念上删掉；
+  2. 用 `g → g+k` 这个大区间按 `multi` 个位置切分，第 p 个位置 `t = p/multi`；
+  3. 每个位置重复 k 次，所以输出帧数仍是 `N × multi`、时长和帧率都不变。
+
+  对输出帧号 n：`j = n - g*multi`，`p = ⌊j/k⌋`；`p=0` 输出 g，否则输出第 p 个插值帧。
+  例（源 `A A B B C C`，multi=2）：`A A i(.5) i(.5) B B j(.5) j(.5) C …`，
+  不再是原来的 `A A A A B B`（停两格、动一格）。
 - **去重/删帧不做**：不删帧（mpv 的 `vf=vapoursynth` 输入长度未知，删帧会错位），
   也不再让插件以 `duplicate_threshold` 整组复制；驻留模板传 `duplicate=0` 关闭它。
 - 两个公用函数由 `.vpy` 显式调用，`FRAMEGEN_VPY` 不再隐式插入。

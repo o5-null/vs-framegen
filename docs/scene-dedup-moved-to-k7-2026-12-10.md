@@ -29,10 +29,12 @@
 - `fg_pair.cpp` / `vfg_gpu_filter.cpp` / `dlssg_gpu_filter.cpp`：切镜只读
   `_SceneChangeNext` / `_SceneChangePrev`，存在即不再测量；删掉上一版临时加的
   `_DuplicateNext/_DuplicatePrev` 读法。
-- `vfg_gpu_filter.cpp`（vvfg GPU 驻留）：读 `_CadenceStart/_CadenceRun`，对组用
-  `(g, g+k)` 整组插值——引擎 `FrameMultiplier = k*multi`，输出第 j 帧取 `dst[j-1]`，
-  同组只生成一次（`Stage.cadenceG/cadenceK` 缓存）。`k*multi > 8`、组后没有不同帧、
-  组尾是切镜时退回逐对插值 / 整组复制。
+- `vfg_gpu_filter.cpp`（vvfg GPU 驻留）：读 `_CadenceStart/_CadenceRun`，按
+  **去重 + 拉长插值 + 复制保帧率** 处理：组 `[g, g+k-1]` 只留 g，用 `g → g+k` 按
+  `multi` 个位置切分（t=p/multi），每个位置重复 k 次；输出帧号 n 对应
+  `p = ⌊(n - g*multi)/k⌋`，p=0 输出 g，否则取第 p 个插值帧。引擎
+  `FrameMultiplier = multi`，同组只生成一次（`Stage.cadenceG/cadenceK` 缓存）。
+  组后没有不同帧（片尾）或组尾是切镜时退回逐对插值 / 整组复制。
 - `dlssg_gpu_filter.cpp`：只接切镜，节奏暂未接入（仍逐对插值）。
 
 ### 2.3 k7
@@ -67,7 +69,7 @@ out = core.std.GPUDownload(out) if Resident == 1 else out
 | --- | --- | --- |
 | 切镜 | `test/pilot_scene.py` | 静态无切镜；朝向突变在第 1 帧给出 `_SceneChangeNext=1`；像素透传；`OK` |
 | 节奏 | `test/pilot_cadence.py` | 一拍二 `(0,2)(0,2)(2,2)(2,2)(4,2)(4,2)`；一拍三 `(0,3)×3 + (3,3)×3`；`OK` |
-| vvfg 跨组插值 | `test/vvfg_cadence.py` | 4 帧源 `[V,V,H,H]`、multi=2 → 8 帧；采样 `8,224,224 → 54,101,197 → 77,71,149 → 86,43,111 → 72,8,72`，组内逐步过渡，不再停一格 |
+| vvfg 跨组插值 | `test/vvfg_cadence.py` | 4 帧源 `[V,V,H,H]`、multi=2 → 8 帧：`V,V,i,i,H,H,H,H`（采样 `8,224,224 ×2 → 77,71,149 ×2 → 72,8,72 ×4`），中间帧为 V→H 的中点，不再停一格 |
 | 切镜属性等价 | `test/vvfg_props_e2e.py new` | 与旧插件（内建检测）10/10 帧字节相同 |
 | 插件编译 | `_b.bat`（临时） | `vvfg`、`vdlssg` 链接通过；`vsgpucopy` 通过 |
 
@@ -85,8 +87,8 @@ out = core.std.GPUDownload(out) if Resident == 1 else out
 
 - `vdlssg` 的节奏（跨组插值）尚未接入：现在会忽略 `_CadenceStart/_CadenceRun`，按逐对插值。
   接入点同 vvfg，但它的 `residentRun` 走 pass1/pass2 两步。
-- vvfg 组内插值要求 `k*multi ≤ 8`（引擎只有 8 个输出面），超出退回逐对；
-  一拍三 + multi=3 正好 9，会用逐对。
+- 引擎的 `FrameMultiplier` 只跟 `multi` 走（`multi ≤ 8`），与一拍几无关；一拍三 + multi=3
+  也只生成 2 张插值帧，不会超过 8 个输出面。
 - 节奏检测每帧最多新测 1 条边界（缓存），但窗口请求 6 帧（明文+导出各一次），
   在 10 GB 卡上未见显存问题；4K 大倍率仍需实测。
 - 插件内建 `duplicate_threshold`（CPU/非驻留路径）保留未删。

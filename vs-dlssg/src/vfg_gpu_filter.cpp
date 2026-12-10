@@ -37,9 +37,6 @@ using fg::SceneMeasure;
 
 // One step of the cadence search either side of the current frame.
 constexpr int kCadenceSpan = 2;
-// The engine writes its in-betweens into dst[8]; a group cannot ask for more.
-constexpr int kMaxDst = 8;
-
 struct Decision {
   bool sceneCut = false;
   bool duplicate = false;
@@ -199,8 +196,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   }
   int64_t groupStart = srcA;
   int64_t run = 1;
-  if (fg::framePropInt(vsapi, plainA, "_CadenceStart", groupStart) &&
-      fg::framePropInt(vsapi, plainA, "_CadenceRun", run)) {
+  const bool haveCadence = fg::framePropInt(vsapi, plainA, "_CadenceStart", groupStart) &&
+                           fg::framePropInt(vsapi, plainA, "_CadenceRun", run);
+  if (haveCadence) {
     if (groupStart < 0 || groupStart > srcA) groupStart = srcA;
     if (run < 1) run = 1;
     if (run > kCadenceSpan + 1) run = kCadenceSpan + 1;
@@ -211,11 +209,14 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     groupStart = srcA;
     run = 1;
   }
-  if (run > 1 && run * mult > kMaxDst) run = 1;  // the session has only dst[8]
 
+  // Position inside the group: the group's k source frames share one timeline of `multi`
+  // positions (the engine's FrameMultiplier is multi), and every position is held for k output
+  // frames. That is the "dedup then interpolate, then copy each frame k times" rule.
   const int64_t j = int64_t(n) - groupStart * mult;
-  if (j == 0) {
-    // First frame of its group: the source itself.
+  const int pos = int(j / run);
+  if (pos == 0) {
+    // The group head, repeated for the first k output frames.
     VSFrame* out = repeatSource(vsapi, core, data, plainA, frameCtx);
     vsapi->freeFrame(plainA);
     return out;
@@ -283,13 +284,16 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // pictures the renderer cannot tone map. Hold the real frame, exactly like the CPU path.
   Decision decision;
   const bool holdOnly = format.dolbyVision || cutEnd;
-  if (!holdOnly && run <= 1 && !decide(*stage, data, a, b, ia, ib, format, decision, error)) {
+  // With a cadence stage the cut flags are the only host-side decision left; the built-in
+  // duplicate/cut measurement only runs when the properties are absent.
+  if (!holdOnly && !haveCadence &&
+      !decide(*stage, data, a, b, ia, ib, format, decision, error)) {
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
-  if (run > 1) decision.sceneCut = cutEnd;
+  if (cutEnd) decision.sceneCut = true;
 
   VSFrame* out = stage->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height, a,
                                              core);
@@ -321,21 +325,21 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return out;
   }
 
-  // The real interpolation. A cadence group is generated once and every output frame of the group
-  // reads its own in-between; a plain pair asks for the midpoint as before.
+  // The real interpolation. A cadence group produces its `multi` positions once and every output
+  // frame of the group reads the position it belongs to; a plain pair asks for the midpoint.
   bool prepared = toSourceSlot(*stage, ia, 0, format, error) &&
                   toSourceSlot(*stage, ib, 1, format, error) && sync(*stage, error);
   int dstSlot = 0;
-  if (prepared && run > 1) {
+  if (prepared && haveCadence) {
     if (stage->cadenceG != pairA || stage->cadenceK != int(run)) {
-      if (!data->session->generateDevice(uint32_t(run * mult - 1), error))
+      if (!data->session->generateDevice(uint32_t(mult - 1), error))
         prepared = false;
       else {
         stage->cadenceG = pairA;
         stage->cadenceK = int(run);
       }
     }
-    dstSlot = int(j) - 1;
+    dstSlot = pos - 1;
   } else if (prepared && !data->session->generateDevice(1, error)) {
     prepared = false;
   }
@@ -343,7 +347,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                    !fromDstSlot(*stage, out, dstSlot, format, error) ||
                    !publishOutput(*stage, out, error)))
     prepared = false;
-  if (prepared && run <= 1) stage->cadenceG = -1;  // the next group must regenerate
+  if (prepared && !haveCadence) stage->cadenceG = -1;  // built-in path wrote dst[0]
   if (!prepared) {
     vsapi->freeFrame(out);
     vsapi->freeFrame(a);
