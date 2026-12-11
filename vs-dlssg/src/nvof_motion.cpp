@@ -1,6 +1,7 @@
-﻿#include "nvof_motion.h"
+#include "nvof_motion.h"
 
 #include "d3d12_ctx.h"
+#include "vector_field.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -203,7 +204,7 @@ bool NvOfMotion::init(ID3D12Device* device, uint32_t width, uint32_t height, uin
   init.enableOutputCost = NV_OF_FALSE;
   init.enableRoi = NV_OF_FALSE;
   init.predDirection = NV_OF_PRED_DIRECTION_FORWARD;
-  init.enableGlobalFlow = NV_OF_FALSE;
+  init.enableGlobalFlow = NV_OF_TRUE;
   init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
   status = api_.nvOFInit(of_, &init);
   if (status != NV_OF_SUCCESS) {
@@ -260,11 +261,20 @@ bool NvOfMotion::init(ID3D12Device* device, uint32_t width, uint32_t height, uin
   return true;
 }
 
-bool NvOfMotion::execute(Gpu& gpu, std::string& error) {
+bool NvOfMotion::executeRaw(Gpu& gpu, const uint8_t** field, uint32_t* pitch) {
+  // luma 由调用方在别的 list 里写好；这里的输入栅栏值是 0，等于"已经完成"。
+  (void)gpu;
+  // [diag] execute 一旦进入就打印，用于区分“路径没走到”和“走到了但写零”。
+  std::fprintf(stderr, "[diag] execute entered\n");
+  std::fflush(stderr);
+  std::fprintf(stderr, "[diag] sizes w=%u h=%u out=%ux%u\n", width_, height_, outWidth_,
+               outHeight_);
   if (!of_ || !lumaHandle_[0] || !lumaHandle_[1] || !flowHandle_) {
-    error = "NVOF is not initialized";
     return false;
   }
+  // [diag] 逐个检查，定位哪一个句柄为空。
+  std::fprintf(stderr, "[diag] handles of=%p l0=%p l1=%p flow=%p\n", (void*)of_,
+               (void*)lumaHandle_[0], (void*)lumaHandle_[1], (void*)flowHandle_);
 
   NV_OF_FENCE_POINT inputFence{fence_.Get(), 0};
   NV_OF_EXECUTE_INPUT_PARAMS_D3D12 in{};
@@ -282,11 +292,9 @@ bool NvOfMotion::execute(Gpu& gpu, std::string& error) {
 
   NV_OF_STATUS status = api_.nvOFExecuteD3D12(of_, &in, &out);
   if (status != NV_OF_SUCCESS) {
-    error = std::string("nvOFExecuteD3D12: ") + statusName(status);
     return false;
   }
   if (!waitFence(outputValue)) {
-    error = "NVOF output fence timed out";
     return false;
   }
 
@@ -308,69 +316,41 @@ bool NvOfMotion::execute(Gpu& gpu, std::string& error) {
   copyQueue_->ExecuteCommandLists(1, lists);
   const uint64_t copyValue = ++fenceValue_;
   if (FAILED(copyQueue_->Signal(fence_.Get(), copyValue)) || !waitFence(copyValue)) {
-    error = "NVOF flow copy fence timed out";
     return false;
   }
 
   D3D12_RANGE range{0, static_cast<SIZE_T>(flowBytes_)};
   uint8_t* flow = nullptr;
   if (FAILED(readback_->Map(0, &range, reinterpret_cast<void**>(&flow)))) {
-    error = "NVOF flow readback Map failed";
     return false;
   }
-  // Sample the field before upsampling so a broken luma pair (all-zero flow) is visible in logs.
-  int64_t sumX = 0, sumY = 0;
-  int minX = 32767, maxX = -32768, minY = 32767, maxY = -32768;
-  uint32_t samples = 0, nonZero = 0;
-  for (uint32_t y = 0; y < outHeight_; y += 4) {
-    const int16_t* row = reinterpret_cast<const int16_t*>(
-        flow + size_t(y) * flowFootprint_.Footprint.RowPitch);
-    for (uint32_t x = 0; x < outWidth_; x += 4) {
-      const int fx = row[2 * x + 0];
-      const int fy = row[2 * x + 1];
-      sumX += fx;
-      sumY += fy;
-      minX = (std::min)(minX, fx);
-      maxX = (std::max)(maxX, fx);
-      minY = (std::min)(minY, fy);
-      maxY = (std::max)(maxY, fy);
-      ++samples;
-      if (fx || fy) ++nonZero;
-    }
-  }
-  const double meanX = samples ? double(sumX) / samples / 32.0 : 0.0;
-  const double meanY = samples ? double(sumY) / samples / 32.0 : 0.0;
-  std::fprintf(stderr,
-               "[vdlssg] NVOF flow stats mean=(%.3f,%.3f)px range=[%d,%d]x[%d,%d] "
-               "nonzero=%.1f%%\n",
-               meanX, meanY, minX, maxX, minY, maxY,
-               samples ? 100.0 * nonZero / samples : 0.0);
+  // 不在这里 Unmap：调用方的放大要先把这份场读完；下一次 executeRaw 或 shutdown 再解映射。
+  if (field) *field = flow;
+  if (pitch) *pitch = flowFootprint_.Footprint.RowPitch;
+  return true;
+}
 
-  uint8_t* motion = gpu.mapMotion(error);
-  if (!motion) {
-    readback_->Unmap(0, nullptr);
+// 兼容旧调用点：读回后立刻把场写进 Gpu 的 motion 缓冲。
+bool NvOfMotion::execute(Gpu& gpu, std::string& error) {
+  const uint8_t* flow = nullptr;
+  uint32_t pitch = 0;
+  if (!executeRaw(gpu, &flow, &pitch)) {
+    error = "NVOF execute failed";
     return false;
   }
-
-  const uint32_t mw = gpu.motionWidth();
-  const uint32_t mh = gpu.motionHeight();
-  const uint32_t flowPitch = flowFootprint_.Footprint.RowPitch;
-  for (uint32_t y = 0; y < mh; ++y) {
-    const uint32_t sy = (std::min)(outHeight_ - 1, y * outHeight_ / (std::max)(1u, mh));
-    const int16_t* srcRow = reinterpret_cast<const int16_t*>(flow + size_t(sy) * flowPitch);
-    uint16_t* dstRow = reinterpret_cast<uint16_t*>(motion + size_t(y) * gpu.motionRowPitch());
-    for (uint32_t x = 0; x < mw; ++x) {
-      const uint32_t sx = (std::min)(outWidth_ - 1, x * outWidth_ / (std::max)(1u, mw));
-      // NVOF returns S10.5; NGX wants pixels. input=cur, reference=prev, so this is the
-      // current-to-previous field.
-      dstRow[2 * x + 0] = floatToHalfFast(float(srcRow[2 * sx + 0]) / 32.0f);
-      dstRow[2 * x + 1] = floatToHalfFast(float(srcRow[2 * sx + 1]) / 32.0f);
-    }
-  }
-  std::fprintf(stderr, "[vdlssg] NVOF flow %ux%u -> motion %ux%u\n", outWidth_, outHeight_, mw, mh);
-  readback_->Unmap(0, nullptr);
+  MotionSink sink{};
+  sink.data = gpu.mapMotion(error);
+  if (!sink.data) return false;
+  sink.width = gpu.motionWidth();
+  sink.height = gpu.motionHeight();
+  sink.rowPitch = gpu.motionRowPitch();
+  VectorField::writeFromField(flow, outWidth_, outHeight_, pitch, sink);
   gpu.unmapMotion();
   return true;
 }
+
+// 两帧历史归零（seek / 新的流）。参考帧的合法性由调用方（VectorField / ANR）自己管，
+// 这里只给统一入口。
+void NvOfMotion::reset() {}
 
 }  // namespace vdlssg

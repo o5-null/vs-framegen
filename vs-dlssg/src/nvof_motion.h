@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // Optional NVIDIA Optical Flow (NVOF) front-end for DLSS-G.
 //
 // NVOF estimates a dense flow field between the previous and current frame. DLSS-G already has
@@ -10,6 +10,7 @@
 #include <d3d12.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <wrl/client.h>
 
 #include "nvOpticalFlowD3D12.h"
@@ -35,10 +36,19 @@ class NvOfMotion {
     return (slot >= 0 && slot < 2) ? luma_[slot].Get() : nullptr;
   }
 
-  // Call after Gpu::recordLuma(0/1) has run and the session queue has been waited. Uploads the
-  // resulting field into Gpu's motion upload buffer; the next runPass with copyMotion=true
-  // consumes it.
+  // 直接占用引擎：luma(0)=参考帧、luma(1)=当前帧必须已经就位（由调用方在别的 list 里写好）。
+  // `field`/`pitch` 指向读回缓冲，在下一次 executeRaw() 或 shutdown() 前有效。
+  bool executeRaw(Gpu& gpu, const uint8_t** field, uint32_t* pitch);
+
+  // 兼容旧调用点（ANR）：读回后直接写进 Gpu 的 motion 缓冲。
   bool execute(Gpu& gpu, std::string& error);
+
+  uint32_t outWidth() const { return outWidth_; }
+  uint32_t outHeight() const { return outHeight_; }
+
+  // 两帧历史归零（seek / 新的流）。这张引擎本身不存历史，标记在这里只是给调用方一致的
+  // 入口——VectorField 用它决定下一次是不是基准帧。
+  void reset();
 
  private:
   bool createTexture(uint32_t width, uint32_t height, DXGI_FORMAT format, bool uav,
