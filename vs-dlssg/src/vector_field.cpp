@@ -134,23 +134,53 @@ struct VectorField::Impl {
   std::unique_ptr<NvOfMotion> nvof;
 
   // ---- CUDA ----
+  // 两条方法的差别只在这里：CUDA 用的是一整帧 8 位亮度 + 一层半分辨率金字塔。
   vsgpu::Cu cu;
+  CUcontext cuCtx = nullptr;
   bool cudaLoaded = false;
+  uint32_t halfWidth = 0, halfHeight = 0;
+  size_t fieldBytes = 0;        // 一块矢量缓冲：vx 块 + vy 块
+  bool lumaReady = false;       // 本帧亮度已读进 CPU 侧，可以算
   CUmodule module = nullptr;
-  CUfunction kCoarse = nullptr, kRefine = nullptr;
-  // 显存里的两层亮度（上一帧、当前帧），8 位整帧；两块矢量缓冲交替使用。
-  CUdeviceptr lumaPrev = 0, lumaCur = 0;
-  CUdeviceptr vecA = 0, vecB = 0;
-  std::vector<uint8_t> lumaPrevCpu, lumaCurCpu;
-  std::vector<int16_t> fieldCpu;  // 工作场（CPU）
+  CUfunction kCoarse = nullptr, kRefine = nullptr, kDown = nullptr;
+  CUstream stream = nullptr;
+  CUdeviceptr lumaCur = 0;      // 当前帧整帧亮度
+  CUdeviceptr lumaPrev = 0;     // 上一帧整帧亮度（滚动复制）
+  CUdeviceptr curHalf = 0, prevHalf = 0;
+  CUdeviceptr vecA = 0, vecB = 0;  // 交替：粗层写 A，细层读 A 写 B
+  std::vector<uint8_t> lumaCpu;    // 当前帧亮度（CPU 侧）
+  std::vector<int16_t> fieldCpu;   // 当前帧工作场 vx 块 + vy 块（CPU 侧，供放大读）
 
   void reset() {
-    if (cu.lib) {
-      cudaLoaded = false;
-    }
+    releaseCuda();
     nvof.reset();
     havePrev = false;
+    lumaReady = false;
   }
+
+  void releaseCuda() {
+    if (cu.lib && cudaLoaded) {
+      cu.ctxSetCurrent(cuCtx);
+      if (stream) {
+        cu.streamDestroy(stream);
+        stream = nullptr;
+      }
+      CUdeviceptr* bufs[] = {&lumaCur, &lumaPrev, &curHalf, &prevHalf, &vecA, &vecB};
+      for (CUdeviceptr* p : bufs) {
+        if (*p) {
+          cu.memFree(*p);
+          *p = 0;
+        }
+      }
+      if (module) {
+        cu.moduleUnload(module);
+        module = nullptr;
+        kCoarse = kRefine = kDown = nullptr;
+      }
+    }
+    cudaLoaded = false;
+  }
+
   ~Impl() { reset(); }
 };
 
@@ -254,23 +284,328 @@ bool VectorField::executeNvOf(Gpu& gpu, const MotionSink& sink, std::string& err
 }
 
 // ---------------------------------------------------------------------------
-// CUDA 路径：块匹配。
+// CUDA 路径：块匹配（vector_kernels.cu）。
+//
+// 两级金字塔：整帧 + 半分辨率。半分辨率上先用大半径搜索（快速吃掉大位移），再退回整帧、
+// 以半分辨率结果为中心做小半径细化。工作场落在源帧 1/grid 的格点上，与 NVOF 同格式。
+namespace {
+// 半分辨率层的搜索半径（该层像素）：源帧 48 像素以内的大位移都在这里吃到。
+constexpr int kCoarseRadius = 24;
+// 整帧细化层的残差半径（源帧像素）。
+constexpr int kRefineRadius = 2;
+}  // namespace
+
 bool VectorField::initCuda(std::string& error) {
   Impl& s = *impl_;
   if (!s.cu.load()) {
     error = "cuda driver library not available";
     return false;
   }
-  // 按当前线程的 D3D 设备去找对应 CU / CUDA 设备；这里只做启用，具体上下文留给 execute。
-  error = "cuda vector field path is not wired yet";
-  return false;
+  int count = 0;
+  if (s.cu.deviceGetCount(&count) != CUDA_SUCCESS || count <= 0) {
+    error = "no CUDA device";
+    return false;
+  }
+  // D3D12 插件一般只跑 0 号卡；CUDA 的设备顺序与 DXGI 不一定一致，但首次 execute 时
+  // 没有可靠的 LUID 可比（Gpu 没暴露 adapter），所以按 0 号卡取 primary 上下文。
+  if (s.cu.primaryCtxRetain(&s.cuCtx, 0) != CUDA_SUCCESS || !s.cuCtx) {
+    error = "cuDevicePrimaryCtxRetain failed";
+    return false;
+  }
+  if (s.cu.ctxSetCurrent(s.cuCtx) != CUDA_SUCCESS) {
+    error = "cuCtxSetCurrent failed";
+    return false;
+  }
+  // cubin 与插件 dll 同目录（与 yuv_to_rgb 那份同规则）。
+  const std::wstring cubin =
+      vsgpu::moduleDirectory(GetModuleHandleW(nullptr)) + L"\\vector_kernels.cubin";
+  const std::string cubinUtf8 = vsgpu::toUtf8(cubin);
+  if (s.cu.moduleLoad(&s.module, cubinUtf8.c_str()) != CUDA_SUCCESS) {
+    error = "cuModuleLoad(" + cubinUtf8 + ") failed";
+    return false;
+  }
+  if (s.cu.moduleGetFunction(&s.kCoarse, s.module, "vectorSearchCoarse") != CUDA_SUCCESS ||
+      s.cu.moduleGetFunction(&s.kRefine, s.module, "vectorSearchRefine") != CUDA_SUCCESS ||
+      s.cu.moduleGetFunction(&s.kDown, s.module, "vectorDownsample") != CUDA_SUCCESS) {
+    error = "vector_kernels.cubin is missing vectorSearchCoarse / vectorSearchRefine / "
+            "vectorDownsample";
+    return false;
+  }
+  if (s.cu.streamCreate(&s.stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
+    error = "cuStreamCreate failed";
+    return false;
+  }
+
+  s.halfWidth = (s.width + 1) / 2;
+  s.halfHeight = (s.height + 1) / 2;
+  // 一块矢量缓冲装一层：vx 块 + vy 块，各 工作场格点数 个 int16。
+  // 一块矢量缓冲要同时装下两层的最大尺寸：整帧层是 fieldWidth × fieldHeight，
+  // 半分辨率层按本该层像素宽 halfW 排（内核用它当 stride），可能是 fieldWidth 的
+  // ⌈w/2/grid⌉ 与 ⌈w/grid⌉ 之差，取两者较大者。
+  const size_t fullVecPts = size_t(s.fieldWidth) * s.fieldHeight;
+  const size_t halfVecPtsMax = size_t(s.halfWidth) * s.halfHeight;
+  s.fieldBytes = (std::max)(fullVecPts, halfVecPtsMax) * sizeof(int16_t) * 2;
+  auto alloc = [&](CUdeviceptr* p, size_t bytes, const char* what) {
+    if (s.cu.memAlloc(p, bytes) != CUDA_SUCCESS) {
+      error = std::string("cuMemAlloc(") + what + ") failed";
+      return false;
+    }
+    return true;
+  };
+  const size_t frameBytes = size_t(s.width) * s.height;
+  const size_t halfBytes = size_t(s.halfWidth) * s.halfHeight;
+  if (!alloc(&s.lumaCur, frameBytes, "luma") || !alloc(&s.lumaPrev, frameBytes, "prev luma") ||
+      !alloc(&s.curHalf, halfBytes, "luma half") || !alloc(&s.prevHalf, halfBytes, "prev half") ||
+      !alloc(&s.vecA, s.fieldBytes, "vec A") || !alloc(&s.vecB, s.fieldBytes, "vec B")) {
+    s.releaseCuda();
+    return false;
+  }
+
+  s.lumaCpu.assign(frameBytes, 0);
+  s.fieldCpu.assign(size_t(s.fieldWidth) * s.fieldHeight * 2, 0);
+  s.cudaLoaded = true;
+  return true;
+}
+
+// 把 gpu 当前帧的亮度读进 CPU 侧。彩色纹理是 RGBA8 或 R10G10B10A2，R 通道都在第 0 字节，
+// 每像素 4 字节取首字节，两份格式对「近似灰度」都够用（块匹配只在乎相对亮度）。
+bool VectorField::buildLuma(Gpu& gpu, std::string& error) {
+  Impl& s = *impl_;
+  if (!s.cudaLoaded) {
+    error = "cuda backend is not loaded";
+    return false;
+  }
+  const uint8_t* colour = gpu.mapColor(error);
+  if (!colour) return false;
+  const uint32_t pitch = gpu.colorRowPitch();
+  const uint32_t w = s.width, h = s.height;
+  for (uint32_t y = 0; y < h; ++y) {
+    const uint8_t* src = colour + size_t(y) * pitch;
+    uint8_t* dst = s.lumaCpu.data() + size_t(y) * w;
+    for (uint32_t x = 0; x < w; ++x) dst[x] = src[x * 4];
+  }
+  gpu.unmapColor();
+  s.lumaReady = true;
+  return true;
+}
+
+// 把 CPU 侧的亮度推上显存，跑金字塔块匹配，再把工作场读回来。
+bool VectorField::cudaField(std::string& error) {
+  Impl& s = *impl_;
+  if (s.cu.ctxSetCurrent(s.cuCtx) != CUDA_SUCCESS) {
+    error = "cuCtxSetCurrent failed";
+    return false;
+  }
+  const int fullW = int(s.width), fullH = int(s.height);
+  const int halfW = int(s.halfWidth), halfH = int(s.halfHeight);
+  const int halfGridW = int((s.halfWidth + s.grid - 1) / s.grid);
+  const int halfGridH = int((s.halfHeight + s.grid - 1) / s.grid);
+  const size_t gridPts = size_t(s.fieldWidth) * s.fieldHeight;
+  const size_t halfPts = size_t(halfGridW) * halfGridH;
+
+  // 当前帧整帧亮度上显存。
+  {
+    CUDA_MEMCPY2D mc{};
+    mc.srcMemoryType = CU_MEMORYTYPE_HOST;
+    mc.srcHost = s.lumaCpu.data();
+    mc.srcPitch = size_t(s.width);
+    mc.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    mc.dstDevice = s.lumaCur;
+    mc.WidthInBytes = size_t(s.width);
+    mc.Height = s.height;
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "upload luma failed";
+      return false;
+    }
+  }
+  // 基准帧：上一帧等于当前帧，矢量自然是零场。
+  if (!s.havePrev) {
+    CUDA_MEMCPY2D mc{};
+    mc.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    mc.srcDevice = s.lumaCur;
+    mc.srcPitch = size_t(s.width);
+    mc.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    mc.dstDevice = s.lumaPrev;
+    mc.WidthInBytes = size_t(s.width);
+    mc.Height = s.height;
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "seed previous luma failed";
+      return false;
+    }
+  }
+
+  const int blockX = 16, blockY = 4;
+  auto launch = [&](CUfunction fn, int cols, int rows, void** args) {
+    return s.cu.launchKernel(fn, (cols + blockX - 1) / blockX, (rows + blockY - 1) / blockY, 1,
+                             blockX, blockY, 1, 0, s.stream, args, nullptr) == CUDA_SUCCESS;
+  };  auto downsample = [&](CUdeviceptr src, CUdeviceptr dst) {
+    CUdeviceptr s0 = src, d0 = dst;
+    int sw = fullW, sh = fullH, sp = fullW, dw = halfW, dh = halfH, dp = halfW;
+    void* args[] = {&s0, &sw, &sh, &sp, &d0, &dw, &dh, &dp};
+    return launch(s.kDown, dw, dh, args);
+  };
+  if (!downsample(s.lumaPrev, s.prevHalf) || !downsample(s.lumaCur, s.curHalf)) {
+    error = "vectorDownsample failed";
+    return false;
+  }
+
+  const int step = int(s.grid);
+  // 两个矢量缓冲都按「本层宽 × 本层高」的整块排：半分辨率层是 halfW × halfH，
+  // 整帧层是 fieldWidth × fieldHeight。
+  const size_t halfVecPts = size_t(halfW) * halfH;
+  const CUdeviceptr halfA = s.vecA, halfB = s.vecA + halfVecPts * sizeof(int16_t);
+
+  // 粗搜索：半分辨率层，格点边长 = grid（源帧 grid*2 像素），零矢量作中心。
+  {
+    CUdeviceptr ref = s.prevHalf, cur = s.curHalf, outA = halfA, outB = halfB;
+    const int16_t* noPrev = nullptr;
+    int w = halfW, h = halfH, pitch = halfW, st = step, radius = kCoarseRadius, shift = 32;
+    void* args[] = {&ref, &cur, &w, &h, &pitch, &st, &radius, &noPrev, &noPrev, &shift, &outA,
+                    &outB};
+    if (!launch(s.kCoarse, halfGridW, halfGridH, args)) {
+      error = "vectorSearchCoarse failed";
+      return false;
+    }
+  }
+
+  // 半分辨率结果放到整帧格点的中心：每源帧格点取它所在半分辨率格点的矢量。位移本身是
+  // 源帧像素的 S10.5（粗层也是按源帧像素算的），可以直接当整帧层的初值。
+  {
+    s.fieldCpu.assign(gridPts * 2, 0);
+    std::vector<int16_t> halfHost(halfVecPts * 2, 0);
+    CUDA_MEMCPY2D mc{};
+    // 内核把格点写成 [y * 本层宽 + x]，所以读回要按本层宽（halfW）的 stride。
+    mc.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    mc.srcPitch = size_t(halfW) * sizeof(int16_t);
+    mc.dstMemoryType = CU_MEMORYTYPE_HOST;
+    mc.dstPitch = size_t(halfW) * sizeof(int16_t);
+    mc.WidthInBytes = size_t(halfW) * sizeof(int16_t);
+    mc.Height = size_t(halfH);
+    mc.srcDevice = halfA;
+    mc.dstHost = halfHost.data();
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "read back coarse field failed";
+      return false;
+    }
+    mc.srcDevice = halfB;
+    mc.dstHost = halfHost.data() + halfVecPts;
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "read back coarse field failed";
+      return false;
+    }
+    if (s.cu.streamSynchronize(s.stream) != CUDA_SUCCESS) {
+      error = "cuda stream sync failed";
+      return false;
+    }
+    for (uint32_t y = 0; y < s.fieldHeight; ++y) {
+      for (uint32_t x = 0; x < s.fieldWidth; ++x) {
+        // 源帧格点 (x,y) 落在半分辨率的 (x/2, y/2)；该层位移乘 2 → 源帧像素的 S10.5。
+        const size_t hidx = size_t(y / 2) * size_t(halfW) + (x / 2);
+        const int32_t vx = int32_t(halfHost[hidx]) * 2;
+        const int32_t vy = int32_t(halfHost[halfVecPts + hidx]) * 2;
+        const size_t didx = size_t(y) * s.fieldWidth + x;
+        s.fieldCpu[didx] = int16_t((std::max)(-32768, (std::min)(32767, vx)));
+        s.fieldCpu[gridPts + didx] = int16_t((std::max)(-32768, (std::min)(32767, vy)));
+      }
+    }
+    mc.srcMemoryType = CU_MEMORYTYPE_HOST;
+    mc.srcPitch = size_t(s.fieldWidth) * 2;
+    mc.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    mc.dstPitch = size_t(s.fieldWidth) * 2;
+    mc.WidthInBytes = size_t(s.fieldWidth) * 2;
+    mc.Height = s.fieldHeight;
+    mc.srcHost = s.fieldCpu.data();
+    mc.dstDevice = s.vecB;
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "seed refine field failed";
+      return false;
+    }
+    mc.srcHost = s.fieldCpu.data() + gridPts;
+    mc.dstDevice = s.vecB + gridPts * 2;
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "seed refine field failed";
+      return false;
+    }
+  }
+
+  // 细化：整帧层，以上一步的场为中心做小半径回搜。
+  {
+    CUdeviceptr ref = s.lumaPrev, cur = s.lumaCur;
+    CUdeviceptr inVx = s.vecB, inVy = s.vecB + gridPts * 2;
+    CUdeviceptr outVx = s.vecA, outVy = s.vecA + gridPts * 2;
+    int w = fullW, h = fullH, pitch = fullW, st = step, radius = kRefineRadius;
+    void* args[] = {&ref, &cur, &w, &h, &pitch, &st, &radius, &inVx, &inVy, &outVx, &outVy};
+    if (!launch(s.kRefine, int(s.fieldWidth), int(s.fieldHeight), args)) {
+      error = "vectorSearchRefine failed";
+      return false;
+    }
+  }
+
+  // 读回最终工作场：vx 块 + vy 块。
+  {
+    CUDA_MEMCPY2D mc{};
+    mc.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    mc.srcPitch = size_t(s.fieldWidth) * 2;
+    mc.dstMemoryType = CU_MEMORYTYPE_HOST;
+    mc.dstPitch = size_t(s.fieldWidth) * 2;
+    mc.WidthInBytes = size_t(s.fieldWidth) * 2;
+    mc.Height = s.fieldHeight;
+    mc.srcDevice = s.vecA;
+    mc.dstHost = s.fieldCpu.data();
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "read back field failed";
+      return false;
+    }
+    mc.srcDevice = s.vecA + gridPts * 2;
+    mc.dstHost = s.fieldCpu.data() + gridPts;
+    if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+      error = "read back field failed";
+      return false;
+    }
+    if (s.cu.streamSynchronize(s.stream) != CUDA_SUCCESS) {
+      error = "cuda stream sync failed";
+      return false;
+    }
+  }
+  return true;
 }
 
 bool VectorField::executeCuda(Gpu& gpu, const MotionSink& sink, std::string& error) {
-  (void)gpu;
-  (void)sink;
-  (void)error;
-  return false;
+  Impl& s = *impl_;
+  if (!s.cudaLoaded) {
+    error = "cuda backend is not loaded";
+    return false;
+  }
+  if (!s.lumaReady && !buildLuma(gpu, error)) return false;
+  if (!cudaField(error)) return false;
+
+  // 工作场布局是「整块 vx，再整块 vy」，放大段按「每格点 vx,vy 相邻」读，所以拼一份交错副本。
+  const size_t gridPts = size_t(s.fieldWidth) * s.fieldHeight;
+  std::vector<int16_t> interleaved(gridPts * 2);
+  for (size_t i = 0; i < gridPts; ++i) {
+    interleaved[i * 2 + 0] = s.fieldCpu[i];
+    interleaved[i * 2 + 1] = s.fieldCpu[gridPts + i];
+  }
+  s.up.write(reinterpret_cast<const uint8_t*>(interleaved.data()), uint32_t(gridPts * 2 * 2),
+             s.fieldWidth, s.fieldHeight, sink);
+
+  // 这一帧变成下一帧的参考：整帧亮度滚过去，基准帧标记置位。
+  s.cu.ctxSetCurrent(s.cuCtx);
+  CUDA_MEMCPY2D mc{};
+  mc.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+  mc.srcDevice = s.lumaCur;
+  mc.srcPitch = size_t(s.width);
+  mc.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  mc.dstDevice = s.lumaPrev;
+  mc.WidthInBytes = size_t(s.width);
+  mc.Height = s.height;
+  if (s.cu.memcpy2DAsync(&mc, s.stream) != CUDA_SUCCESS) {
+    error = "roll luma failed";
+    return false;
+  }
+  s.havePrev = true;
+  s.lumaReady = false;  // 下一次是新的一帧
+  return true;
 }
 
 }  // namespace vdlssg

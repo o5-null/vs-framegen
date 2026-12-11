@@ -34,10 +34,11 @@ __device__ int sadBlock(const uint8_t* a, const uint8_t* b, int pitch, int ax, i
 }  // namespace
 
 // 粗层：全半径搜索。prevVx/prevVy 为空时从零开始（ref == cur 就等于零场）。
+// prevShift：上一层矢量相对本层的缩放（像素数差，见 vector_field.cpp 里的 S10.5 换算）。
 extern "C" __global__ void vectorSearchCoarse(const uint8_t* ref, const uint8_t* cur, int w,
                                               int h, int pitch, int step, int radius,
                                               const int16_t* prevVx, const int16_t* prevVy,
-                                              int16_t* outVx, int16_t* outVy) {
+                                              int prevShift, int16_t* outVx, int16_t* outVy) {
   const int gx = blockIdx.x * blockDim.x + threadIdx.x;
   const int gy = blockIdx.y * blockDim.y + threadIdx.y;
   const int gridW = (w + step - 1) / step;
@@ -48,9 +49,9 @@ extern "C" __global__ void vectorSearchCoarse(const uint8_t* ref, const uint8_t*
   const int ay = gy * step;
   int cx = ax, cy = ay;
   if (prevVx && prevVy) {
-    // 上一层（粗一层）的矢量，放大两倍后作中心。
-    cx = clampInt(ax + int(prevVx[gy * gridW + gx]) / 16, 0, w - 1);
-    cy = clampInt(ay + int(prevVy[gy * gridW + gx]) / 16, 0, h - 1);
+    // 上一层（粗一层）的矢量，按 prevShift 换算回本层像素后作中心。
+    cx = clampInt(ax + (int(prevVx[gy * gridW + gx]) / prevShift), 0, w - 1);
+    cy = clampInt(ay + (int(prevVy[gy * gridW + gx]) / prevShift), 0, h - 1);
   }
 
   int best = 0x7fffffff;

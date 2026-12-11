@@ -66,9 +66,21 @@ nvcc -Xcompiler /utf-8 -cubin -arch=sm_86 -o ..\bin\vector_kernels.cubin vector_
 
 ## 已知边界
 
-- CUDA 方法目前是「可用但保守」：先单层全搜索，细化层的接线还没接上
-  （`VectorField::executeCuda` 仍是占位）。NVOF 路径是完整可用的。
-- `vector_kernels.cu` 里 `prevVx/prevVy` 的第二段细化核已经写好，但驱动它的多层
-  金字塔还没接；下一步补 `initCuda` 的显存分配 + 逐层 launch。
+- CUDA 方法是「两层金字塔 + 块匹配」：半分辨率层大半径粗搜（±24 本层像素），整帧层以它为
+  中心做 ±2 像素细化；输出 S10.5，与 NVOF 同一份放大。质量低于驱动的真光流，作为 NVOF
+  缺失时的兜底。
+- `buildLuma()` 从 `Gpu::mapColor()` 的 CPU 便签取 R 通道当亮度（RGBA8 与 R10G10B10A2 的
+  R 都在第 0 字节）。这依赖 Gpu 自己把彩色帧回传到 upload 便签；没有可读彩色的场景要用
+  别的亮度来源，届时改 `buildLuma()` 一处即可。
+- CUDA 上下文按 0 号卡 retain（`Gpu` 没暴露 adapter LUID）。多卡机器上若源帧在另一张卡，
+  会算错或报错，需要先给 `Gpu` 加 adapter 查询再按 LUID 选设备。
 - 本仓工作区在 2026-12-11 还有一份未完成的 `vsgpu_cu` 导入缓存改造（`releaseOne`），
-  与矢量层无关；干净树 + 本层已单独验证能编过（vdlssg/sront/vanr）。
+  与矢量层无关；干净树 + 本层已单独验证能编过（vdlssg/sront/vanr/vxessfg/vvfg/vfsr4）。
+
+## 验证
+
+- 编译：干净工作树（HEAD + 本层文件）跑完整 `build.bat`，exit 0，全部插件出包。
+- 内核：`vftest.cpp`（离机自测，只走 CUDA driver API）用「每像素亮度唯一的锯齿斜坡、
+  第二帧整体右移 8 像素」跑 `vectorSearchCoarse`，98% 格点落在 8 像素 ±1 之内，竖直分量
+  全 0 —— 加 `median` 会误导（边界格点全是夹取结果），判定用「真值附近格点占比」。
+

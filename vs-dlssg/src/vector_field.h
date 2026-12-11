@@ -46,6 +46,12 @@ class VectorField {
   VectorMethod method() const { return method_; }
   const char* methodName() const;
 
+  // CUDA 方法的输入：一整帧 8 位亮度。插件自己拉场景时（mpv/VapourSynth 给的 RGBS）没有可读
+  // 的 Y 平面，只有 Gpu 的彩色纹理；buildLuma() 把它从 CPU 便签读回来（彩色纹理本身是 RGBA8
+  // 或 R10G10B10A2，只有 R 通道能廉价读回）。必须在 execute() 之前、且是同一帧调用。
+  // NVOF 方法不吃这份输入，走自己那条链（see nvof_motion.h）。
+  bool buildLuma(Gpu& gpu, std::string& error);
+
   // 引擎自己管两帧历史（第 0 次调用没有参考帧，返回 false，不算错误）。
   // 流重启、seek 之后调 reset()，下一帧就是新的基准。
   bool execute(Gpu& gpu, std::string& error);
@@ -61,6 +67,7 @@ class VectorField {
  private:
   struct Impl;
   bool initCuda(std::string& error);
+  bool cudaField(std::string& error);
   bool executeNvOf(Gpu& gpu, const MotionSink& sink, std::string& error);
   bool executeCuda(Gpu& gpu, const MotionSink& sink, std::string& error);
 
