@@ -257,6 +257,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 | | CPU 主线 | VK 互操作（GPU 常驻） |
 | --- | --- | --- |
 | 对应脚本选项 | `Resident = 0`（默认） | `Resident = 1` / `Resident = 2` |
+| VapourSynth 要求 | API 4.2 即可（`FF_VAPOURSYNTH` 普通滤镜） | 必须 API 4.3 / VapourSynth R82（`vnode:all` 与 Vulkan GPU 帧，见 `frame_gen.cpp:220`、`dlssg_gpu.cpp:162`） |
 | k7sfunc 入口 | `FRAMEGEN_VPY(..., resident=0)`；`VPY_GPU_CHAIN.head/tail` 都不挂 | `VPY_GPU_CHAIN(1\|2)` → `chain.head()` 先 `std.VSUpload`、`chain.tail()` 按 1 回读 |
 | 帧的形态 | VS 交 CPU 帧（YUV plane 指针），插件上传再生成再回读 | 帧已在显存里：`VapourSynth` 的 `VSVULKANAPI` / `VSVulkanExportedMemory` 导出的 Vulkan 资源 |
 | 插件侧实现 | `vs-fg/src/dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 import/上传/回读（`importFrame`/`importOutput`/`copyFrame`） | 同上文件的 Vulkan 导出导入分支（`getVulkanAPI`、`VSVulkanCoreInfo`、`addBorrow`、`VSVulkanExportedSemaphore`）；VFG 的镜像/IAT 补丁在 `vfg_bridge.cpp`、`vfg_bridge_gpu.cpp`，CU 侧辅助在 `vsgpu_cu.cpp` |
