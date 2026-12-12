@@ -115,6 +115,11 @@ bool loadProxy(const std::wstring& proxyDir, HMODULE& module, std::string& error
 // dlssg_sm86.ini while it installs and pins it for the rest of the process, so the only moment to
 // choose one is before version.dll is loaded. Two are offered (see Config::preset); B is refused in
 // frame_gen.cpp because it needs inputs this plugin cannot supply.
+//
+// 0.4.3-bugfix2 is the version this plugin is built against: its INI moved the preset onto the same
+// [DLSSG] Preset key this code rewrites, and added [DLSSG] Mode / [XeSSFG] Mode. Only the preset is
+// ours to touch - a Mode=Performance is deliberately left in place, so writing Preset must not
+// reset the INI to a canned template.
 constexpr int kPresetA = 1;
 constexpr int kPresetC = 3;
 
