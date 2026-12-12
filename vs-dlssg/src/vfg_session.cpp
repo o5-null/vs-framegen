@@ -117,10 +117,11 @@ struct CudaApi {
   int (*eventDestroy)(CUevent) = nullptr;
   int (*memGetInfo)(size_t*, size_t*) = nullptr;
   int (*getErrorName)(int, const char**) = nullptr;
+  int (*deviceGetAttribute)(int*, int, CUdevice) = nullptr;
   // Cross-context sharing of one device allocation (the two source surfaces every lane reads). CUDA IPC is not
   // usable here: on Windows/WDDM cuIpcOpenMemHandle fails with CUDA_ERROR_INVALID_VALUE even in the context that
   // exported the handle, so the pair is allocated as managed memory instead, which any context on the device can
-  // address. The data is pushed to the device right before it is read, so it stays resident.
+  // address. Managed memory is opt-in only: see createLane() for why the default is now plain device memory.
   int (*memAllocManaged)(CUdeviceptr*, size_t, unsigned) = nullptr;
 
   bool load(std::string& error) {
@@ -157,7 +158,9 @@ struct CudaApi {
     ok &= get(eventDestroy, "cuEventDestroy_v2", "cuEventDestroy");
     ok &= get(memGetInfo, "cuMemGetInfo_v2", "cuMemGetInfo");
     ok &= get(getErrorName, "cuGetErrorName");
-    ok &= get(memAllocManaged, "cuMemAllocManaged");
+    // Optional: only consulted when the managed-memory path is asked for. A driver without it simply
+    // reports 0 (no concurrent managed access) rather than failing to load.
+    get(deviceGetAttribute, "cuDeviceGetAttribute");
     if (!ok) {
       error = "nvcuda.dll is missing one of the driver entry points this plugin needs";
       return false;
@@ -543,15 +546,16 @@ struct VfgSession::Impl {
     CUcontext ctx = nullptr;
     CUstream stream = nullptr;
     void* effect = nullptr;
-    CUdeviceptr src[2] = {};    // the shared source surfaces (managed, so one allocation serves all runs)
+    CUdeviceptr src[2] = {};    // the shared source surfaces (device memory by default; see createLane)
     CUdeviceptr dst[8] = {};    // one output surface per in-between (count is at most 7)
     CUevent done[8] = {};       // one event per in-between: serve i waits for frame i, not for the whole stream
     VfgImage imgSrc[2], imgDst[8];  // descriptors stay alive for as long as the effect can read them
   };
 
   std::unique_ptr<Lane> lane;
-  // Both sources are read by the same context now; managed memory is still convenient because it is
-  // allocated once and survives a context being recreated, but a plain device allocation would do as well.
+  // Both sources are read by the same context, so a plain device allocation is what createLane() makes.
+  // (They were CU_MEM_ATTACH_GLOBAL managed memory, which freezes a WDDM desktop that lacks concurrent
+  // managed access; VFG_MANAGED=1 restores that allocation for A/B runs.)
   CUdeviceptr shared[2] = {};
   int64_t sharedIndex[2] = {-1, -1};  // frame currently held by shared[0] / shared[1]
   int sharedNext = 0;
@@ -699,13 +703,41 @@ struct VfgSession::Impl {
         !eff.step(nvf.load(l.effect), "the model's load", error))
       return false;
     lap("model load");
+    // The two source surfaces are written by GPU work only (the CPU lane uploads into them with
+    // cuMemcpyHtoDAsync, the bridge with cuMemcpy2DAsync), so plain device memory is all they need.
+    //
+    // They used to be CU_MEM_ATTACH_GLOBAL managed allocations. Managed memory is not ordinary device
+    // memory: the CUDA docs require every access to it to follow the Unified Memory model, and it only
+    // stays resident (page migration instead of UVM faulting) where
+    // CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS is 1. On a WDDM machine without it, the first device
+    // write into the pair makes UVM service faults against the display driver's memory manager and the
+    // whole desktop freezes — the 2026-12-12 5–10 min hangs: no TDR, no bugcheck, no dump. VFG_MANAGED=1
+    // keeps the old allocation for A/B runs, but only on a device that reports concurrent access.
+    static const bool managed = [] {
+      const char* value = std::getenv("VFG_MANAGED");
+      return value && *value && *value != '0';
+    }();
+    if (managed) {
+      int concurrent = 0;
+      if (!cuda.deviceGetAttribute ||
+          cuda.deviceGetAttribute(&concurrent, 89 /* CONCURRENT_MANAGED_ACCESS */, device) != 0 || !concurrent) {
+        error = "NVIDIA Video Frame Generation: VFG_MANAGED=1 needs a device with concurrent managed access";
+        return false;
+      }
+      if (!cuda.memAllocManaged) {
+        error = "NVIDIA Video Frame Generation: this driver has no cuMemAllocManaged";
+        return false;
+      }
+      if (verbose) std::fprintf(stderr, "[vvfg] source surfaces: managed memory (VFG_MANAGED=1)\n");
+    }
     for (int i = 0; i < 2; i++) {
-      const int alloc = cuda.memAllocManaged(&shared[i], frameBytes, 1 /* CU_MEM_ATTACH_GLOBAL */);
+      const int alloc = managed ? cuda.memAllocManaged(&shared[i], frameBytes, 1 /* CU_MEM_ATTACH_GLOBAL */)
+                                : cuda.memAlloc(&shared[i], frameBytes);
       if (alloc != 0) {
-        char why[160];
+        char why[192];
         std::snprintf(why, sizeof why,
                       "NVIDIA Video Frame Generation: could not allocate the shared source surfaces "
-                      "(cuMemAllocManaged %d)", alloc);
+                      "(%s %d)", managed ? "cuMemAllocManaged" : "cuMemAlloc", alloc);
         error = why;
         return false;
       }
