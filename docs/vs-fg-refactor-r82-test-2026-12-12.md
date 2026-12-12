@@ -151,9 +151,13 @@ DLL detach 链（`ntdll+0xc3c75` → `ntdll+0x165dee`，即 `LdrpCallInitRoutine
 | DLSS-G 链（`MEMC_DLSSG_NV.vpy`） | `0xC0000005` | `ucrtbase.dll+0xee2bb` |
 | VFG 链（`MEMC_VFG_NV.vpy`） | `0xC0000005` | `ucrtbase.dll+0xee2bb` |
 
-`--end=8` 自然播完后 **90 秒不退出（挂死）**，日志停在 VO 释放阶段。也就是说这台机上
-mpv 自带的 vapoursynth 滤镜优雅退出本来就不干净（`0xC0000409` = fail-fast），mpv 的退出码不能
-当插件健康信号；长播验收继续用 `taskkill`，宿主侧这两条单独成项。
+`--end=8` 自然播完后 **90 秒不退出（挂死）**，日志停在 VO 释放阶段。
+
+更关键的是**对照组**：`mpv.exe --no-config --vo=null --ao=null --frames=5 <media>` 同样
+**25 秒不退出**；带 `portable_config` 的同一命令也挂死。即这个 mpv 构建（`2.0.0.0`）
+在本机的退出路径本身就是坏的，与 vapoursynth、与我们的插件都无关。所以 **mpv 的退出码/挂死都不
+能当作插件健康信号**；优雅退出只能靠 python + VEH 这类受控宿主来研究，而那条结论已经明确（见上表）。
+长播验收继续用 `taskkill`，宿主侧这两条单独成项、不算插件缺陷。
 
 ## 5. 待办
 
