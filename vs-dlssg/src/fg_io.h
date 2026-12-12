@@ -52,6 +52,11 @@ void fgReadbackColorFromRaw(const uint8_t* raw, size_t pitch, bool tenBit, uint3
 // Motion field: R16G16_FLOAT per texel, units of frame pixels.
 bool fgUploadMotion(Gpu& gpu, const fg::PlaneView& mv, std::string& error);
 
+// Zero the motion upload buffer. Used by the NVOF path for the first push of a stream: there is no
+// previous frame to measure against, and unlike the init-time constant fill this also clears a field
+// left over from before a seek or a scene cut.
+bool fgZeroMotion(Gpu& gpu, std::string& error);
+
 // Constant depth 0.5 and zero motion. Both inputs are mandatory (a null one is rejected with
 // 0xbad0000a) but their contents are free: video has no engine MV for depth to disambiguate.
 bool fgFillConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error);

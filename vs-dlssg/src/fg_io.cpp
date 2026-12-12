@@ -723,6 +723,16 @@ bool fgUploadMotion(Gpu& gpu, const fg::PlaneView& mv, std::string& error) {
 // contents are free to be constant - a 0.05 / 0.5 / 0.95 depth sweep and LCG noise all render
 // bit-identical output, because video has no engine-provided MV for depth to disambiguate.
 // A caller-supplied motion clip overwrites the motion half of this through fgUploadMotion.
+bool fgZeroMotion(Gpu& gpu, std::string& error) {
+  uint8_t* base = gpu.mapMotion(error);
+  if (!base) return false;
+  // memset instead of a zero PlaneView: the upload buffer is the only thing the pass copies from, so
+  // there is no need to build a full-size float plane just to zero it.
+  std::memset(base, 0, size_t(gpu.motionRowPitch()) * gpu.motionHeight());
+  gpu.unmapMotion();
+  return true;
+}
+
 bool fgFillConstantInputs(Gpu& gpu, uint32_t width, uint32_t height, std::string& error) {
   uint8_t* depth = gpu.mapDepth(error);
   if (!depth) return false;
