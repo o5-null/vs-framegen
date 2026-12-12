@@ -98,7 +98,7 @@ call :build_one vanr FG_PLUGIN_VANR "frame_gen.cpp fg_create.cpp fg_filter.cpp f
 rem vanrvk drives the same ANR package through its Vulkan exports on a device it creates itself:
 rem one command buffer for all multi-frame slots and one staging readback. Output is still a CPU
 rem frame, so it needs the Vulkan loader but not the VS Vulkan API.
-call :build_one vanrvk FG_PLUGIN_VANRVK "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp anr_vk_session.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
+call :build_one vanrvk FG_PLUGIN_VANRVK "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp anr_vk_session.cpp vk_device.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
 rem sront: the DLSS super resolution session alone (sr_session.cpp sr_ini.cpp needs d3d12_ctx and the plane
 rem helpers in ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp), with no frame generation feature in the process. It is the control
 rem for the supersampling repro: same source, same plugin code, only without DLSS-G in the same
