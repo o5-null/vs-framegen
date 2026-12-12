@@ -881,7 +881,7 @@ void AnrSession::Impl::shutdown() {
 }
 
 bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool* fresh) {
-  std::fprintf(stderr, "diag_estimate_enter ready=%d\n", (int)nvofReady());
+  FGLOG_I("vanr", "diag_estimate_enter ready=%d", (int)nvofReady());
   std::fflush(stderr);
   if (!nvofReady()) return true;
   // manualField：这一帧的运动来自宿主，估算器只负责亮度历史，不覆盖 motion 缓冲。
@@ -897,20 +897,20 @@ bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool
   if (!gpu->endAndWait(error)) return false;
 
   // 2. 有上一帧才测流；流的方向是 current -> previous，正好是引擎对“这一帧”的约定。
-  std::fprintf(stderr, "[diag] session about to call nvof->execute (prevValid=%d)\n",
+  FGLOG_I("vanr", "diag: session about to call nvof->execute (prevValid=%d)",
                (int)nvofPrevValid);
   std::fflush(stderr);
   bool measured = false;
-  std::fprintf(stderr, "diag_if_test prev=%d manual=%d\n", (int)nvofPrevValid, (int)manual);
+  FGLOG_I("vanr", "diag_if_test prev=%d manual=%d", (int)nvofPrevValid, (int)manual);
   std::fflush(stderr);
   if (nvofPrevValid && !manual) {
     std::string nvError;
-    std::fprintf(stderr, "diag_reached_branch\n");
+    FGLOG_I("vanr", "diag_reached_branch");
     std::fflush(stderr);
     if (nvof->execute(*gpu, nvError)) {
       measured = true;
     } else {
-      std::fprintf(stderr, "[diag] nvof->execute failed: %s\n", nvError.c_str());
+      FGLOG_E("vanr", "diag: nvof->execute failed: %s", nvError.c_str());
       std::fflush(stderr);
       // 驱动不可用不该让整条播放线失败：退回零场（等价于改动前的交叉淡化），并记住这个会话别再试。
       logLine("NVOF disabled after a failed estimate: %s", nvError.c_str());
@@ -930,16 +930,16 @@ bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool
   }
 
   // luma(1) 现在就是这一帧，下一次会通过上面的 roll 交给 reference 槽。
-  std::fprintf(stderr, "diag_before_seed prev=%d\n", (int)nvofPrevValid);
+  FGLOG_I("vanr", "diag_before_seed prev=%d", (int)nvofPrevValid);
   std::fflush(stderr);
   nvofPrevValid = true;  // resetHistory 之外唯一的置真点
-  std::fprintf(stderr, "diag_seed_member at %p\n", (void*)&nvofPrevValid);
-  std::fprintf(stderr, "diag_seed_value=%d\n", (int)nvofPrevValid);
+  FGLOG_I("vanr", "diag_seed_member at %p", (void*)&nvofPrevValid);
+  FGLOG_I("vanr", "diag_seed_value=%d", (int)nvofPrevValid);
   std::fflush(stderr);
-  std::fprintf(stderr, "diag_wrote_prev\n");
+  FGLOG_I("vanr", "diag_wrote_prev");
   std::fflush(stderr);
   nvofLumaPending = true;
-  std::fprintf(stderr, "diag_seeded_prevValid_1\n");
+  FGLOG_I("vanr", "diag_seeded_prevValid_1");
   std::fflush(stderr);
   return true;
 }
@@ -1141,7 +1141,7 @@ uint64_t AnrSession::newStream() {
 }
 
 void AnrSession::resetHistory() {
-  std::fprintf(stderr, "[diag] resetHistory called\n");
+  FGLOG_I("vanr", "diag: resetHistory called");
   std::fflush(stderr);
   std::lock_guard<std::mutex> guard(g_lock);
   impl_->lastPairIndex = -1;
@@ -1193,7 +1193,7 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
 
   if (streamId != impl.cacheStreamId) {
     impl.cacheStreamId = streamId;
-    std::fprintf(stderr, "[diag] stream change -> %llu\n", (unsigned long long)streamId);
+    FGLOG_I("vanr", "diag: stream change -> %llu", (unsigned long long)streamId);
     std::fflush(stderr);
     impl.lastPairIndex = -1;
     impl.lastPairValid = false;
@@ -1297,12 +1297,12 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
       const double t0 = nowMs();
       bool fresh = false;
       // [diag] 进入估算前的历史状态：prevValid 一直是 0 说明上一组没有被标成“已播种”。
-      std::fprintf(stderr, "[diag] preEstimate mem=%p\n", (void*)&impl.nvofPrevValid);
-    std::fprintf(stderr, "[diag] preEstimate val=%d\n", (int)impl.nvofPrevValid);
+      FGLOG_I("vanr", "diag: preEstimate mem=%p", (void*)&impl.nvofPrevValid);
+    FGLOG_I("vanr", "diag: preEstimate val=%d", (int)impl.nvofPrevValid);
     if (std::getenv("VDLSSG_ANR_RESET_TRACE")) {
       static int last = -1;
       if (last != (int)impl.nvofPrevValid) {
-        std::fprintf(stderr, "[diag] prevValid changed %d -> %d\n", last,
+        FGLOG_I("vanr", "diag: prevValid changed %d -> %d", last,
                      (int)impl.nvofPrevValid);
         std::fflush(stderr);
       }
@@ -1324,7 +1324,7 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
       }
       nvofMotion = !impl.zeroMotion;
       if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
-        std::fprintf(stderr, "[vanr] NVOF frame=%llu estimate=%.2f ms zero=%d\n",
+        FGLOG_I("vanr", "NVOF frame=%llu estimate=%.2f ms zero=%d",
                      impl.pushFrameId, nowMs() - t0, (int)impl.zeroMotion);
       }
     } else {

@@ -12,6 +12,7 @@
 #include "yuv.h"
 #include "d3d12_internal.h"
 #include "d3d12_shaders.h"
+#include "fg_log.h"
 // The shared-texture hand-off: the D3D12 textures this DLL opens for the producer/consumer on the
 // other side of the GPU, and the pipelines that convert into and out of them.
 // Split out of d3d12_ctx.cpp.
@@ -265,7 +266,7 @@ bool Gpu::openSharedOutput(void* handle, std::string& error) {
       desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010 ||
       desc.Format == DXGI_FORMAT_NV11;
   if (!quiet)
-    std::fprintf(stderr, "[vdlssg] openSharedOutput handle=%p res=%p flags=0x%x format=%u\n",
+    FGLOG_I("vdlssg", "openSharedOutput handle=%p res=%p flags=0x%x format=%u",
                  handle, static_cast<void*>(res.Get()), static_cast<unsigned>(desc.Flags),
                  static_cast<unsigned>(desc.Format));
   return true;

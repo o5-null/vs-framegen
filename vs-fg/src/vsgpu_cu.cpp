@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include "fg_log.h"
 
 namespace vsgpu {
 
@@ -72,14 +73,14 @@ bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std
        回调约定把句柄交给 get 的调用方**不要**再关（见 vfg_gpu.cpp 的 importFrame）。 */
     ++borrow[e.memoryId];
     if (std::getenv("VSGPU_IMPORT_TRACE") && s_hitLog++ < 5)
-      std::fprintf(stderr, "[vvfg] import HIT memId=%llu off=%llu size=%llu borrow=%d\n",
+      FGLOG_I("vvfg", "import HIT memId=%llu off=%llu size=%llu borrow=%d",
                    (unsigned long long)e.memoryId, (unsigned long long)e.offset,
                    (unsigned long long)e.size, borrow[e.memoryId]);
     return true;
   }
   if (map.size() >= kMaxImports) {
     if (std::getenv("VSGPU_IMPORT_TRACE"))
-      std::fprintf(stderr, "[vvfg] import table overflow (%zu), clearing all entries\n", map.size());
+      FGLOG_I("vvfg", "import table overflow (%zu), clearing all entries", map.size());
 
     clear(cu);
   }
@@ -258,7 +259,7 @@ void Kernels::unload(Cu& cu) {
   // 上下文所有：只要上下文被跨代复用（VSFG_KEEP 默认开），不卸载就是每步一行泄漏。
   if (module && cu.moduleUnload) {
     if (cu.moduleUnload(module) != CUDA_SUCCESS && std::getenv("VFG_MEM_TRACE"))
-      std::fprintf(stderr, "[vvfg] cuModuleUnload failed\n");
+      FGLOG_E("vvfg", "cuModuleUnload failed");
   }
   module = nullptr;
   yuvToRgb = nullptr;

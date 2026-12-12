@@ -15,6 +15,7 @@
 #include "pk_abi.h"
 
 #include "bridge_internal.h"
+#include "fg_log.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -240,9 +241,9 @@ __declspec(dllexport) void vdlssg_bridge_close(void* handle) {
     bridge->wake_ud = nullptr;
   }
   const bool debug = (br::debugMask() & 0x40u) != 0;
-  if (debug) std::fprintf(stderr, "[vdlssg] close: begin\n");
+  if (debug) FGLOG_I("vdlssg", "close: begin");
   const bool abandoned = bridge->dispatch ? bridge->dispatch->close() : false;
-  if (debug) std::fprintf(stderr, "[vdlssg] close: dispatcher stopped abandoned=%d\n", abandoned ? 1 : 0);
+  if (debug) FGLOG_I("vdlssg", "close: dispatcher stopped abandoned=%d", abandoned ? 1 : 0);
   // 只 Release 缓存的 ID3D12Fence；NT 句柄归滤镜，绝不 CloseHandle。
   {
     std::lock_guard<std::mutex> guard(bridge->fence_lock);
@@ -254,15 +255,15 @@ __declspec(dllexport) void vdlssg_bridge_close(void* handle) {
     return;
   }
   bridge->dispatch.reset();
-  if (debug) std::fprintf(stderr, "[vdlssg] close: releasing session\n");
+  if (debug) FGLOG_I("vdlssg", "close: releasing session");
   // 宿主（mpv 的 D3D11 设备）随后就会销毁它创建的那些共享纹理；在这些引用消失之前，
   // 先把引擎侧从共享句柄打开的资源全部释放，否则 proxy 后端卸载时会访问已释放的共享资源。
   bridge->session->releaseSharedResources();
   // keep=false：close 表示滤镜生命周期结束，会话必须当场销毁（见 ngx_session.h 注释）。
   vdlssg::NgxSession::release(bridge->session, /*keep=*/false);
-  if (debug) std::fprintf(stderr, "[vdlssg] close: session released\n");
+  if (debug) FGLOG_I("vdlssg", "close: session released");
   delete bridge;
-  if (debug) std::fprintf(stderr, "[vdlssg] close: done\n");
+  if (debug) FGLOG_I("vdlssg", "close: done");
 }
 
 // ---- ABI 3 兼容壳：一次 open 后复用，_process 只是 submit + wait + result ----
@@ -307,13 +308,13 @@ __declspec(dllexport) void* vdlssg_bridge_create(uint32_t luid_low, int32_t luid
   vdlssg_bridge_desc desc{};
   // 老滤镜的 create 参数域与 ABI 4 不同，先把它记下来（PLAYKIT_DEBUG=0x40）再翻译。
   if ((br::debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] create(legacy): %ux%u bits=%d matrix=%d full_range=%d\n", width,
+    FGLOG_I("vdlssg", "create(legacy): %ux%u bits=%d matrix=%d full_range=%d", width,
                  height, bits, matrix, full_range);
   }
   bool translated = false;
   const int abi4_matrix = legacy_matrix_to_abi4(matrix, translated);
   if (translated && (br::debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] create(legacy): matrix %d -> ABI 4 matrix %d\n", matrix,
+    FGLOG_I("vdlssg", "create(legacy): matrix %d -> ABI 4 matrix %d", matrix,
                  abi4_matrix);
   }
   // 老滤镜只会传 8（NV12）或 10（P010）；其它值在老引擎里同样没有意义，直接拒绝。
@@ -392,8 +393,8 @@ __declspec(dllexport) int vdlssg_bridge_process(void* handle, void* prev, void* 
       stats->suppressed = static_cast<int>(direct.suppressed);
     }
     if ((br::debugMask() & 0x40u) != 0) {
-      std::fprintf(stderr,
-                   "[vdlssg] process: done(inline) status=%d frames=%u wall=%.2f eval=%.2f gpu=%.2f\n",
+      FGLOG_I("vdlssg",
+                   "process: done(inline) status=%d frames=%u wall=%.2f eval=%.2f gpu=%.2f",
                    direct.status, direct.frames_written, direct.wall_ms,
                    direct.evaluate_ms, direct.gpu_ms);
     }
@@ -414,13 +415,13 @@ __declspec(dllexport) int vdlssg_bridge_process(void* handle, void* prev, void* 
     return 2;
   }
   if ((br::debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] process: submitted ticket=%llu\n",
+    FGLOG_I("vdlssg", "process: submitted ticket=%llu",
                  static_cast<unsigned long long>(ticket));
   }
 
   rc = bridge->dispatch->wait(ticket, 60000);
   if ((br::debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] process: wait rc=%d ticket=%llu\n", rc,
+    FGLOG_I("vdlssg", "process: wait rc=%d ticket=%llu", rc,
                  static_cast<unsigned long long>(ticket));
   }
   if (rc == VDLSSG_E_TIMEOUT) {
@@ -440,8 +441,8 @@ __declspec(dllexport) int vdlssg_bridge_process(void* handle, void* prev, void* 
   bridge->last_cut = outcome.scene_cut ? 1 : 0;
   bridge->last_cut_diff = outcome.cut_diff;
   if ((br::debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr,
-                 "[vdlssg] process: done status=%d frames=%u wall=%.2f eval=%.2f gpu=%.2f suppressed=%u\n",
+    FGLOG_I("vdlssg",
+                 "process: done status=%d frames=%u wall=%.2f eval=%.2f gpu=%.2f suppressed=%u",
                  status, outcome.frames_written, outcome.wall_ms, outcome.evaluate_ms,
                  outcome.gpu_ms, outcome.suppressed);
   }

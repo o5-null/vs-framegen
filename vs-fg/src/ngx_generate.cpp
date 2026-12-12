@@ -11,6 +11,7 @@
 #include "sr_session.h"
 #include "nvof_motion.h"
 #include "yuv.h"
+#include "fg_log.h"
 #include <Windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -451,7 +452,7 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
     if (!s.gpu->endAndWait(error)) return false;
     if (!s.nvof->execute(*s.gpu, error)) {
       if (s.motion == MotionMode::Nvof) return false;
-      std::fprintf(stderr, "[vdlssg] NVOF disabled: %s\n", error.c_str());
+      FGLOG_I("vdlssg", "NVOF disabled: %s", error.c_str());
       s.nvof.reset();
       useMotion = false;
     }

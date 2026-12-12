@@ -14,6 +14,7 @@
 #include "vfg_session.h"
 #include "yuv.h"
 #include "vfg_internal.h"
+#include "fg_log.h"
 
 #include <windows.h>
 #include <dxgi.h>
@@ -408,7 +409,7 @@ struct VfgSession::Impl {
     if (verbose) {
       char name[256] = {};
       cuda.deviceGetName(name, sizeof(name), dev);
-      std::fprintf(stderr, "[vvfg] cuda device %d: %s\n", chosen, name);
+      FGLOG_I("vvfg", "cuda device %d: %s", chosen, name);
     }
     return true;
   }
@@ -419,7 +420,7 @@ struct VfgSession::Impl {
     const double t0 = nowMs();
     const auto lap = [&](const char* what) {
       if (timing)
-        std::fprintf(stderr, "[vvfg] load %-11s %6.1f ms\n", what, nowMs() - t0);
+        FGLOG_I("vvfg", "load %-11s %6.1f ms", what, nowMs() - t0);
     };
     Lane& l = *lane;
     if (d3d11Device) {
@@ -492,7 +493,7 @@ struct VfgSession::Impl {
         error = "NVIDIA Video Frame Generation: this driver has no cuMemAllocManaged";
         return false;
       }
-      if (verbose) std::fprintf(stderr, "[vvfg] source surfaces: managed memory (VFG_MANAGED=1)\n");
+      if (verbose) FGLOG_I("vvfg", "source surfaces: managed memory (VFG_MANAGED=1)");
     }
     for (int i = 0; i < 2; i++) {
       const int alloc = managed ? cuda.memAllocManaged(&shared[i], frameBytes, 1 /* CU_MEM_ATTACH_GLOBAL */)
@@ -528,11 +529,11 @@ struct VfgSession::Impl {
     if (verbose) {
       size_t freeBytes = 0, totalBytes = 0;
       if (cuda.memGetInfo && cuda.memGetInfo(&freeBytes, &totalBytes) == 0)
-        std::fprintf(stderr, "[vvfg] one context, %ux%u, %s, loaded in %.0f ms, %.0f MiB free of %.0f MiB\n", w, h,
+        FGLOG_I("vvfg", "one context, %ux%u, %s, loaded in %.0f ms, %.0f MiB free of %.0f MiB", w, h,
                      eightBit ? "8-bit RGBA" : "10-bit RGBA", nowMs() - t0, freeBytes / 1048576.0,
                      totalBytes / 1048576.0);
       else
-        std::fprintf(stderr, "[vvfg] one context, %ux%u, %s, loaded in %.0f ms\n", w, h,
+        FGLOG_I("vvfg", "one context, %ux%u, %s, loaded in %.0f ms", w, h,
                      eightBit ? "8-bit RGBA" : "10-bit RGBA", nowMs() - t0);
     }
     return true;
@@ -938,16 +939,16 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error, void* 
     }
     if (same) {
       g_refs++;
-      if (debug) std::fprintf(stderr, "[vvfg] session reused (refs %d)\n", g_refs);
+      if (debug) FGLOG_I("vvfg", "session reused (refs %d)", g_refs);
       return g_session;
     }
     // An idle session from an earlier filter (mpv keeps it across a seek) and this filter asks for a
     // different shape: rebuild, which is what the process did on every seek before it was kept.
-    if (debug) std::fprintf(stderr, "[vvfg] session shape changed, rebuilding\n");
+    if (debug) FGLOG_I("vvfg", "session shape changed, rebuilding");
     delete g_session;
     g_session = nullptr;
   }
-  if (debug) std::fprintf(stderr, "[vvfg] session created from cold\n");
+  if (debug) FGLOG_I("vvfg", "session created from cold");
   auto impl = std::make_unique<Impl>();
   impl->config = config;
   impl->d3d11Device = d3d11Device;
@@ -970,9 +971,9 @@ VfgSession* VfgSession::acquire(const Config& config, std::string& error, void* 
     const char* batch = std::getenv("VFG_BATCH");
     impl->batch = !(batch && *batch && *batch == '0');
     if (impl->verbose) {
-      std::fprintf(stderr, "[vvfg] model tier: %s\n", impl->mode == 0 ? "low" : impl->mode == 1 ? "medium" : "high");
+      FGLOG_I("vvfg", "model tier: %s", impl->mode == 0 ? "low" : impl->mode == 1 ? "medium" : "high");
       if (!impl->batch)
-        std::fprintf(stderr, "[vvfg] batch: off (VFG_BATCH=0), one in-between per call\n");
+        FGLOG_I("vvfg", "batch: off (VFG_BATCH=0), one in-between per call");
     }
   }
   if (!impl->cuda.load(error) || !impl->nvf.open(config.proxyDir, error) || !impl->makeContext(error) ||

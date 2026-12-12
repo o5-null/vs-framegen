@@ -5,6 +5,7 @@
 #include "ngx_lease.h"
 #include "sr_ini.h"
 #include "vtrace.h"
+#include "fg_log.h"
 
 #include <d3d12.h>
 #include <dxgi1_2.h>
@@ -93,7 +94,7 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
   const std::wstring path = proxyDir + L"\\version.dll";
   if (GetModuleHandleW(path.c_str())) return;
   if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    if (log) std::fprintf(stderr, "[vdlssg sr] %ls not found, using the driver's snippets\n", path.c_str());
+    if (log) FGLOG_E("vdlssg sr", "%ls not found, using the driver's snippets", path.c_str());
     return;
   }
   // The backend only intercepts SR when its ini asks for it, and that file is read when the proxy
@@ -111,11 +112,11 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
     g_srIniPendingPrevious = previous;
   }
   if (log) {
-    std::fprintf(stderr, "[vdlssg sr] proxy %ls %s (ini mode was %s)\n", path.c_str(),
+    FGLOG_I("vdlssg sr", "proxy %ls %s (ini mode was %s)", path.c_str(),
                  proxy ? "loaded" : "failed", previous.empty() ? "unchanged" : previous.c_str());
   }
   if (proxy == nullptr) {
-    if (log) std::fprintf(stderr, "[vdlssg sr] loading %ls failed (%lu)\n", path.c_str(), GetLastError());
+    if (log) FGLOG_E("vdlssg sr", "loading %ls failed (%lu)", path.c_str(), GetLastError());
   }
 }
 
@@ -246,7 +247,7 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   // Init timing matters: NGX loads its kernel set lazily on the first capability query, and the
   // filter measures its own start-up with the session's clock, so the log can tell the two apart.
   if (log) {
-    std::fprintf(stderr, "[vdlssg sr] device %s in %.1f ms\n",
+    FGLOG_I("vdlssg sr", "device %s in %.1f ms",
                  shared ? "shared with the frame generator" : "created for the SR session",
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                            clockInit)
@@ -295,7 +296,7 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   NVSDK_NGX_D3D12_DestroyParameters(capabilities);
 
   if (log) {
-    std::fprintf(stderr, "[vdlssg sr] DLSS SR ready: %ux%u -> %ux%u, camera=%d\n", width, height,
+    FGLOG_I("vdlssg sr", "DLSS SR ready: %ux%u -> %ux%u, camera=%d", width, height,
                  outWidth, outHeight, camera);
   }
   return true;

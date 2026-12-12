@@ -6,6 +6,7 @@
 #include "bridge_internal.h"
 #include "fg_debug_log.h"
 #include "profiles.h"
+#include "fg_log.h"
 
 #include <dxgi1_6.h>
 
@@ -101,7 +102,7 @@ uint32_t debugMask() {
 
 void set_error(char* out, size_t cap, const std::string& msg) {
   // The bridge layer has no VapourSynth error channel: this line is the only console report.
-  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  FGLOG_E(FG_NS, "%s", msg.c_str());
   std::fflush(stderr);
   if (!out || cap == 0) return;
   const size_t n = msg.size() < cap - 1 ? msg.size() : cap - 1;
@@ -396,7 +397,7 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
     static bool warned = false;
     if (!warned) {
       warned = true;
-      std::fprintf(stderr, "playkit: bridge_create without LUID, falling back to auto adapter\n");
+      FGLOG_I("vdlssg", "playkit: bridge_create without LUID, falling back to auto adapter");
     }
   } else if (!adapter_index_for_luid(desc->luid_low, static_cast<int32_t>(desc->luid_high),
                                      adapter, error)) {
@@ -404,9 +405,9 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
     return nullptr;
   }
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr,
-                 "[vdlssg] open: luid=%08x:%08x adapter=%d(auto=%d) %ux%u %s flags=0x%x "
-                 "desc(cut=%.3f dup=%.3f mode=%u)\n",
+    FGLOG_I("vdlssg",
+                 "open: luid=%08x:%08x adapter=%d(auto=%d) %ux%u %s flags=0x%x "
+                 "desc(cut=%.3f dup=%.3f mode=%u)",
                  desc->luid_low, desc->luid_high, adapter, adapter_auto ? 1 : 0, desc->in.width,
                  desc->in.height, desc->in.bits == 10 ? "P010" : "NV12", kCapFlags,
                  desc->scene_threshold, desc->duplicate_threshold, desc->mode);
@@ -415,7 +416,7 @@ Bridge* open_impl(const vdlssg_bridge_desc* desc, vdlssg_bridge_caps* caps_out,
   vdlssg::Config cfg;
   configure_cfg(cfg, *desc, adapter, adapter_auto);
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vdlssg] cfg: cut=%.3f dup=%.3f mode=%d\n", cfg.sceneThreshold,
+    FGLOG_I("vdlssg", "cfg: cut=%.3f dup=%.3f mode=%d", cfg.sceneThreshold,
                  cfg.duplicateThreshold, cfg.mode);
   }
   vdlssg::NgxSession* session = vdlssg::NgxSession::acquire(cfg, error);

@@ -6,6 +6,7 @@
 // them (see fsr4_vk.h). Everything here is device setup, once per process.
 
 #include "fsr4_vk_impl.h"
+#include "fg_log.h"
 
 #include <vulkan/vulkan_win32.h>
 
@@ -73,7 +74,7 @@ bool Host::Impl::createDevice(uint32_t luidLow, int32_t luidHigh, std::string& e
     uint64_t got = 0;
     std::memcpy(&got, id.deviceLUID, 8);
     if (log) {
-      std::fprintf(stderr, "[vfsr4] vulkan device %u: %s luid %016llx\n", i,
+      FGLOG_I("vfsr4", "vulkan device %u: %s luid %016llx", i,
                    props.properties.deviceName, (unsigned long long)got);
     }
     if (got == luid) {
@@ -180,7 +181,7 @@ bool Host::Impl::importTexture(HANDLE handle, uint64_t size, VkFormat format,
   for (auto candidate : kinds) {
     r = getProps(dev, candidate, handle, &props);
     if (log) {
-      std::fprintf(stderr, "[vfsr4] %s: handle as 0x%x -> %s\n", label, (unsigned)candidate,
+      FGLOG_I("vfsr4", "%s: handle as 0x%x -> %s", label, (unsigned)candidate,
                    vkName(r));
     }
     if (r == VK_SUCCESS) {
@@ -220,7 +221,7 @@ bool Host::Impl::importTexture(HANDLE handle, uint64_t size, VkFormat format,
   VkMemoryRequirements req = {};
   vkGetImageMemoryRequirements(dev, tex.image, &req);
   if (log) {
-    std::fprintf(stderr, "[vfsr4] %s: needs %llu bytes of a %llu byte shared allocation\n", label,
+    FGLOG_I("vfsr4", "%s: needs %llu bytes of a %llu byte shared allocation", label,
                  (unsigned long long)req.size, (unsigned long long)size);
   }
   if (req.size > size) {
@@ -291,7 +292,7 @@ bool Host::Impl::importSemaphore(HANDLE handle, std::string& error) {
     import.handleType = kind;
     r = importSem(dev, &import);
     if (log) {
-      std::fprintf(stderr, "[vfsr4] fence handle as 0x%x -> %s\n", (unsigned)kind, vkName(r));
+      FGLOG_I("vfsr4", "fence handle as 0x%x -> %s", (unsigned)kind, vkName(r));
     }
     if (r == VK_SUCCESS) break;
   }
@@ -302,7 +303,7 @@ bool Host::Impl::importSemaphore(HANDLE handle, std::string& error) {
   if (log) {
     uint64_t current = 0;
     vkGetSemaphoreCounterValue(dev, sem, &current);
-    std::fprintf(stderr, "[vfsr4] shared timeline semaphore starts at %llu\n",
+    FGLOG_I("vfsr4", "shared timeline semaphore starts at %llu",
                  (unsigned long long)current);
   }
   return true;

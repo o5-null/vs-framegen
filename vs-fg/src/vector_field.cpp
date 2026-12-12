@@ -11,6 +11,7 @@
 #include "d3d12_ctx.h"
 #include "nvof_motion.h"
 #include "vsgpu_cu.h"
+#include "fg_log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -230,7 +231,7 @@ bool VectorField::init(ID3D12Device* device, uint32_t width, uint32_t height, ui
     error = "no vector field backend: nvof(" + nvofError + ")";
     return false;
   }
-  std::fprintf(stderr, "[vdlssg] vector field method=%s %ux%u grid=%u\n", methodName(), width,
+  FGLOG_I("vdlssg", "vector field method=%s %ux%u grid=%u", methodName(), width,
                height, impl_->grid);
   return true;
 }

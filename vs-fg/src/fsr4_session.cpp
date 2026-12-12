@@ -11,6 +11,7 @@
 
 #include "fsr4_bridge.h"
 #include "fsr4_gpu.h"
+#include "fg_log.h"
 
 #include <windows.h>
 
@@ -77,14 +78,14 @@ bool Fsr4Session::Impl::init(const fg::Config& cfg, std::string& error) {
     return false;
   }
   if (!bridge.open(config.proxyDir, error)) return false;
-  if (config.log) std::fprintf(stderr, "[vfsr4] bridge loaded\n");
+  if (config.log) FGLOG_I("vfsr4", "bridge loaded");
   verbose = config.log && std::getenv("VFSR4_DEBUG") != nullptr;
 
   uint32_t luidLow = 0;
   int32_t luidHigh = 0;
   if (!pickAdapterLuid(config.adapterIndex, luidLow, luidHigh, error)) return false;
   if (config.log) {
-    std::fprintf(stderr, "[vfsr4] adapter %d LUID %08lx:%08lx\n", config.adapterIndex,
+    FGLOG_I("vfsr4", "adapter %d LUID %08lx:%08lx", config.adapterIndex,
                  static_cast<unsigned long>(luidLow), static_cast<unsigned long>(luidHigh));
   }
 
@@ -93,9 +94,9 @@ bool Fsr4Session::Impl::init(const fg::Config& cfg, std::string& error) {
   // bridge's fmt argument picks the surface and, in the same breath, the format FSR is configured
   // with, so 8-bit frames are quantised by FSR itself rather than converted here.
   Shared shared;
-  if (config.log) std::fprintf(stderr, "[vfsr4] creating the bridge context\n");
+  if (config.log) FGLOG_I("vfsr4", "creating the bridge context");
   int rc = bridge.create(kInstance, config.width, config.height, luidLow, luidHigh, 1, shared);
-  if (config.log) std::fprintf(stderr, "[vfsr4] create returned %d\n", rc);
+  if (config.log) FGLOG_I("vfsr4", "create returned %d", rc);
   if (rc == 0) {
     colorHalf = true;
   } else {
@@ -109,13 +110,12 @@ bool Fsr4Session::Impl::init(const fg::Config& cfg, std::string& error) {
     }
     colorHalf = false;
     if (config.log) {
-      std::fprintf(stderr,
-                   "[%s] FSR fell back to RGBA8 frames (16-bit surfaces are unavailable: %s)\n",
-                   "vfsr4", halfError.c_str());
+      FGLOG_I("vfsr4",
+                   "FSR fell back to RGBA8 frames (16-bit surfaces are unavailable: %s)", halfError.c_str());
     }
   }
 
-  if (config.log) std::fprintf(stderr, "[vfsr4] importing the shared textures\n");
+  if (config.log) FGLOG_I("vfsr4", "importing the shared textures");
   if (!gpu.init(shared, config.width, config.height, colorHalf, config.adapterIndex, config.log,
                 error)) {
     gpu.shutdown();
@@ -125,7 +125,7 @@ bool Fsr4Session::Impl::init(const fg::Config& cfg, std::string& error) {
 
   if (config.log) {
     const char* provider = bridge.provider();
-    std::fprintf(stderr, "[%s] FSR %s on %s, %ux%u %s\n", "vfsr4",
+    FGLOG_I("vfsr4", "FSR %s on %s, %ux%u %s",
                  (provider && *provider) ? provider : "?", gpu.runtimeName(), config.width,
                  config.height, colorHalf ? "RGBA16F" : "RGBA8");
   }
@@ -171,10 +171,9 @@ void Fsr4Session::Impl::applyCamera(const fg::PlaneView* motion) {
   bridge.setCamera(kInstance, mx, my, 1);
   if (config.log && !cameraLogged) {
     cameraLogged = true;
-    std::fprintf(stderr,
-                 "[%s] camera input is approximated as a pan of the vectors' mean (FSR has no "
-                 "matrix input)\n",
-                 "vfsr4");
+    FGLOG_I("vfsr4",
+                 "camera input is approximated as a pan of the vectors' mean (FSR has no "
+                 "matrix input)");
   }
 }
 
@@ -205,9 +204,9 @@ bool Fsr4Session::Impl::feed(const fg::PlaneView& color, const fg::ColorFormat& 
   fenceValue = signalValue;
   if (!gpu.waitShared(signalValue, error)) return false;
   if (verbose) {
-    std::fprintf(stderr,
-                 "[vfsr4] feed breakdown: pack %.2f ms, copy in %.2f ms, dispatch call %.2f ms, "
-                 "wait %.2f ms\n",
+    FGLOG_I("vfsr4",
+                 "feed breakdown: pack %.2f ms, copy in %.2f ms, dispatch call %.2f ms, "
+                 "wait %.2f ms",
                  t1 - t0, t2 - t1, t3 - t2, nowMs() - t3);
   }
   return true;
@@ -322,7 +321,7 @@ bool Fsr4Session::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
     s.stage = 0;
     return false;
   }
-  if (s.verbose) std::fprintf(stderr, "[vfsr4] readback %.2f ms\n", nowMs() - r0);
+  if (s.verbose) FGLOG_I("vfsr4", "readback %.2f ms", nowMs() - r0);
   result.evaluateMs = nowMs() - t0;
   return true;
 }

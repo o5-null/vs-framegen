@@ -18,6 +18,7 @@
 #endif
 #include "nvof_motion.h"
 #include "yuv.h"
+#include "fg_log.h"
 
 using fg::fromLinear;
 using fg::toLinear;
@@ -103,7 +104,7 @@ bool loadProxy(const std::wstring& proxyDir, HMODULE& module, std::string& error
   if (g_logEnabled.load(std::memory_order_relaxed)) {
     // The pack's proxy only installs its hooks in some hosts; knowing whether the module even made
     // it into the process is the first split when it stays silent.
-    std::fprintf(stderr, "[vdlssg] proxy version.dll loaded at %p (GetFileVersionInfoSizeW=%p)\n",
+    FGLOG_I("vdlssg", "proxy version.dll loaded at %p (GetFileVersionInfoSizeW=%p)",
                  static_cast<void*>(module),
                  reinterpret_cast<void*>(GetProcAddress(module, "GetFileVersionInfoSizeW")));
   }
@@ -459,20 +460,20 @@ bool resolveAdapterLocal(const Config& config, ComPtr<IDXGIAdapter1>& adapter,
         } else {
           source = ownRecord ? "this session's" : "last install";
         }
-        std::fprintf(stderr, "[%s] adapter %u follows the proxy (%s record): LUID 0x%lx, %s\n", tag,
+        fglog::writef(fglog::Level::Info, tag, "adapter %u follows the proxy (%s record): LUID 0x%lx, %s",
                      index, source.c_str(), static_cast<unsigned long>(luid.LowPart),
                      adapterName(adapter.Get()).c_str());
       }
       return true;
     }
     if (config.log) {
-      std::fprintf(stderr, "[%s] %s; picking an adapter by preference instead\n", tag,
+      fglog::writef(fglog::Level::Info, tag, "%s; picking an adapter by preference instead",
                    luidError.c_str());
     }
   }
   if (!pickAdapterMatching(adapter, false, 0, &index, error)) return false;
   if (config.log) {
-    std::fprintf(stderr, "[%s] adapter %u by preference (no gpu= and no proxy record): %s\n", tag,
+    fglog::writef(fglog::Level::Info, tag, "adapter %u by preference (no gpu= and no proxy record): %s",
                  index, adapterName(adapter.Get()).c_str());
   }
   return true;

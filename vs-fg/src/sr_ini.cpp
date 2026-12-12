@@ -1,5 +1,6 @@
 // The engine pack's ini handling: see sr_ini.h.
 #include "sr_ini.h"
+#include "fg_log.h"
 
 #include <Windows.h>
 
@@ -101,7 +102,7 @@ void srRecoverIniMode(const std::wstring& iniPath, bool log) {
   if (_wfopen_s(&out, iniPath.c_str(), L"wb") == 0 && out) {
     std::fwrite(original.data(), 1, original.size(), out);
     std::fclose(out);
-    if (log) std::fprintf(stderr, "[vdlssg sr] restored %ls from an interrupted run\n", iniPath.c_str());
+    if (log) FGLOG_I("vdlssg sr", "restored %ls from an interrupted run", iniPath.c_str());
   }
   DeleteFileW(backupPath.c_str());
 }

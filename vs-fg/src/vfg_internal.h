@@ -15,6 +15,7 @@
 #include <exception>
 #include <thread>
 #include <vector>
+#include "fg_log.h"
 
 namespace vfg {
 
@@ -40,11 +41,11 @@ void parallelRows(uint32_t height, Fn fn) {
       fn(begin, end);
     } catch (const std::exception& e) {
       if (!failed.exchange(true))
-        std::fprintf(stderr, "[vvfg] parallelRows: band threw %s (frame left partially packed)\n", e.what());
+        FGLOG_I("vvfg", "parallelRows: band threw %s (frame left partially packed)", e.what());
       std::fflush(stderr);
     } catch (...) {
       if (!failed.exchange(true))
-        std::fprintf(stderr, "[vvfg] parallelRows: band threw an unknown exception (frame left partially packed)\n");
+        FGLOG_I("vvfg", "parallelRows: band threw an unknown exception (frame left partially packed)");
       std::fflush(stderr);
     }
   };

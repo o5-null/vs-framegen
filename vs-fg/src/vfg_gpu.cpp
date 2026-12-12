@@ -14,6 +14,7 @@
 #include "fg_scene.h"
 #include "vfg_measure.h"
 #include "yuv.h"
+#include "fg_log.h"
 
 #include <Windows.h>
 
@@ -56,7 +57,7 @@ void memTrace(const char* what, const vsgpu::Cu& cu) {
   if (!std::getenv("VFG_MEM_TRACE") || !cu.memGetInfo) return;
   size_t freeBytes = 0, totalBytes = 0;
   if (cu.memGetInfo(&freeBytes, &totalBytes) != CUDA_SUCCESS) return;
-  std::fprintf(stderr, "[vvfg] %s: free %.1f of %.1f MiB\n", what,
+  FGLOG_I("vvfg", "%s: free %.1f of %.1f MiB", what,
                double(freeBytes) / 1048576.0, double(totalBytes) / 1048576.0);
 }
 

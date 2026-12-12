@@ -12,6 +12,7 @@
 #include "yuv.h"
 #include "d3d12_internal.h"
 #include "d3d12_shaders.h"
+#include "fg_log.h"
 namespace vdlssg {
 namespace {
 
@@ -30,7 +31,7 @@ void drainDebugMessages(const char* where) {
     std::vector<char> buf(len);
     auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
     if (FAILED(gDebugQueue->GetMessage(i, msg, &len))) continue;
-    std::fprintf(stderr, "[vdlssg] dbg %s: sev=%d id=%d %s\n", where,
+    FGLOG_I("vdlssg", "dbg %s: sev=%d id=%d %s", where,
                  static_cast<int>(msg->Severity), static_cast<int>(msg->ID),
                  msg->pDescription ? msg->pDescription : "");
   }
@@ -146,9 +147,9 @@ bool Gpu::createDevice(IDXGIAdapter1* adapter, std::string& error) {
     const HRESULT dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug));
     if (SUCCEEDED(dhr)) {
       debug->EnableDebugLayer();
-      std::fprintf(stderr, "[vdlssg] debug layer enabled\n");
+      FGLOG_I("vdlssg", "debug layer enabled");
     } else {
-      std::fprintf(stderr, "[vdlssg] debug layer unavailable 0x%08lx\n",
+      FGLOG_I("vdlssg", "debug layer unavailable 0x%08lx",
                    static_cast<unsigned long>(dhr));
     }
   }
@@ -653,7 +654,7 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
         }
       }
       motionUpload_->Unmap(0, nullptr);
-      std::fprintf(stderr, "[diag] single copyMotion=%d mean uv=(%.3f,%.3f) nonzero=%.1f%%\n",
+      FGLOG_I("vdlssg", "diag: single copyMotion=%d mean uv=(%.3f,%.3f) nonzero=%.1f%%",
                    (int)copyMotion, n ? su / n : 0.0, n ? sv / n : 0.0,
                    n ? 100.0 * nz / n : 0.0);
     }

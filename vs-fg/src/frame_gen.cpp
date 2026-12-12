@@ -69,7 +69,7 @@ LONG WINAPI fgTraceCrash(EXCEPTION_POINTERS* info) {
       base ? static_cast<unsigned long long>(static_cast<char*>(rec->ExceptionAddress) -
                                              static_cast<char*>(base))
            : 0ull;
-  std::fprintf(stderr, "[%s crash] access violation (%s %p) at %p in %s+0x%llx\n", FG_NS,
+  FGLOG_E(FG_NS, "crash: access violation (%s %p) at %p in %s+0x%llx",
                rec->ExceptionInformation[0] ? "write" : "read",
                reinterpret_cast<void*>(rec->ExceptionInformation[1]), rec->ExceptionAddress, path,
                offset);
@@ -93,7 +93,7 @@ LONG WINAPI fgTraceCrash(EXCEPTION_POINTERS* info) {
     char framePath[MAX_PATH] = {0};
     if (frameBase) GetModuleFileNameA(static_cast<HMODULE>(frameBase), framePath, MAX_PATH);
     const char* name = strrchr(framePath, '\\');
-    std::fprintf(stderr, "[%s crash]   #%u %p %s+0x%llx\n", FG_NS, unsigned(i), frames[i],
+    FGLOG_E(FG_NS, "crash:   #%u %p %s+0x%llx", unsigned(i), frames[i],
                  name ? name + 1 : framePath,
                  frameBase ? static_cast<unsigned long long>(static_cast<char*>(frames[i]) -
                                                             static_cast<char*>(frameBase))
@@ -185,13 +185,12 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   // SIGSEGV inside another module.
   const char* autoloadDir = nullptr;
   if (fgAutoloadBlocked(&autoloadDir)) {
-    std::fprintf(stderr,
-                 "[%s] refused to register: this DLL sits in VAPOURSYNTH_EXTRA_PLUGIN_PATH (%s) and "
+    FGLOG_E(FG_NS,
+                 "refused to register: this DLL sits in VAPOURSYNTH_EXTRA_PLUGIN_PATH (%s) and "
                  "would be autoloaded. Autoload is unsafe for this engine - the version.dll proxy "
                  "patches the wrong module and the host dies inside NVSDK_NGX_D3D12_Init. Load it "
                  "explicitly instead, e.g. core.std.LoadPlugin(r\"%s\\%s.dll\") (k7sfunc's "
-                 "VPY_LOAD_PLUGIN already does). Set VDLSSG_ALLOW_AUTOLOAD=1 to try anyway.\n",
-                 FG_NS, autoloadDir, autoloadDir, FG_NS);
+                 "VPY_LOAD_PLUGIN already does). Set VDLSSG_ALLOW_AUTOLOAD=1 to try anyway.", autoloadDir, autoloadDir);
     std::fflush(stderr);
     return;
   }
@@ -235,14 +234,13 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   } else {
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {
-      std::fprintf(stderr,
-                   "[%s] warning: the core reports API %d.%d, older than the 4.3 (VapourSynth R82) "
+      FGLOG_I(FG_NS,
+                   "warning: the core reports API %d.%d, older than the 4.3 (VapourSynth R82) "
                    "this build's GPU-resident path needs: 'vnode:all' does not exist before it, and "
                    "a core that does not know that modifier refuses to register FrameGen at all. "
                    "Registering the CPU path instead; no frame stays on the GPU and resident= is "
                    "unavailable in this process. Use a VapourSynth built from R82 or newer to keep "
-                   "frames device resident.\n",
-                   FG_NS, coreApi >> 16, coreApi & 0xffff);
+                   "frames device resident.", coreApi >> 16, coreApi & 0xffff);
       std::fflush(stderr);
     }
     vspapi->registerFunction("FrameGen", cpuArgs, cpuReturn, frameGenCreate, nullptr, plugin);

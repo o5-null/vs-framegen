@@ -21,6 +21,7 @@
 #include "fg_pair.h"
 #include "fg_props.h"
 #include "vtrace.h"
+#include "fg_log.h"
 
 #include <chrono>
 #include <cstdio>
@@ -335,7 +336,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     timeline.slot = slot;
     fg::applyTimelineProps(vsapi, out, pair.a, timeline);
     fg::markFrame(out, vsapi, 1, fallback, 0, slot);
-    if (data->log) std::fprintf(stderr, "[" FG_NS "] resident %s frame %d slot %d\n", what, n, slot);
+    if (data->log) FGLOG_I(FG_NS, "resident %s frame %d slot %d", what, n, slot);
     return out;
   };
 
@@ -453,9 +454,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (data->log) {
     const double wall =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr,
-                 "[" FG_NS "] resident frame %d from %d/%d slot %d/%d: %.2f ms (gpu %.2f cp %.2f "
-                 "wall %.2f)\n",
+    FGLOG_I(FG_NS, "resident frame %d from %d/%d slot %d/%d: %.2f ms (gpu %.2f cp %.2f "
+                 "wall %.2f)",
                  n, srcA, srcA + 1, slot, mult - 1, result.evaluateMs, result.gpuMs, result.copyMs,
                  wall);
   }

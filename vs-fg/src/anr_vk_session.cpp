@@ -25,6 +25,7 @@
 
 #include "anr_vk_session.h"
 #include "anr_vk_internal.h"
+#include "fg_log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -991,7 +992,7 @@ bool AnrVkSession::Impl::runBatch(bool reset, bool copyColor, bool copyMotion, u
   if (config.log) {
     const double rec = std::chrono::duration<double, std::milli>(tRec1 - tRec0).count();
     const double gpu = std::chrono::duration<double, std::milli>(tGpu1 - tRec1).count();
-    std::fprintf(stderr, "[vanrvk] count=%u rec=%.2f gpu=%.2f ms\n", count, rec, gpu);
+    FGLOG_I("vanrvk", "count=%u rec=%.2f gpu=%.2f ms", count, rec, gpu);
   }
   batchValid = true;
   batchCount = count;
@@ -1128,7 +1129,7 @@ bool AnrVkSession::generate(const PlaneView& /*prev*/, const PlaneView& cur, con
   const bool primed = d.pushedFrames > 2;
   result.suppressed = !primed || (suppressed && multiFrameCount <= 1);
   if (d.config.log) {
-    std::fprintf(stderr, "[vanrvk] pair=%lld pack=%.2f batch=%.2f suppressed=%d primed=%d pushed=%llu ms\n",
+    FGLOG_I("vanrvk", "pair=%lld pack=%.2f batch=%.2f suppressed=%d primed=%d pushed=%llu ms",
                  static_cast<long long>(pairIndex), ms(tPack0, tPack1), ms(tPack1, tBatch1),
                  result.suppressed ? 1 : 0, primed ? 1 : 0,
                  static_cast<unsigned long long>(d.pushedFrames));
@@ -1148,7 +1149,7 @@ bool AnrVkSession::generate(const PlaneView& /*prev*/, const PlaneView& cur, con
   result.wallMs = msSince(t0);
   result.valid = true;
   if (d.config.log) {
-    std::fprintf(stderr, "[vanrvk] pair=%lld unpack=%.2f wall=%.2f ms\n",
+    FGLOG_I("vanrvk", "pair=%lld unpack=%.2f wall=%.2f ms",
                  static_cast<long long>(pairIndex), ms(tUnpack0, clock_now::now()), result.wallMs);
   }
   return true;

@@ -19,6 +19,7 @@
 #endif
 #include "nvof_motion.h"
 #include "yuv.h"
+#include "fg_log.h"
 
 using fg::fromLinear;
 using fg::toLinear;
@@ -88,7 +89,7 @@ int g_refCount = 0;
 void NVSDK_CONV ngxLogCallbackLocal(const char* message, NVSDK_NGX_Logging_Level level,
                                     NVSDK_NGX_Feature source) {
   if (!g_logEnabled.load(std::memory_order_relaxed)) return;
-  std::fprintf(stderr, "[vdlssg ngx %s fg=%d] %s\n",
+  FGLOG_D("vdlssg", "ngx %s fg=%d: %s",
                level == NVSDK_NGX_LOGGING_LEVEL_VERBOSE ? "V" : "I", int(source), message);
 }
 
@@ -154,7 +155,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     preset = applyPreset(config.proxyDir, config.preset, error);
     if (!error.empty()) return false;
     if (config.log) {
-      std::fprintf(stderr, "[vdlssg] DLSS-G preset %s%s\n", presetName(preset),
+      FGLOG_I("vdlssg", "DLSS-G preset %s%s", presetName(preset),
                    config.preset != 0 ? " (written to the engine pack's dlssg_sm86.ini)"
                                       : " (from the engine pack; preset= not given)");
     }
@@ -163,7 +164,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   if (!stockEngine && !loadProxy(config.proxyDir, proxyModule, error)) return false;
 
   if (stockEngine && config.log) {
-    std::fprintf(stderr, "[vdlssg] VDLSSG_NO_PROXY: running on the stock engine (no sm_86 pack)\n");
+    FGLOG_I("vdlssg", "VDLSSG_NO_PROXY: running on the stock engine (no sm_86 pack)");
   }
 
   ComPtr<IDXGIAdapter1> adapter;
@@ -208,10 +209,10 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     std::string yuvError;
     if (!gpu->enableYuv420(packed, yuvError)) {
       if (config.log) {
-        fprintf(stderr, "[vdlssg] GPU YUV readback disabled: %s\n", yuvError.c_str());
+        FGLOG_I("vdlssg", "GPU YUV readback disabled: %s", yuvError.c_str());
       }
     } else if (config.log) {
-      fprintf(stderr, "[vdlssg] GPU YUV readback: %d-bit packed, %llu bytes/frame%s\n",
+      FGLOG_I("vdlssg", "GPU YUV readback: %d-bit packed, %llu bytes/frame%s",
               gpu->yuvBits(), static_cast<unsigned long long>(gpu->yuv420Bytes()),
               config.force8Bit ? " (forced)" : "");
     }
@@ -250,10 +251,10 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
         error = "NVOF: " + nvError;
         return false;
       }
-      if (config.log) std::fprintf(stderr, "[vdlssg] NVOF disabled: %s\n", nvError.c_str());
+      if (config.log) FGLOG_I("vdlssg", "NVOF disabled: %s", nvError.c_str());
     } else {
       nvof = std::move(nv);
-      if (config.log) std::fprintf(stderr, "[vdlssg] NVOF enabled (grid 4)\n");
+      if (config.log) FGLOG_I("vdlssg", "NVOF enabled (grid 4)");
     }
   }
 
@@ -308,7 +309,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     // dlssg_sm86\runtime\nvngx_dlssg.dll in this process. 0xbad00002: the feature was created on a
     // device the proxy did not patch (see proxyInstallLuid).
     error = describe("CreateDlssgFeature", r);
-    if (config.log) std::fprintf(stderr, "[vdlssg] NGX: created=%s\n", error.c_str());
+    if (config.log) FGLOG_I("vdlssg", "NGX: created=%s", error.c_str());
     if (r == NVSDK_NGX_Result(0xbad00002) && !config.adapterAuto) {
       error += ": the sm86 proxy patches one card only, and gpu=" +
                std::to_string(config.adapterIndex) +
@@ -316,7 +317,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
     return false;
   }
-  if (config.log) std::fprintf(stderr, "[vdlssg] NGX: feature created\n");
+  if (config.log) FGLOG_I("vdlssg", "NGX: feature created");
   return true;
 }
 void NgxSession::Impl::shutdown() {

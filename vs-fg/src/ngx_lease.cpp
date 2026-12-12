@@ -3,6 +3,7 @@
 
 #include "fg_types.h"     // Engine
 #include "ngx_session.h"  // ngxLogCallback, kNgxProjectId
+#include "fg_log.h"
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers_d3d.h>
@@ -144,7 +145,7 @@ void* ngxLeaseAcquire(ID3D12Device* device, const std::wstring& proxyDir, bool l
     wchar_t nvngxPath[MAX_PATH]{}, corePath[MAX_PATH]{};
     if (nvngx) GetModuleFileNameW(nvngx, nvngxPath, MAX_PATH);
     if (core) GetModuleFileNameW(core, corePath, MAX_PATH);
-    std::fprintf(stderr, "[vdlssg] NGX initialised (nvngx=%ls, core=%ls)\n",
+    FGLOG_I("vdlssg", "NGX initialised (nvngx=%ls, core=%ls)",
                  nvngx ? nvngxPath : L"absent", core ? corePath : L"absent");
   }
   return g_leaseHandle;

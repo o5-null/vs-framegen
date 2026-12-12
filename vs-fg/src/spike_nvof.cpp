@@ -18,6 +18,7 @@
 
 #include "nvOpticalFlowCommon.h"
 #include "nvOpticalFlowD3D12.h"
+#include "fg_log.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -31,14 +32,14 @@ constexpr UINT kOutH = kHeight / kGrid;
 
 void check(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
-        std::fprintf(stderr, "FAIL %s hr=0x%08x\n", what, (unsigned)hr);
+        FGLOG_E("vsgpu", "FAIL %s hr=0x%08x", what, (unsigned)hr);
         std::exit(2);
     }
 }
 
 void nvcheck(NV_OF_STATUS st, const char* what) {
     if (st != NV_OF_SUCCESS) {
-        std::fprintf(stderr, "FAIL %s nvof=%d\n", what, (int)st);
+        FGLOG_E("vsgpu", "FAIL %s nvof=%d", what, (int)st);
         std::exit(3);
     }
 }
@@ -109,7 +110,7 @@ void uploadTex(ID3D12Resource* tex, const std::vector<uint8_t>& bytes, UINT w, U
     UINT64 total = 0;
     g.dev->GetCopyableFootprints(&d, 0, 1, 0, &fp, &rows, &rowSize, &total);
     if (rowSize < w) {
-        std::fprintf(stderr, "unexpected rowSize=%llu w=%u\n",
+        FGLOG_I("vsgpu", "unexpected rowSize=%llu w=%u",
                      (unsigned long long)rowSize, w);
         std::exit(4);
     }
@@ -208,7 +209,7 @@ void initD3D12() {
           "CreateFence");
     g.event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     if (!g.event) {
-        std::fprintf(stderr, "CreateEvent failed\n");
+        FGLOG_E("vsgpu", "CreateEvent failed");
         std::exit(5);
     }
 }
@@ -218,33 +219,33 @@ void initD3D12() {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    std::fprintf(stderr, "[spike] start\n");
+    FGLOG_I("vsgpu", "spike: start");
     std::printf("NVOF probe %ux%u grid=%u\n", kWidth, kHeight, kGrid);
 
     initD3D12();
-    std::fprintf(stderr, "[spike] d3d12 ready\n");
+    FGLOG_I("vsgpu", "spike: d3d12 ready");
 
     HMODULE mod = LoadLibraryA("nvofapi64.dll");
     if (!mod) {
-        std::fprintf(stderr, "LoadLibrary(nvofapi64.dll) failed %lu\n",
+        FGLOG_E("vsgpu", "LoadLibrary(nvofapi64.dll) failed %lu",
                      (unsigned long)GetLastError());
         return 6;
     }
     auto createInstance = (decltype(&NvOFAPICreateInstanceD3D12))
         GetProcAddress(mod, "NvOFAPICreateInstanceD3D12");
     if (!createInstance) {
-        std::fprintf(stderr, "GetProcAddress failed\n");
+        FGLOG_E("vsgpu", "GetProcAddress failed");
         return 7;
     }
-    std::fprintf(stderr, "[spike] nvofapi loaded\n");
+    FGLOG_I("vsgpu", "spike: nvofapi loaded");
 
     NV_OF_D3D12_API_FUNCTION_LIST api{};
     nvcheck(createInstance(NV_OF_API_VERSION, &api), "NvOFAPICreateInstanceD3D12");
-    std::fprintf(stderr, "[spike] api instance\n");
+    FGLOG_I("vsgpu", "spike: api instance");
 
     NvOFHandle of = nullptr;
     nvcheck(api.nvCreateOpticalFlowD3D12(g.dev.Get(), &of), "nvCreateOpticalFlowD3D12");
-    std::fprintf(stderr, "[spike] of created\n");
+    FGLOG_I("vsgpu", "spike: of created");
 
     NV_OF_INIT_PARAMS init{};
     init.width = kWidth;
@@ -262,7 +263,7 @@ int main() {
     init.enableGlobalFlow = NV_OF_FALSE;
     init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
     nvcheck(api.nvOFInit(of, &init), "nvOFInit");
-    std::fprintf(stderr, "[spike] init ok\n");
+    FGLOG_I("vsgpu", "spike: init ok");
 
     uint32_t fmtCount = 0;
     nvcheck(api.nvOFGetSurfaceFormatCountD3D12(of, NV_OF_BUFFER_USAGE_OUTPUT,
@@ -275,13 +276,13 @@ int main() {
     std::printf("output formats (%u):", fmtCount);
     for (uint32_t i = 0; i < fmtCount; ++i) std::printf(" %d", (int)formats[i]);
     std::printf("\n");
-    std::fprintf(stderr, "[spike] formats ok\n");
+    FGLOG_I("vsgpu", "spike: formats ok");
 
     DXGI_FORMAT outFmt = DXGI_FORMAT_R16G16_SINT;
     bool fmtOk = false;
     for (DXGI_FORMAT f : formats) if (f == outFmt) fmtOk = true;
     if (!fmtOk) {
-        std::fprintf(stderr, "R16G16_SINT not in supported output formats\n");
+        FGLOG_I("vsgpu", "R16G16_SINT not in supported output formats");
         return 8;
     }
 
@@ -293,7 +294,7 @@ int main() {
     ComPtr<ID3D12Resource> flow = makeTex(outFmt, kOutW, kOutH);
     uploadTex(tex0.Get(), frame0, kWidth, kHeight);
     uploadTex(tex1.Get(), frame1, kWidth, kHeight);
-    std::fprintf(stderr, "[spike] uploads ok\n");
+    FGLOG_I("vsgpu", "spike: uploads ok");
 
     NvOFGPUBufferHandle h0 = nullptr, h1 = nullptr, hf = nullptr;
     NV_OF_REGISTER_RESOURCE_PARAMS_D3D12 r{};
@@ -304,17 +305,17 @@ int main() {
     // hOFGpuBuffer is an OUT pointer: NVOF writes the handle through it.
     r.hOFGpuBuffer = &h0;
     r.resource = tex0.Get();
-    std::fprintf(stderr, "[spike] register prev...\n");
+    FGLOG_I("vsgpu", "spike: register prev...");
     nvcheck(api.nvOFRegisterResourceD3D12(of, &r), "register prev");
-    std::fprintf(stderr, "[spike] register cur...\n");
+    FGLOG_I("vsgpu", "spike: register cur...");
     r.hOFGpuBuffer = &h1;
     r.resource = tex1.Get();
     nvcheck(api.nvOFRegisterResourceD3D12(of, &r), "register cur");
-    std::fprintf(stderr, "[spike] register flow...\n");
+    FGLOG_I("vsgpu", "spike: register flow...");
     r.hOFGpuBuffer = &hf;
     r.resource = flow.Get();
     nvcheck(api.nvOFRegisterResourceD3D12(of, &r), "register flow");
-    std::fprintf(stderr, "[spike] registered\n");
+    FGLOG_I("vsgpu", "spike: registered");
 
     // Uploads were waited on; use the fence value as NVOF's input gate.
     NV_OF_FENCE_POINT inFp{};

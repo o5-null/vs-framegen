@@ -20,6 +20,7 @@
 #include "profiles.h"
 #include "vfg_bridge.h"
 #include "vfg_session.h"
+#include "fg_log.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -73,7 +74,7 @@ uint32_t debugMask() {
 
 void set_error(char* out, size_t cap, const std::string& msg) {
   // The bridge layer has no VapourSynth error channel: this line is the only console report.
-  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  FGLOG_E(FG_NS, "%s", msg.c_str());
   std::fflush(stderr);
   if (!out || cap == 0)
     return;
@@ -319,7 +320,7 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
   if (caps_out)
     fill_caps(bridge, caps_out);
   if ((debugMask() & 0x40u) != 0) {
-    std::fprintf(stderr, "[vvfg] bridge open: %ux%u fmt=%u multi<=%u adapter=%d\n",
+    FGLOG_I("vvfg", "bridge open: %ux%u fmt=%u multi<=%u adapter=%d",
                  bridge->in.width, bridge->in.height, bridge->in.dxgi_format,
                  bridge->max_multi, adapter);
   }
@@ -494,7 +495,7 @@ __declspec(dllexport) void vdlssg_bridge_close(void* handle) {
   }
   const bool debug = (debugMask() & 0x40u) != 0;
   if (debug)
-    std::fprintf(stderr, "[vvfg] close: begin\n");
+    FGLOG_I("vvfg", "close: begin");
   const bool abandoned = bridge->dispatch ? bridge->dispatch->close() : false;
   if (abandoned) {
     // The thread may still hold the GPU objects; leaking beats a use-after-free on teardown.
@@ -508,7 +509,7 @@ __declspec(dllexport) void vdlssg_bridge_close(void* handle) {
   vfg::VfgSession::release(bridge->session, /*keep=*/false);
   delete bridge;
   if (debug)
-    std::fprintf(stderr, "[vvfg] close: done\n");
+    FGLOG_I("vvfg", "close: done");
 }
 
 }  // extern "C"

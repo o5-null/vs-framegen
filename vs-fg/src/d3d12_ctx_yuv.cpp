@@ -12,6 +12,7 @@
 #include "yuv.h"
 #include "d3d12_internal.h"
 #include "d3d12_shaders.h"
+#include "fg_log.h"
 // Plane conversion: RGBA16F -> 4:2:0 (8- and 10-bit), and the matching readback mapping.
 // Split out of d3d12_ctx.cpp; the Gpu members are declared in d3d12_ctx.h.
 namespace vdlssg {
@@ -316,7 +317,7 @@ void Gpu::recordConvertOutput() {
                   yuvOutUV_);
       }
       if (FAILED(yr) || FAILED(ur)) {
-        std::fprintf(stderr, "[vdlssg] yuv plane create failed 0x%08lx\n",
+        FGLOG_E("vdlssg", "yuv plane create failed 0x%08lx",
                      static_cast<unsigned long>(FAILED(yr) ? yr : ur));
         return;
       }
@@ -404,9 +405,9 @@ void Gpu::recordConvertOutput() {
     transition(yuvOutUV_.Get(), yuvOutUVState_, D3D12_RESOURCE_STATE_COMMON);
     if (!gYuvOutReported && !quiet) {
       gYuvOutReported = true;
-      std::fprintf(stderr,
-                   "[vdlssg] yuv out %ux%u chroma %ux%u tenBit=%d maxValue=%.1f "
-                   "luma=(%.1f+%.1f) chroma=(%.1f+%.1f)\n",
+      FGLOG_I("vdlssg",
+                   "yuv out %ux%u chroma %ux%u tenBit=%d maxValue=%.1f "
+                   "luma=(%.1f+%.1f) chroma=(%.1f+%.1f)",
                    width_, height_, cw, ch, tenBit ? 1 : 0, shareParams_.maxValue,
                    shareParams_.lumaOffset, shareParams_.lumaScale,
                    shareParams_.chromaOffset, shareParams_.chromaScale);
@@ -436,7 +437,7 @@ void Gpu::recordConvertOutput() {
         &lh, D3D12_HEAP_FLAG_NONE, &ld, D3D12_RESOURCE_STATE_COMMON, nullptr,
         IID_PPV_ARGS(&outLocal_));
     if (FAILED(lr)) {
-      std::fprintf(stderr, "[vdlssg] outLocal create failed 0x%08lx\n",
+      FGLOG_E("vdlssg", "outLocal create failed 0x%08lx",
                    static_cast<unsigned long>(lr));
       return;
     }
@@ -471,7 +472,7 @@ void Gpu::recordConvertOutput() {
   ud.Texture2D.MipSlice = 0;
   device_->CreateUnorderedAccessView(dst, nullptr, &ud, h);
   const auto t3 = std::chrono::steady_clock::now();
-  std::fprintf(stderr, "[vdlssg] convertOutput share=%p local=%d\n",
+  FGLOG_I("vdlssg", "convertOutput share=%p local=%d",
                static_cast<void*>(shareOut_.Get()), (int)useLocal);
 
   D3D12_GPU_DESCRIPTOR_HANDLE g = shareHeap_->GetGPUDescriptorHandleForHeapStart();
@@ -515,9 +516,9 @@ void Gpu::recordConvertOutput() {
                        std::chrono::steady_clock::time_point b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    std::fprintf(stderr,
-                 "[vdlssg] convOut probe trans=%.2f srv=%.2f uav=%.2f c32=%.2f t0=%.2f "
-                 "t1=%.2f dispatch=%.2f barrier=%.2f back=%.2f\n",
+    FGLOG_I("vdlssg",
+                 "convOut probe trans=%.2f srv=%.2f uav=%.2f c32=%.2f t0=%.2f "
+                 "t1=%.2f dispatch=%.2f barrier=%.2f back=%.2f",
                  ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, c1), ms(c1, c2), ms(c2, c3),
                  ms(c3, t3a2), ms(t3a2, t3b), ms(t3b, t4));
   }

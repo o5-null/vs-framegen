@@ -27,6 +27,7 @@
 #include "vfg_session.h"
 #include "vfg_measure.h"
 #include "yuv.h"
+#include "fg_log.h"
 
 namespace {
 
@@ -227,16 +228,16 @@ bool planeRef(Data& d, const VSVulkanExportedMemory& e, int planeHeight, PlaneRe
   vsgpu::PlaneImport pi{};
   const bool trace = std::getenv("VSGPU_IMPORT_TRACE") != nullptr;
   if (trace)
-    std::fprintf(stderr, "[vsgpu] planeRef enter memId=%llu off=%llu size=%llu\n",
+    FGLOG_I("vsgpu", "planeRef enter memId=%llu off=%llu size=%llu",
                  (unsigned long long)e.memoryId, (unsigned long long)e.offset,
                  (unsigned long long)e.size);
   if (!d.imports.get(d.cu, e, pi, error)) {
     if (trace)
-      std::fprintf(stderr, "[vsgpu] planeRef get FAILED: %s\n", error.c_str());
+      FGLOG_E("vsgpu", "planeRef get FAILED: %s", error.c_str());
     return false;
   }
   if (trace)
-    std::fprintf(stderr, "[vsgpu] planeRef get ok ptr=%llx\n", (unsigned long long)pi.ptr);
+    FGLOG_I("vsgpu", "planeRef get ok ptr=%llx", (unsigned long long)pi.ptr);
   /* 映射从分配起点开始（见 vsgpu_cu.cpp 的 bd.offset=0 注释），平面偏移在这里加一次。
      out.offset 必须保持 0：调用点普遍用 base + offset，这里再写回 e.offset 会算两次。 */
   out.base = pi.ptr + static_cast<CUdeviceptr>(e.offset);
@@ -437,7 +438,7 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
       return false;
     }
     if (std::getenv("VSGPU_DEBUG"))
-      fprintf(stderr, "[vsgpu] in p%d off=%llu size=%llu mem=%llu pitch=%llu\n", p,
+      FGLOG_I("vsgpu", "in p%d off=%llu size=%llu mem=%llu pitch=%llu", p,
               (unsigned long long)e.offset, (unsigned long long)e.size,
               (unsigned long long)e.memorySize, (unsigned long long)(e.size / svi.height));
     const int h = svi.format.colorFamily == cfRGB
@@ -458,7 +459,7 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
     }
 
     if (std::getenv("VSGPU_DEBUG"))
-      fprintf(stderr, "[vsgpu] out p%d off=%llu size=%llu mem=%llu pitch=%llu\n", p,
+      FGLOG_I("vsgpu", "out p%d off=%llu size=%llu mem=%llu pitch=%llu", p,
               (unsigned long long)e.offset, (unsigned long long)e.size,
               (unsigned long long)e.memorySize, (unsigned long long)(e.size / ovi.height));
     const int h = ovi.format.colorFamily == cfRGB
@@ -583,7 +584,7 @@ bool toSessionSlot(Data& d, const VSFrame* f, int slot, std::string& error) {
 
   CUdeviceptr out = static_cast<CUdeviceptr>(d.session->deviceSrcSlot(slot));
   if (std::getenv("VSGPU_DEBUG"))
-    fprintf(stderr, "[vsgpu] srcSlot(%d)=0x%llx size=%dx%d\n", slot,
+    FGLOG_I("vsgpu", "srcSlot(%d)=0x%llx size=%dx%d", slot,
             static_cast<unsigned long long>(out), svi.width, svi.height);
   if (!out) {
     error = "VFG source slot is null (session not prepared)";
@@ -677,7 +678,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   if (activationReason == arInitial) {
     if (std::getenv("VSGPU_FREE_TRACE"))
-      std::fprintf(stderr, "[vsgpucopy] arInitial n=%d instance=%p\n", n, instanceData);
+      FGLOG_I("vsgpu", "vsgpucopy: arInitial n=%d instance=%p", n, instanceData);
     vsapi->requestFrameFilter(n, d->src, frameCtx);
     return nullptr;
   }
@@ -694,7 +695,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   char msg[512] = {};
   if (std::getenv("VSGPU_FREE_TRACE"))
-    std::fprintf(stderr, "[vsgpucopy] arAllFramesReady n=%d src=%p\n", n, (void *)d->src);
+    FGLOG_I("vsgpu", "vsgpucopy: arAllFramesReady n=%d src=%p", n, (void *)d->src);
   const VSFrame* in = d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
   if (!in) {
     vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter failed", frameCtx);
@@ -1101,13 +1102,13 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
 }
 
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
-  if (std::getenv("VSGPU_FREE_TRACE")) std::fprintf(stderr, "[vsgpucopy] freeFilter instance=%p\n", instanceData);
+  if (std::getenv("VSGPU_FREE_TRACE")) FGLOG_I("vsgpu", "vsgpucopy: freeFilter instance=%p", instanceData);
 
   (void)core;
   auto* d = static_cast<Data*>(instanceData);
   if (d->cu.lib) {
     if (std::getenv("VSGPU_IMPORT_TRACE"))
-      std::fprintf(stderr, "[vsgpu] freeFilter: live imports=%zu bytes=%.1f MiB\n",
+      FGLOG_I("vsgpu", "freeFilter: live imports=%zu bytes=%.1f MiB",
                    d->imports.map.size(), double(d->imports.totalBytes()) / 1048576.0);
     // 保守顺序：cuMemFree 要求映射上没有在飞访问，先把这条流排空，再拆导入/信号量。
     if (d->stream) d->cu.streamSynchronize(d->stream);

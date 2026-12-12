@@ -10,6 +10,7 @@
 #include "fg_props.h"
 #include "fg_types.h"
 #include "profiles.h"
+#include "fg_log.h"
 
 #ifdef FG_RESIDENT_BUILD
 #include FG_RESIDENT_HEADER
@@ -335,8 +336,8 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   // Temporary diagnostics: VDLSSG_TRACE_CREATE prints how far creation gets. The interop mpv build
   // has no debugger available, so this is how a crash inside the mingw process is located.
   static const bool traceCreate = std::getenv("VDLSSG_TRACE_CREATE") != nullptr;
-#define VDL_TRACE(...) do { if (traceCreate) { std::fprintf(stderr, __VA_ARGS__); std::fflush(stderr); } } while (0)
-  VDL_TRACE("[vdlssg create] enter\n");
+#define VDL_TRACE(...) do { if (traceCreate) FGLOG_I("vdlssg", __VA_ARGS__); } while (0)
+  VDL_TRACE("create: enter");
 
   // Fixed at build time; it decides the back buffer format and how many frames a pair may produce.
   const Engine engine = FG_ENGINE;
@@ -462,8 +463,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   if (err) config.camera = 0;
   if (data->log) {
     const int api = vsapi->getAPIVersion();
-    std::fprintf(stderr, "[%s] core API %d.%d, args: gpu err=%d index=%d auto=%d log=%d force8bit=%d\n",
-                 FG_NS, api >> 16, api & 0xffff, err, config.adapterIndex, int(config.adapterAuto),
+    FGLOG_I(FG_NS, "core API %d.%d, args: gpu err=%d index=%d auto=%d log=%d force8bit=%d", api >> 16, api & 0xffff, err, config.adapterIndex, int(config.adapterAuto),
                  int(data->log), int(config.force8Bit));
   }
 
@@ -515,15 +515,13 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   }
   // 全驻留时检测由 k7 的 GPU 公用函数完成，插件只读属性；这里收到的阈值无效，提示一次。
   if (resident == 2 && ((sceneProvided && sceneArg > 0.0) || data->cadenceThreshold > 0.0)) {
-    std::fprintf(stderr,
-                 "[%s] warning: scene_threshold/cadence_threshold are ignored in resident=2; "
+    FGLOG_I(FG_NS,
+                 "warning: scene_threshold/cadence_threshold are ignored in resident=2; "
                  "scene and cadence detection come from k7 (GPU_SCENE/GPU_CADENCE) via frame "
-                 "properties\n",
-                 FG_NS);
+                 "properties");
   }
   if (resident != 2 && data->log && (data->sceneThreshold > 0.0 || data->cadenceThreshold > 0.0)) {
-    std::fprintf(stderr, "[%s] built-in detection on the CPU path: scene=%.3f cadence=%.3f\n",
-                 FG_NS, data->sceneThreshold, data->cadenceThreshold);
+    FGLOG_I(FG_NS, "built-in detection on the CPU path: scene=%.3f cadence=%.3f", data->sceneThreshold, data->cadenceThreshold);
   }
 
   // Super resolution changes the size the filter node reports: every frame it returns is already at
@@ -577,7 +575,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
 #ifdef FG_RESIDENT_BUILD
     bool gpuInput = false;
     const bool onGpu = FG_RESIDENT_NS::canUse(vsapi, core, node, config, resident, error, gpuInput);
-    VDL_TRACE("[vdlssg create] canUse -> %d err=%s\n", int(onGpu), error.c_str());
+    VDL_TRACE("create: canUse -> %d err=%s", int(onGpu), error.c_str());
     if (!error.empty()) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -602,7 +600,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     }
 #endif
     data->session = Session::acquire(config, error);
-    VDL_TRACE("[vdlssg create] acquire -> %p err=%s\n", (void*)data->session, error.c_str());
+    VDL_TRACE("create: acquire -> %p err=%s", (void*)data->session, error.c_str());
     if (!data->session) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -641,9 +639,9 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   const int numDeps = data->mvNode ? 2 : 1;
   VSNode* output = nullptr;
 #ifdef FG_RESIDENT_BUILD
-  VDL_TRACE("[vdlssg create] registering (gpuStage=%p)\n", (void*)data->gpuStage);
+  VDL_TRACE("create: registering (gpuStage=%p)", (void*)data->gpuStage);
 #else
-  VDL_TRACE("[vdlssg create] registering (no resident build)\n");
+  VDL_TRACE("create: registering (no resident build)");
 #endif
 #ifdef FG_RESIDENT_BUILD
   if (data->gpuStage) {
@@ -670,7 +668,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   }
   vsapi->mapSetNode(out, "clip", output, maReplace);
   vsapi->freeNode(output);
-  VDL_TRACE("[vdlssg create] done\n");
+  VDL_TRACE("create: done");
 #undef VDL_TRACE
 }
 

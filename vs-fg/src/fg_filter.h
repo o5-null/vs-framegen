@@ -18,6 +18,7 @@
 #include "fg_props.h"
 #include "fg_types.h"
 #include "profiles.h"
+#include "fg_log.h"
 
 // The profile names the engine's session header; everything in it is declared by profiles.h above.
 #include FG_SESSION_HEADER
@@ -43,12 +44,12 @@ using Session = FG_SESSION_NS::FG_SESSION_CLASS;
 // A filter failure must reach the console, not only the OSD: VapourSynth passes mapSetError /
 // setFilterError text to mpv at a log level most users never open, so mirror it to stderr.
 inline void fgError(const VSAPI* vsapi, VSMap* out, const std::string& msg) {
-  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  FGLOG_E(FG_NS, "%s", msg.c_str());
   std::fflush(stderr);
   vsapi->mapSetError(out, msg.c_str());
 }
 inline void fgFrameError(const VSAPI* vsapi, VSFrameContext* frameCtx, const std::string& msg) {
-  std::fprintf(stderr, "[" FG_NS "] error: %s\n", msg.c_str());
+  FGLOG_E(FG_NS, "%s", msg.c_str());
   std::fflush(stderr);
   vsapi->setFilterError(msg.c_str(), frameCtx);
 }

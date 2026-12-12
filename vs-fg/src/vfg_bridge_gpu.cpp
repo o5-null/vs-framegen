@@ -15,6 +15,7 @@
 
 #include "fg_debug_log.h"
 #include "vfg_bridge.h"
+#include "fg_log.h"
 
 #include "vfg_session.h"
 
@@ -410,8 +411,8 @@ bool blit(Gpu& g, ID3D11Texture2D* src, ID3D11Texture2D* dst, bool srcIsYuv, std
     const int slot = srcIsYuv ? 0 : 1;
     if (g.debug && !logged[slot]) {
       logged[slot] = true;
-      std::fprintf(stderr,
-                   "[vvfg] colorspace %s: prim=%u trc=%u matrix=%d full=%d stream=%d target=%d\n",
+      FGLOG_I("vvfg",
+                   "colorspace %s: prim=%u trc=%u matrix=%d full=%d stream=%d target=%d",
                    srcIsYuv ? "in" : "out", g.in.primaries, g.in.transfer, g.in.matrix,
                    g.in.full_range ? 1 : 0, static_cast<int>(stream), static_cast<int>(target));
     }
@@ -767,7 +768,7 @@ bool attach(Gpu* gpu, vfg::VfgSession* session, std::string& error) {
   std::string measureError;
   g.measureAvailable = !(measure && std::atoi(measure) == 0) && initMeasure(g, measureError);
   if (!g.measureAvailable && (!measure || std::atoi(measure) != 0))
-    std::fprintf(stderr, "[vvfg] scene measurement disabled: %s\n", measureError.c_str());
+    FGLOG_I("vvfg", "scene measurement disabled: %s", measureError.c_str());
   return true;
 }
 
@@ -877,7 +878,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
     std::string measureError;
     if (!measurePair(g, prevTex.Get(), curTex.Get(), hog, blockMax, measureError)) {
       g.measureAvailable = false;
-      std::fprintf(stderr, "[vvfg] scene measurement disabled: %s\n", measureError.c_str());
+      FGLOG_I("vvfg", "scene measurement disabled: %s", measureError.c_str());
     } else {
       if (g.debug)
         std::fprintf(fglog::debug_stream(), "[vvfg] pair=%lld hog=%.4f blockMax=%.5f\n",

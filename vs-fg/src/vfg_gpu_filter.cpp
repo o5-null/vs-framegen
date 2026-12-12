@@ -15,6 +15,7 @@
 #include "fg_filter.h"
 #include "fg_props.h"
 #include "fg_scene.h"
+#include "fg_log.h"
 
 #include <chrono>
 #include <cstdio>
@@ -392,7 +393,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (data->log || std::getenv("VFG_TIMING")) {
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[vvfg] frame %d src %d/%d slot %d group %d/%d gpu-resident %.2f ms\n", n,
+    FGLOG_I("vvfg", "frame %d src %d/%d slot %d group %d/%d gpu-resident %.2f ms", n,
                  srcA, srcA + 1, slot, int(groupStart), int(run), ms);
   }
   vsapi->freeFrame(a);

@@ -17,6 +17,7 @@
 
 #include "fsr4_vk.h"
 #include "yuv.h"
+#include "fg_log.h"
 
 namespace fsr4 {
 namespace {
@@ -117,7 +118,7 @@ bool Gpu::init(const Shared& shared, uint32_t width, uint32_t height, bool color
   if (!pickAdapterLuid(adapterIndex, luidLow, luidHigh, error)) return false;
   if (!s.host.init(luidLow, luidHigh, shared, width, height, colorHalf, log, error)) return false;
   if (log) {
-    std::fprintf(stderr, "[vfsr4] host device: %s\n", s.host.deviceName());
+    FGLOG_I("vfsr4", "host device: %s", s.host.deviceName());
   }
   return true;
 }

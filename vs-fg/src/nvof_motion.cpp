@@ -2,6 +2,7 @@
 
 #include "d3d12_ctx.h"
 #include "vector_field.h"
+#include "fg_log.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -43,7 +44,7 @@ NvOfMotion::~NvOfMotion() {
 }
 
 void NvOfMotion::shutdown() {
-  std::fprintf(stderr, "[vdlssg] NVOF shutdown begin\n");
+  FGLOG_I("vdlssg", "NVOF shutdown begin");
   std::fflush(stderr);
 
   if (of_) {
@@ -56,7 +57,7 @@ void NvOfMotion::shutdown() {
         NV_OF_UNREGISTER_RESOURCE_PARAMS_D3D12 params{};
         params.hOFGpuBuffer = handle;
         const NV_OF_STATUS status = api_.nvOFUnregisterResourceD3D12(&params);
-        std::fprintf(stderr, "[vdlssg] NVOF unregister %p -> %s\n", handle,
+        FGLOG_I("vdlssg", "NVOF unregister %p -> %s", handle,
                      statusName(status));
       }
     }
@@ -64,10 +65,10 @@ void NvOfMotion::shutdown() {
     // exits right after this point, so keep the engine allocated unless explicitly requested.
     const char* destroyEnv = std::getenv("VDLSSG_NVOF_DESTROY");
     if (destroyEnv && destroyEnv[0] == '1') {
-      std::fprintf(stderr, "[vdlssg] NVOF destroy\n");
+      FGLOG_I("vdlssg", "NVOF destroy");
       if (api_.nvOFDestroy) api_.nvOFDestroy(of_);
     } else {
-      std::fprintf(stderr, "[vdlssg] NVOF destroy skipped (set VDLSSG_NVOF_DESTROY=1 to test)\n");
+      FGLOG_I("vdlssg", "NVOF destroy skipped (set VDLSSG_NVOF_DESTROY=1 to test)");
     }
     of_ = nullptr;
   }
@@ -89,7 +90,7 @@ void NvOfMotion::shutdown() {
   // Keep the module loaded: unloading it with a live engine (or after the driver's faulty
   // nvOFDestroy) can fault during process teardown. The process is about to exit anyway.
   module_ = nullptr;
-  std::fprintf(stderr, "[vdlssg] NVOF shutdown end\n");
+  FGLOG_I("vdlssg", "NVOF shutdown end");
   std::fflush(stderr);
 }
 

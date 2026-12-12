@@ -4,6 +4,7 @@
 // 写结果 → 置事件"，所有等待都发生在滤镜线程的 wait()/result() 上，没有忙等。
 
 #include "dispatch.h"
+#include "fg_log.h"
 
 #include <windows.h>
 #include <process.h>
@@ -79,10 +80,10 @@ unsigned int __stdcall Dispatcher::threadEntry(void* self) {
   try {
     static_cast<Dispatcher*>(self)->threadMain();
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "dispatch: worker thread terminated by an exception: %s\n", e.what());
+    FGLOG_I("vdlssg", "dispatch: worker thread terminated by an exception: %s", e.what());
     std::fflush(stderr);
   } catch (...) {
-    std::fprintf(stderr, "dispatch: worker thread terminated by an unknown exception\n");
+    FGLOG_I("vdlssg", "dispatch: worker thread terminated by an unknown exception");
     std::fflush(stderr);
   }
   return 0;
@@ -147,10 +148,10 @@ void Dispatcher::threadMain() {
       try {
         notify(notify_ud);
       } catch (const std::exception& e) {
-        std::fprintf(stderr, "dispatch: notify callback threw: %s (ignored)\n", e.what());
+        FGLOG_I("vdlssg", "dispatch: notify callback threw: %s (ignored)", e.what());
         std::fflush(stderr);
       } catch (...) {
-        std::fprintf(stderr, "dispatch: notify callback threw an unknown exception (ignored)\n");
+        FGLOG_I("vdlssg", "dispatch: notify callback threw an unknown exception (ignored)");
         std::fflush(stderr);
       }
       lock.lock();
@@ -302,7 +303,7 @@ bool Dispatcher::close() {
   if (!finished) {
     // GPU 卡死时宁可泄漏一个线程与一份上下文，也不让 mpv 退出挂住（设计 §3.11）
     abandoned_ = true;
-    if (debugBit(0x80)) std::fprintf(stderr, "dispatch: abandoned\n");
+    if (debugBit(0x80)) FGLOG_I("vdlssg", "dispatch: abandoned");
     return true;
   }
 
