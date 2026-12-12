@@ -1,4 +1,4 @@
-﻿// One source, one engine per DLL (see profiles.h): vdlssg.dll runs DLSS-G, vxessfg.dll runs
+// One source, one engine per DLL (see profiles.h): vdlssg.dll runs DLSS-G, vxessfg.dll runs
 // XeSS-FG, and the CUDA / FidelityFX engines get their own DLLs the same way. Nothing in this
 // plugin picks an engine at runtime, so a package never carries a model it cannot run.
 //
@@ -24,6 +24,7 @@
 // units. This file holds only the module entry point.
 
 #include "fg_filter.h"
+#include "fg_log.h"
 
 #include "profiles.h"
 
@@ -170,7 +171,7 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                      reinterpret_cast<LPCWSTR>(&VapourSynthPluginInit2), &self);
   if (std::getenv("VSFG_KEEP_DEBUG")) {
-    std::fprintf(stderr, "[fg] plugin init, pin %s (module %p)\n", self ? "ok" : "FAILED", self);
+    FGLOG_I(FG_NS, "plugin init: module=%p pin=%s", self, self ? "ok" : "FAILED");
   }
 
   // Built against the newest API the headers offer, but the core that loads us may be older, and

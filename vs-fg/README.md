@@ -20,7 +20,7 @@ VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带�
 | `bin\fsr4\` | FSR 4 桥：`smv_fsrfg_bridge.dll` + AMD 签名 DLL + vkd3d-proton |
 | `test\` | `mf6.vpy`（DLSS 6×）、`xess4.vpy`、`vfg4.vpy`、`fsr4.vpy`、`all_engines.py`（四引擎各起子进程跑一遍）、`smoke.py` |
 | `mpv\MEMC_DLSSG_NV.vpy` | mpv-lazy 用的一键补帧脚本 |
-| `docs\` | 引擎对比（`engines.md`）、mpv 接入、插件参数、多帧语义、4K 实测 |
+| `docs\` | 架构（`architecture.md`）、日志规范（`logging.md`）、引擎对比（`engines.md`）、mpv 接入、插件参数、多帧语义、4K 实测 |
 
 
 ## 部署

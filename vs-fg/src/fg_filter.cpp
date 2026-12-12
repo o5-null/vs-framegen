@@ -1,4 +1,4 @@
-﻿// The per-frame pipeline: one output frame in, one output frame out.
+// The per-frame pipeline: one output frame in, one output frame out.
 //
 // Four things can happen to an output slot, and they share the same shape: the sources for the pair
 // are resolved, then the slot is either generated or served from the source frame.
@@ -12,6 +12,7 @@
 // that decides the picture (a, b) is kept apart from the pair that is fed (feedA, feedB).
 
 #include "fg_filter.h"
+#include "fg_log.h"
 #include "fg_pair.h"
 
 #include "fg_props.h"
@@ -421,8 +422,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     if (std::getenv("VFG_TIMING")) {
       const double total =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tFetch0).count();
-      std::fprintf(stderr, "[vvfg] frame slot=0 fetch=%.2f alloc=0.00 gen=0.00 tail=0.00 total=%.2f ms\n",
-                   total, total);
+      FGLOG_I(FG_NS, "frame: slot=0 fetch_ms=%.2f alloc_ms=0.00 gen_ms=0.00 tail_ms=0.00 total_ms=%.2f",
+              total, total);
     }
     vsapi->freeFrame(a);
     return out;
@@ -596,16 +597,17 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     const auto ms = [](auto t1, auto t2) {
       return std::chrono::duration<double, std::milli>(t2 - t1).count();
     };
-    std::fprintf(stderr, "[vvfg] frame slot=%d fetch=%.2f alloc=%.2f gen=%.2f tail=%.2f total=%.2f ms\n",
-                 slot, ms(tFetch0, tAlloc0), ms(tAlloc0, tGen0), ms(tGen0, tGen1), ms(tGen1, tEnd),
-                 ms(tFetch0, tEnd));
+    FGLOG_I(FG_NS,
+            "frame: slot=%d fetch_ms=%.2f alloc_ms=%.2f gen_ms=%.2f tail_ms=%.2f total_ms=%.2f",
+            slot, ms(tFetch0, tAlloc0), ms(tAlloc0, tGen0), ms(tGen0, tGen1), ms(tGen1, tEnd),
+            ms(tFetch0, tEnd));
   }
   if (data->log) {
-    std::fprintf(stderr,
-                 "[" FG_NS "] frame %d from %d/%d slot %d/%d: %.2f ms (up %.2f rb %.2f gpu %.2f "
-                 "cp %.2f wall %.2f)\n",
-                 n, srcA, srcA + 1, slot, mult - 1, result.evaluateMs, result.uploadMs,
-                 result.readbackMs, result.gpuMs, result.copyMs, result.wallMs);
+    FGLOG_I(FG_NS,
+            "frame: n=%d src=%d/%d slot=%d/%d eval_ms=%.2f up_ms=%.2f rb_ms=%.2f gpu_ms=%.2f "
+            "cp_ms=%.2f wall_ms=%.2f",
+            n, srcA, srcA + 1, slot, mult - 1, result.evaluateMs, result.uploadMs,
+            result.readbackMs, result.gpuMs, result.copyMs, result.wallMs);
   }
   releasePair(vsapi, pair);
   return out;
@@ -624,12 +626,12 @@ void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
 #endif
   // Null in the multi=1 (upscale only) mode, which never acquires a frame generator.
   const bool traceFree = std::getenv("VDLSSG_TRACE_FREE") != nullptr;
-  if (traceFree) std::fprintf(stderr, "[free] release session\n");
+  if (traceFree) FGLOG_I(FG_NS, "free: session=release");
   if (data->session) Session::release(data->session);
-  if (traceFree) std::fprintf(stderr, "[free] free nodes\n");
+  if (traceFree) FGLOG_I(FG_NS, "free: nodes=release");
   if (data->mvNode) vsapi->freeNode(data->mvNode);
   if (data->node) vsapi->freeNode(data->node);
-  if (traceFree) std::fprintf(stderr, "[free] delete data\n");
+  if (traceFree) FGLOG_I(FG_NS, "free: data=delete");
   delete data;
-  if (traceFree) std::fputs("[free] done\n", stderr);
+  if (traceFree) FGLOG_I(FG_NS, "free: done");
 }

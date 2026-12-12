@@ -10,6 +10,7 @@
 // and the D3D12 queue copies them into the session's textures (see ngx_session::residentRun).
 
 #include "dlssg_gpu.h"
+#include "fg_log.h"
 
 #include "dlssg_gpu_stage.h"
 
@@ -266,8 +267,8 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
   }
   if (chosen < 0) {
     if (getenv("DLSSG_RESIDENT_DEBUG")) {
-      std::fprintf(stderr, "[dlssg] session LUID %08lx:%08lx\n", (unsigned long)luid.HighPart,
-                   (unsigned long)luid.LowPart);
+      FGLOG_I("vdlssg", "resident LUID: high=%08lx low=%08lx", (unsigned long)luid.HighPart,
+              (unsigned long)luid.LowPart);
       for (int i = 0; i < count; ++i) {
         CUdevice dev = 0;
         char bytes[8] = {};
@@ -276,7 +277,7 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
         if (stage->cu.deviceGetLuid(bytes, &nodeMask, dev) != CUDA_SUCCESS) continue;
         unsigned long long v = 0;
         std::memcpy(&v, bytes, 8);
-        std::fprintf(stderr, "[dlssg] cuda %d luid %016llx node %u\n", i, v, nodeMask);
+        FGLOG_I("vdlssg", "cuda device: index=%d luid=%016llx node=%u", i, v, nodeMask);
       }
     }
     error = "no CUDA device is behind the frame generator's D3D12 adapter; the resident path needs "

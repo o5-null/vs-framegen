@@ -91,7 +91,7 @@ convert a line when you touch it, never copy its style.
 **Line shape**: one event per line: `[<tag>] <subject>: <key>=<value> <key>=<value>`
 
 - Tag = the component the reader would blame. Registered tags: `[vdlssg]` (DLSS-G plugin and
-  shared bridge), `[vdlssg sr]` (SR session), `[vvfg]` (VFG), `[vfsr4]` (FSR4), `[vanr]` /
+  shared bridge), `[vdlssg sr]` (SR session), `[vxessfg]` (XeSS-FG), `[vvfg]` (VFG), `[vfsr4]` (FSR4), `[vanr]` /
   `[vanrvk]` (ANR D3D12 / Vulkan), `[vsgpu]` (VS GPU helper), `[vsaji]`,
   `[aji-profile/plugin]`, `[aji-profile/trt]`, `[k7sfunc]`, `[vpy]`, `[playkit]`, `[vpy-debug]`,
   `[spike]` (throwaway tools, never in a shipped DLL). New component = one new tag, added here.
@@ -136,6 +136,7 @@ convert a line when you touch it, never copy its style.
 
 **Sinks**
 
+- Every plugin log line inside `vs-fg\src` goes through `fg_log.h` (`FGLOG_E` / `FGLOG_W` / `FGLOG_I` / `FGLOG_D`); it applies this section, it does not add rules (`vs-fg\docs\logging.md` maps it).
 - stderr is the default sink and the only sink for `error:`.
 - High-frequency diagnostics go through `fglog::debug_stream()`; `VDLSSG_LOG_FILE=<path>` redirects
   them to a 1 MiB buffered file so the render thread does not block on a pipe

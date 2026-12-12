@@ -26,6 +26,7 @@
 // why the engine caps itself at 2x (fg_types.h, engineMaxMulti).
 
 #include "anr_session.h"
+#include "fg_log.h"
 
 #include "d3d12_ctx.h"
 #include "fg_io.h"
@@ -73,6 +74,8 @@ constexpr const char* kDefaultAnrPath = "d3d12-packed";
 
 bool g_logEnabled = false;
 
+// Session-scoped diagnostics; Config::log is the gate. The line goes through fg_log.h so the
+// sink and shape match every other module, and the text keeps its "<subject>: key=value" form.
 void logLine(const char* format, ...) {
   if (!g_logEnabled) {
     return;
@@ -82,8 +85,7 @@ void logLine(const char* format, ...) {
   va_start(args, format);
   std::vsnprintf(buffer, sizeof(buffer), format, args);
   va_end(args);
-  std::fprintf(stderr, "[vanr] %s\n", buffer);
-  std::fflush(stderr);
+  fglog::writeLine(fglog::Level::Info, "vanr", buffer);
 }
 
 std::string narrow(const wchar_t* text) {
