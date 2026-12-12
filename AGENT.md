@@ -248,6 +248,33 @@ mpv-playkit 的 `build/common.py` 会自动识别（同级存在 `repos\dist` �
 CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手动指定共享根用
 `PLAYKIT_SHARED_ROOT`。构建完的归档请放进 `repos\dist\`，不要留在各仓库的 `dist\out`。
 
+## 两条路径：CPU 主线 vs VK 互操作（不要混为一谈）
+
+同一个 `vdlssg.dll` / `vvfg.dll` 里有**两套互不相同的进出帧方式**。改代码、跑测试、看日志、
+报问题之前先确定自己在哪条路径上；两条路径的失败原因、宿主要求、验收方法都不一样，
+把一条上的现象套到另一条上做结论是最常见的误判来源。
+
+| | CPU 主线 | VK 互操作（GPU 常驻） |
+| --- | --- | --- |
+| 对应脚本选项 | `Resident = 0`（默认） | `Resident = 1` / `Resident = 2` |
+| k7sfunc 入口 | `FRAMEGEN_VPY(..., resident=0)`；`VPY_GPU_CHAIN.head/tail` 都不挂 | `VPY_GPU_CHAIN(1\|2)` → `chain.head()` 先 `std.VSUpload`、`chain.tail()` 按 1 回读 |
+| 帧的形态 | VS 交 CPU 帧（YUV plane 指针），插件上传再生成再回读 | 帧已在显存里：`VapourSynth` 的 `VSVULKANAPI` / `VSVulkanExportedMemory` 导出的 Vulkan 资源 |
+| 插件侧实现 | `vs-fg/src/dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 import/上传/回读（`importFrame`/`importOutput`/`copyFrame`） | 同上文件的 Vulkan 导出导入分支（`getVulkanAPI`、`VSVulkanCoreInfo`、`addBorrow`、`VSVulkanExportedSemaphore`）；VFG 的镜像/IAT 补丁在 `vfg_bridge.cpp`、`vfg_bridge_gpu.cpp`，CU 侧辅助在 `vsgpu_cu.cpp` |
+| 属性来源 | 逐帧由插件自建 `_Duration`/`_AbsoluteTime`/色彩属性 | `k7sfunc.color_carrier()` 在链头把色度属性钉到每一帧；切镜/节奏检测由 k7 的 `GPU_SCENE` / `GPU_CADENCE` 在链上跑，插件只读帧属性 |
+| 宿主要求 | 任意 VS 宿主（mpv 的 `vf_vapoursynth`、python 直调） | 宿主必须能接 GPU 帧（interop mpv / `vsxexport`）；普通 `vf_vapoursynth` 会在边界隐式回读或报错 |
+| 典型日志 | `GPU YUV readback: N-bit packed`、`frame: n=... up_ms=/rb_ms=` | `import HIT memId=...`、`NGX initialised (nvngx=...)`、`different GPUs` 报错 |
+| 测试脚本 | `test/official-mpv-longplay.ps1 -Vpy _r82_cpu_dlssg.vpy`（及 `_r82_cpu_vfg.vpy`） | `-Vpy MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy`（`Resident` 由脚本内选项决定，默认 0） |
+
+**判断规则**：
+
+- 日志里没有 `import HIT` / `initializeVK` 一类字样就是 CPU 主线；插件在回读就说明是 CPU 主线。
+- 只有 VK 互操作一侧会出现"GPU 选错卡"（多显卡机器上 `std.VSUpload` 选了「最强大设备」而代理在另一张卡）、
+  `VSVulkanExportedMemory` 句柄生命周期、`addBorrow` 借用计数一类问题；CPU 主线不涉及这些。
+- 退出时 `sm86_backend.dll` / NGX 相关的崩溃两台都有（见 `docs/vs-fg-refactor-r82-test-2026-12-12.md`
+  第 4.4 节），不要据此判断是互操作泄漏。
+- 报告实验结果必须写明：宿主（自编译 mpv / 官方 mpv / python）、`Resident` 值、脚本名。
+  只说"DLSS-G 崩了"没有意义，四条组合（CPU/互操作 × 两个宿主）是完全不同的东西。
+
 ## 开发用播放器（`dev\mpv`）
 
 `dev\mpv\` 是根下的一次性测试播放器：某个 mpv-playkit stage 的完整副本（`mpv.exe`、VapourSynth、
