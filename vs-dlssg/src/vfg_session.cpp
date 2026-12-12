@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -439,12 +440,32 @@ bool adapterLuid(int index, unsigned char luid[8]) {
 // 1 GB/s of it; over the cores the same work is limited by the memory bus instead.
 template <typename Fn>
 void parallelRows(uint32_t height, Fn fn) {
+  // A C++ exception escaping a std::thread is std::terminate, and inside a VapourSynth filter there
+  // is nobody to report it to: the process abort()s (the ucrtbase ! abort stack seen after a few
+  // minutes of VFG playback). The packing loops only touch POD planes, but a bad_alloc from the
+  // per-band scratch vectors is still possible at 4K, so every band runs through one wrapper that
+  // logs and lets the frame come out partially written instead of taking the host down.
+  std::atomic<bool> failed{false};
+  const auto runBand = [&fn, &failed](uint32_t begin, uint32_t end) {
+    try {
+      fn(begin, end);
+    } catch (const std::exception& e) {
+      if (!failed.exchange(true))
+        std::fprintf(stderr, "[vvfg] parallelRows: band threw %s (frame left partially packed)\n", e.what());
+      std::fflush(stderr);
+    } catch (...) {
+      if (!failed.exchange(true))
+        std::fprintf(stderr, "[vvfg] parallelRows: band threw an unknown exception (frame left partially packed)\n");
+      std::fflush(stderr);
+    }
+  };
+
   unsigned cores = std::thread::hardware_concurrency();
   if (cores == 0) cores = 4;
   const uint32_t threads = std::min<uint32_t>(cores, 16);
   const uint32_t band = (height + threads - 1) / threads;
   if (threads <= 1 || band < 16) {
-    fn(0u, height);
+    runBand(0u, height);
     return;
   }
   std::vector<std::thread> pool;
@@ -454,10 +475,10 @@ void parallelRows(uint32_t height, Fn fn) {
     if (begin >= height) break;
     // No std::min here: windows.h defines a min macro unless NOMINMAX is set.
     const uint32_t end = (begin + band < height) ? begin + band : height;
-    pool.emplace_back([&fn, begin, end] { fn(begin, end); });
+    pool.emplace_back([&runBand, begin, end] { runBand(begin, end); });
   }
   const uint32_t firstEnd = (band < height) ? band : height;
-  fn(0u, firstEnd);
+  runBand(0u, firstEnd);
   for (auto& worker : pool) worker.join();
 }
 

@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <numeric>
 #include <string>
 
@@ -325,8 +326,9 @@ bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& mult
 
 }  // namespace
 
-void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core,
-                          const VSAPI* vsapi) {
+// 构造函数失败的兜底见文件末尾的 frameGenCreate 包装：真正的实现放在这里，便于整体包 try。
+static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCore* core,
+                               const VSAPI* vsapi) {
   (void)userData;
   int err = 0;
 
@@ -670,4 +672,17 @@ void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* c
   vsapi->freeNode(output);
   VDL_TRACE("[vdlssg create] done\n");
 #undef VDL_TRACE
+}
+
+// 构造失败必须变成 VapourSynth 的错误节点，而不是 std::terminate：VapourSynth 在自己的线程上
+// 调用这里，越界的异常没有上层处理器，宿主（mpv）会直接 abort。构造只跑一次，这层包装没有代价。
+void VS_CC frameGenCreate(const VSMap* in, VSMap* out, void* userData, VSCore* core,
+                          const VSAPI* vsapi) {
+  try {
+    frameGenCreateImpl(in, out, userData, core, vsapi);
+  } catch (const std::exception& e) {
+    fgError(vsapi, out, std::string(FG_NS ": internal error: ") + e.what());
+  } catch (...) {
+    fgError(vsapi, out, std::string(FG_NS ": internal error: unknown exception"));
+  }
 }

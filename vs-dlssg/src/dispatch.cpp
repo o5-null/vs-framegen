@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 
 namespace vdlssg {
@@ -72,7 +73,18 @@ Dispatcher::~Dispatcher() {
 }
 
 unsigned int __stdcall Dispatcher::threadEntry(void* self) {
-  static_cast<Dispatcher*>(self)->threadMain();
+  // 这个线程是常驻的，它抛出任何异常都会 std::terminate → ucrtbase!abort，整个播放进程随之
+  // 退出（vvfg 5 分钟长播崩溃的调用栈正是这条）。threadMain 内部已把引擎调用和回调各自兜住，
+  // 这里是最后一道网：兜不住也要留下日志，并让线程体面结束而不是 abort。
+  try {
+    static_cast<Dispatcher*>(self)->threadMain();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "dispatch: worker thread terminated by an exception: %s\n", e.what());
+    std::fflush(stderr);
+  } catch (...) {
+    std::fprintf(stderr, "dispatch: worker thread terminated by an unknown exception\n");
+    std::fflush(stderr);
+  }
   return 0;
 }
 
@@ -99,7 +111,19 @@ void Dispatcher::threadMain() {
 
     TicketResult outcome;
     outcome.status = VDLSSG_E_ENGINE;
-    runGuarded(exec_, owner_, &slot->work, &outcome);
+    // runGuarded 的 __try/__except 只接 SEH；C++ 异常（bad_alloc 等）会穿过它。若放任穿越，
+    // 异常越过 threadMain 就是 std::terminate。这里把它变成一条失败的 ticket，等待者照常醒来。
+    try {
+      runGuarded(exec_, owner_, &slot->work, &outcome);
+    } catch (const std::exception& e) {
+      outcome.status = VDLSSG_E_ENGINE;
+      outcome.frames_written = 0;
+      putError(outcome.error, sizeof(outcome.error), e.what());
+    } catch (...) {
+      outcome.status = VDLSSG_E_ENGINE;
+      outcome.frames_written = 0;
+      putError(outcome.error, sizeof(outcome.error), "engine call raised an unknown C++ exception");
+    }
 
     lock.lock();
     // 执行中被 cancel：事件照常置位，但结果按契约一律是 E_CANCELLED（§3.11 表）
@@ -119,7 +143,16 @@ void Dispatcher::threadMain() {
     void* notify_ud = notify_ud_;
     if (notify) {
       lock.unlock();
-      notify(notify_ud);
+      // 滤镜的 wakeup 回调同样在自己的栈上被调用；它一抛，线程就回不来了。
+      try {
+        notify(notify_ud);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "dispatch: notify callback threw: %s (ignored)\n", e.what());
+        std::fflush(stderr);
+      } catch (...) {
+        std::fprintf(stderr, "dispatch: notify callback threw an unknown exception (ignored)\n");
+        std::fflush(stderr);
+      }
       lock.lock();
     }
   }
