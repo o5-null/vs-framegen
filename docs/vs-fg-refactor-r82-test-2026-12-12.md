@@ -81,13 +81,44 @@ R82 的 python 绑定下逐个 `LoadPlugin` 并建节点：
 | `MEMC_DLSSG_NV.vpy`（DLSS-G） | 是 | 无 | 源 FPS 90.5 / display 90.7 |
 | `MEMC_VFG_NV.vpy`（VFG） | 是 | 无 | 源 FPS 89.6 / display 91.4 |
 
-两条链都出现了 `vapoursynth GPU path: chroma interleave ready (NV12 8 bit, 460800 bytes per frame)`
-与 `export plane/imports live=` 行，说明走的是常驻 GPU 路径而不是回退路径。按 30fps 源计，
+这一轮两条链走的是 **GPU 常驻路径**（vpy 里 `Resident = 2`）：日志里出现
+`vapoursynth GPU path: chroma interleave ready (NV12 8 bit, 460800 bytes per frame)`，
+`r82-dlssg.log` 中 `export plane` 23298 行、`imports live` 7766 行。按 30fps 源计，
 显示帧率约 90fps，即 3× 生成在工作。
+
+### 4.3 CPU 帧路径（需要数据传输的形态）
+
+常驻路径不是用户实际跑的形态。把两份链复制成 `_r82_cpu_dlssg.vpy` /
+`_r82_cpu_vfg.vpy`，只改 `Resident = 2` → `Resident = 0`（不驻留：VapourSynth 给 CPU 帧，
+插件自己上传），同样跑 60 秒：
+
+| 链 | 存活 | 崩溃签名 | `export plane` / `imports live` | FPS |
+|---|---|---|---|---|
+| `_r82_cpu_dlssg.vpy`（DLSS-G） | 是 | 无 | 0 / 0（确认为 CPU 帧） | 源 88.7 / display 87.4 |
+| `_r82_cpu_vfg.vpy`（VFG） | 是 | 无 | 0 / 0（确认为 CPU 帧） | 源 89.6 / display 91.4 |
+
+对照：同一媒体的常驻运行 `export plane` 为 23298 行，CPU 帧运行整份日志里一次都没有，
+说明两轮确实走了不同路径。CPU 帧下仍维持约 3× 输出，加载与运行正常。
+
+插件自己的 stderr（`Log = True` 的 `_r82_cpu_dlssg_log.vpy`，mpv 跑 45 秒后强杀）给出直接证据：
+
+```
+[vdlssg] core API 4.3, args: gpu err=1 index=0 auto=1 log=1 force8bit=0
+[vdlssg] built-in detection on the CPU path: scene=0.120 cadence=0.005
+[vdlssg] adapter 0 follows the proxy (last install record): LUID 0x158b0, NVIDIA GeForce RTX 3080
+[vdlssg] GPU YUV readback: 8-bit packed, 1382400 bytes/frame
+[vdlssg] frame: n=1 src=0/1 slot=1/2 eval_ms=43.69 up_ms=5.36 rb_ms=0.37 gpu_ms=46.92 cp_ms=0.81 wall_ms=82.94
+```
+
+即：CPU 帧进入、插件上传到 GPU 生成、再回读 8-bit packed 帧给 VS。455 行插件输出里没有任何
+`error:` / `warn:`，逐帧计时行也已经是新的 `key=value` 格式（`fg_filter.cpp` 的改造生效）。
+
+测试用的三个变体脚本留在 `portable_config/vs/` 下：`_r82_cpu_dlssg.vpy`、
+`_r82_cpu_vfg.vpy`、`_r82_cpu_dlssg_log.vpy`（前两个 `Resident = 0`，第三个另加 `Log = True`）。
 
 日志与摘要：`vk-interop/results/r82-dlssg.log`、`r82-vfg.log` 与同名 `.summary.txt`。
 
-### 4.3 新发现：优雅退出时 0xC0000005
+### 4.4 新发现：优雅退出时 0xC0000005
 
 同一份 DLL 在 python 里加载后创建 `FrameGen` 节点、跑 6 秒再退出，**进程退出码固定为
 `0xC0000005`**；只 `LoadPlugin` 不建节点时退出码为 0。打印全部完成（`tick 0..5`）才崩，
@@ -98,7 +129,7 @@ dump 定位（怀疑 NGX 租约与 CUDA context 的销毁顺序），记为待�
 
 ## 5. 待办
 
-1. 优雅退出 AV（见 4.3）：抓 dump，确认销毁顺序。
+1. 优雅退出 AV（见 4.4）：抓 dump，确认销毁顺序。
 2. `fprintf(stderr, ...)` 158 处按文件迁到 `fglog`。
 3. 5–10 分钟长播回归（本轮只跑了 60 秒窗口）。
 4. `vfg_bridge_gpu.cpp` 若要拆，先抽出 `vfg_bridge_internal.h`（私有 `Gpu`/`CuApi` 上提）。
