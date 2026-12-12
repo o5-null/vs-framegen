@@ -2,6 +2,7 @@
 #include "ngx_session.h"
 
 #include "d3d12_ctx.h"
+#include "ngx_lease.h"
 #include "vtrace.h"
 
 #include <d3d12.h>
@@ -28,16 +29,14 @@ std::mutex g_srLock;
 SrSession* g_srSession = nullptr;
 int g_srRefCount = 0;
 
-// NGX is process-wide: whoever gets there first initialises it and everyone else reuses it. This
-// matters because a script may hold a frame generator and an SR session at the same time, and NGX
-// refuses a second Init with a different device or project.
-std::mutex g_ngxLock;
-ID3D12Device* g_ngxDevice = nullptr;
-bool g_ngxReady = false;
-int g_ngxRefCount = 0;
+// ------------------------------------------------------------------ process-wide NGX lifetime
+//
+// NGX itself is process-wide and can only be initialised once, so the lifetime lives in ngx_lease
+// and is shared with the frame generator (ngx_session.cpp). Two independent "am I initialised"
+// flags was the bug: the frame generator's shutdown switched NGX off under a live SR session, and
+// an SR session that initialised first made the frame generator's Init fail outright.
 
-constexpr unsigned kNgxProjectId = 102100511;
-// The `[SuperResolution] Mode` the session needs while the proxy loads; see srRaiseIniMode.
+// Raises the [SuperResolution] Mode the session needs while the proxy loads; see srRaiseIniMode.
 // Default is M-INT8 (this project's sm86 INT8 kernels). VDLSSG_SR_MODE=M-FP16 selects
 // NVIDIA's own FP16 kernels instead -- used only for A/B timing/quality comparison.
 std::string srIniMode() {
@@ -172,60 +171,8 @@ SrTarget srTargetOn() {
 
 // ------------------------------------------------------------------ process-wide NGX lifetime
 
-bool srInitNgx(ID3D12Device* device, const std::wstring& proxyDir, bool log, std::string& error) {
-  std::lock_guard<std::mutex> guard(g_ngxLock);
-  if (!device) {
-    error = "vdlssg: NGX needs a device";
-    return false;
-  }
-  if (g_ngxReady) {
-    if (g_ngxDevice != device) {
-      error = "vdlssg: NGX is already initialised on another device in this process";
-      return false;
-    }
-    ++g_ngxRefCount;
-    return true;
-  }
-
-  // Same paths the frame generator hands to NGX: the proxy sits in the plugin folder and installs
-  // the DLSS runtime under dlssg_sm86\runtime. The SR snippet (nvngx_dlss.dll) goes there too.
-  const std::wstring runtimeDir = proxyDir + L"\\dlssg_sm86\\runtime";
-  const wchar_t* paths[] = {proxyDir.c_str(), runtimeDir.c_str()};
-  NVSDK_NGX_FeatureCommonInfo common{};
-  common.PathListInfo = {paths, 2};
-  common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-  common.LoggingInfo.DisableOtherLoggingSinks = true;
-  common.LoggingInfo.LoggingCallback = [](const char* message, NVSDK_NGX_Logging_Level level,
-                                          NVSDK_NGX_Feature source) {
-    ngxLogCallback(message, int(level), int(source));
-  };
-
-  wchar_t temp[MAX_PATH + 1]{};
-  if (!GetTempPathW(MAX_PATH, temp)) {
-    error = "GetTempPathW failed";
-    return false;
-  }
-
-  const NVSDK_NGX_Result r =
-      NVSDK_NGX_D3D12_Init(kNgxProjectId, temp, device, &common, NVSDK_NGX_Version_API);
-  if (NVSDK_NGX_FAILED(r)) {
-    error = describe("NVSDK_NGX_D3D12_Init", r);
-    return false;
-  }
-  g_ngxDevice = device;
-  g_ngxReady = true;
-  g_ngxRefCount = 1;
-  if (log) {
-    // Which core answered, and so which exports a plain GetProcAddress on nvngx.dll would reach.
-    HMODULE nvngx = GetModuleHandleW(L"nvngx.dll");
-    HMODULE core = GetModuleHandleW(L"_nvngx.dll");
-    wchar_t nvngxPath[MAX_PATH]{}, corePath[MAX_PATH]{};
-    if (nvngx) GetModuleFileNameW(nvngx, nvngxPath, MAX_PATH);
-    if (core) GetModuleFileNameW(core, corePath, MAX_PATH);
-    std::fprintf(stderr, "[vdlssg sr] NGX initialised (nvngx=%ls, core=%ls)\n",
-                 nvngx ? nvngxPath : L"absent", core ? corePath : L"absent");
-  }
-  return true;
+void* srInitNgx(ID3D12Device* device, const std::wstring& proxyDir, bool log, std::string& error) {
+  return ngxLeaseAcquire(device, proxyDir, log, error);
 }
 
 void srLoadProxy(const std::wstring& proxyDir, bool log) {
@@ -266,31 +213,13 @@ void srLoadProxy(const std::wstring& proxyDir, bool log) {
   }
 }
 
-void srShutdownNgx() {
-  std::lock_guard<std::mutex> guard(g_ngxLock);
-  if (!g_ngxReady) return;
-  if (--g_ngxRefCount > 0) return;
-  if (g_ngxDevice) NVSDK_NGX_D3D12_Shutdown1(g_ngxDevice);
-  g_ngxDevice = nullptr;
-  g_ngxReady = false;
-  g_ngxRefCount = 0;
-}
+void srShutdownNgx(void* lease) { ngxLeaseRelease(lease); }
 
-bool srNgxReady() {
-  std::lock_guard<std::mutex> guard(g_ngxLock);
-  return g_ngxReady;
-}
+bool srNgxReady() { return ngxLeaseReady(); }
 
-void srPublishDevice(ID3D12Device* device) {
-  if (!device) return;
-  std::lock_guard<std::mutex> guard(g_ngxLock);
-  g_ngxDevice = device;
-}
+void srPublishDevice(ID3D12Device* device) { ngxLeasePublishDevice(device); }
 
-ID3D12Device* srSharedDevice() {
-  std::lock_guard<std::mutex> guard(g_ngxLock);
-  return g_ngxDevice;
-}
+ID3D12Device* srSharedDevice() { return ngxLeaseDevice(); }
 
 // ------------------------------------------------------------------ SrSession
 
@@ -313,7 +242,10 @@ struct SrSession::Impl {
   ColorFormat format;
   int camera = 0;
   bool log = false;
-  bool ownsNgx = false;
+  // One reference on the process-wide NGX core (ngx_lease.h); null before init and after shutdown.
+  // Held for as long as the feature exists, so a frame generator that shares it is not torn down
+  // underneath this session.
+  void* ngxLease = nullptr;
 
   // One temporal history per stream. A new stream (a new clip, after a seek) drops it, so a new
   // shot is not blended into the previous one.
@@ -415,8 +347,11 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
                      .count());
   }
 
-  if (!srInitNgx(gpu->device(), config.proxyDir, config.log, error)) return false;
-  ownsNgx = true;
+  // The lease is the process-wide NGX lifetime shared with the frame generator: taking it here means
+  // a generator that is still running keeps NGX up for this session, and a generator that starts
+  // later finds NGX already initialised on the same device instead of failing its own Init.
+  ngxLease = ngxLeaseAcquire(gpu->device(), config.proxyDir, config.log, error);
+  if (!ngxLease) return false;
   NVSDK_NGX_Handle* createdFeature = nullptr;
   if (!srCreateFeature(createdFeature, params, error)) return false;
   feature = createdFeature;
@@ -511,9 +446,9 @@ void SrSession::Impl::shutdown() {
     NVSDK_NGX_D3D12_DestroyParameters(params);
     params = nullptr;
   }
-  if (ownsNgx) {
-    srShutdownNgx();
-    ownsNgx = false;
+  if (ngxLease) {
+    ngxLeaseRelease(ngxLease);
+    ngxLease = nullptr;
   }
   gpu.reset();
   // 引擎包的 ini 还停在 srRaiseIniMode 写的 INT8 上（要等首次评估成功才恢复）。

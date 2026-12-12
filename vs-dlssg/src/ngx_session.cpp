@@ -9,6 +9,7 @@
 #include "d3d12_ctx.h"
 #include "fg_debug_log.h"
 #include "fg_props.h"
+#include "ngx_lease.h"
 #if defined(FG_PLUGIN_VDLSSG)
 #include "sr_session.h"
 #endif
@@ -59,7 +60,8 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr unsigned kNgxProjectId = 102100511;
+// The NGX project id and the Init call itself now live in ngx_lease.cpp, which owns the process-wide
+// lifetime for both the frame generator and the SR session.
 
 // The back buffer the feature is created with. XeSS-FG checks this and refuses a float format
 // (logged as xefg_feature_refused); 10 bits per channel keeps the float pipeline's precision far
@@ -1655,7 +1657,10 @@ struct NgxSession::Impl {
   // The colour model of this session: the engine's colour/output textures are R10G10B10A2 when the
   // GPU-resident path owns them, RGBA16F otherwise (see colorFormatFor).
   bool rgb10 = false;
-  HANDLE ngxSlot = nullptr;  // named mutex that marks this process as having taken the NGX slot
+  // Reference on the process-wide NGX lifetime (ngx_lease.h). The lease, not this session, decides
+  // when NGX is shut down, so a live SR session keeps the runtime up for this generator and vice
+  // versa. Null until init() takes it and after shutdown() drops it.
+  void* ngxLease = nullptr;
   float affinePrev[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   float affineCur[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   // sr_order 0: every frame that reaches DLSS-G is upscaled first, so this generator's textures are
@@ -1685,26 +1690,7 @@ struct NgxSession::Impl {
                uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
                std::string& error, bool captureTexture = false);
 };
-
 namespace {
-// NGX loads its core (nvngx.dll) and the dlssg snippet by name, once per process: whichever engine init runs
-// first fixes the proxy's Engine=DLSS / Engine=XeSS and its search paths, and the other plugin's feature
-// requests then fail with an opaque NGX code. Leave a process-scoped marker so the second one can say so.
-bool claimNgxSlot(Engine engine, HANDLE* slot, std::string& error) {
-  const bool wantDlss = engine == Engine::Dlss;
-  wchar_t name[64];
-  swprintf(name, 64, L"Local\\vs-dlssg-ngx-%s-%lu", wantDlss ? L"xess" : L"dlss", GetCurrentProcessId());
-  if (HANDLE taken = OpenMutexW(SYNCHRONIZE, FALSE, name)) {
-    CloseHandle(taken);
-    error = std::string("another NGX engine plugin (") + (wantDlss ? "vxessfg" : "vdlssg") +
-            ") already initialized NGX in this process; NGX loads its core and snippet once per process, so "
-            "load only one of vdlssg / vxessfg per script and compare them from separate runs";
-    return false;
-  }
-  swprintf(name, 64, L"Local\\vs-dlssg-ngx-%s-%lu", wantDlss ? L"dlss" : L"xess", GetCurrentProcessId());
-  *slot = CreateMutexW(nullptr, FALSE, name);
-  return true;
-}
 }  // namespace
 
 bool NgxSession::Impl::init(const Config& config, std::string& error) {
@@ -1732,7 +1718,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   duplicateThreshold = config.duplicateThreshold;
   quiet = config.quiet;
   g_logEnabled.store(config.log, std::memory_order_relaxed);
-  if (!claimNgxSlot(engine, &ngxSlot, error)) return false;
+  if (!ngxLeaseClaimSlot(engine, error)) return false;
 
   // The preset is not an NGX parameter: the proxy reads it from the pack's INI while it installs and
   // pins it for the rest of the process, so the file has to say what this process wants before
@@ -1859,38 +1845,13 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     return false;
   }
 
-  // NGX only searches the paths it is given, and *which* snippet it picks decides whether the feature
-  // comes up: the pack's runtime (dlssg_sm86\runtime, arch 190 metadata) only validates once the
-  // proxy has patched that very file in place, while the driver's own snippet is sm_86-locked. So the
-  // pack runtime stays first in the list: that is the file the proxy patches, and it is also what
-  // every working run of this machine used.
-  //
-  // A driver-first attempt (init without runtimeDir, then tear the session down and re-init with it on
-  // 0xbad0000b) was implemented and measured on 12-09 16:48: it made every run fail, including the
-  // ones that used to come up -- NGX refuses to serve the snippet again after a Shutdown1/Init cycle
-  // in the same process. Do not repeat that experiment without a fresh idea.
-  const std::wstring runtimeDir = config.proxyDir + L"\\dlssg_sm86\\runtime";
-  const wchar_t* searchPaths[] = {config.proxyDir.c_str(), runtimeDir.c_str()};
-  NVSDK_NGX_FeatureCommonInfo common{};
-  common.PathListInfo = {searchPaths, 2};
-  common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
-  common.LoggingInfo.DisableOtherLoggingSinks = true;
-  common.LoggingInfo.LoggingCallback = &ngxLogCallbackLocal;
+  // NGX's process-wide lifetime is the lease, shared with the SR session: this Init is a no-op
+  // acquisition when the SR session came up first, and the SR session later adopts this device. The
+  // search paths, project id and log sink all live there, so the two paths cannot drift apart.
+  ngxLease = ngxLeaseAcquire(gpu->device(), config.proxyDir, config.log, error);
+  if (!ngxLease) return false;
 
-  wchar_t temp[MAX_PATH + 1]{};
-  if (!GetTempPathW(MAX_PATH, temp)) {
-    error = "GetTempPathW failed";
-    return false;
-  }
-
-  NVSDK_NGX_Result r =
-      NVSDK_NGX_D3D12_Init(kNgxProjectId, temp, gpu->device(), &common, NVSDK_NGX_Version_API);
-  if (NVSDK_NGX_FAILED(r)) {
-    error = describe("NVSDK_NGX_D3D12_Init", r);
-    return false;
-  }
-
-  r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities);
+  NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities);
   if (NVSDK_NGX_FAILED(r)) {
     error = describe("GetCapabilityParameters", r);
     return false;
@@ -1956,12 +1917,13 @@ void NgxSession::Impl::shutdown() {
   if (capabilities) NVSDK_NGX_D3D12_DestroyParameters(capabilities);
   params = nullptr;
   capabilities = nullptr;
-  if (gpu && gpu->device()) NVSDK_NGX_D3D12_Shutdown1(gpu->device());
-  gpu.reset();
-  if (ngxSlot) {
-    CloseHandle(ngxSlot);  // NGX is down again, so another NGX plugin may claim the process
-    ngxSlot = nullptr;
+  // Release this session's reference. NGX itself only comes down when the last holder (this
+  // generator or a live SR session) lets go, so neither can strand the other's runtime.
+  if (ngxLease) {
+    ngxLeaseRelease(ngxLease);
+    ngxLease = nullptr;
   }
+  gpu.reset();
   // The proxy stays loaded on purpose: unloading it while NGX still holds pointers is unsafe,
   // and it is re-used by any later session in the same process.
 }

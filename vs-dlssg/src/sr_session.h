@@ -1,8 +1,9 @@
 ﻿// Shared helpers for the DLSS super-resolution session and the frame generator that drives it.
 //
 // Two things live here because both sessions size their own textures:
-//  * srInitNgx / srShutdownNgx -- NGX initialises once per process, so the reference count here is
-//    what decides when the RTX feature set is loaded and taken down again.
+//  * srInitNgx / srShutdownNgx -- thin wrappers over the process-wide NGX lifetime in ngx_lease.h,
+//    which the frame generator shares; the reference count there decides when the RTX feature set is
+//    loaded and taken down again.
 //  * SrSession -- one D3D12 device, one DLSS SR feature, serialised evaluation. The frame generator
 //    runs it before interpolating (sr_order 0); otherwise the filter runs it after interpolation
 //    (sr_order 1).
@@ -33,10 +34,10 @@ using fg::PlaneView;
 
 // Takes a reference on the process-wide NGX core and loads the DLSS runtime from proxyDir. Returns
 // false with a message in `error` when the runtime is missing or NGX refuses to initialise.
-bool srInitNgx(ID3D12Device* device, const std::wstring& proxyDir, bool log, std::string& error);
+void* srInitNgx(ID3D12Device* device, const std::wstring& proxyDir, bool log, std::string& error);
 // Drops the reference; the last one shuts NGX down. The proxy itself is left loaded, like the frame
 // generator does, because unloading it while NGX may still hold pointers is unsafe.
-void srShutdownNgx();
+void srShutdownNgx(void* lease);
 bool srNgxReady();
 
 // The device NGX is bound to in this process (null before the first srInitNgx). The frame generator
