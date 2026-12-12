@@ -159,7 +159,39 @@ DLL detach 链（`ntdll+0xc3c75` → `ntdll+0x165dee`，即 `LdrpCallInitRoutine
 能当作插件健康信号**；优雅退出只能靠 python + VEH 这类受控宿主来研究，而那条结论已经明确（见上表）。
 长播验收继续用 `taskkill`，宿主侧这两条单独成项、不算插件缺陷。
 
-## 5. 待办
+## 5. 改用官方 mpv 构建复验（2026-12-12 21:15）
+
+本机自编译的 `2.0.0.0` 构建连退出都是坏的（`--no-config --vo=null --ao=null --frames=5`
+25 秒不退出），不能当验收宿主。改用 GitHub 上 shinchiro 的发行版：
+
+- 版本：`mpv v0.42.0-269-gafd386480`（release `20261210`，libplacebo `v7.414.0`，静态链接 123 MB）
+- 目录：`vk-interop/dev/mpv-github/`（复制 resident 包的 `portable_config`、`vs-plugins`、
+  `libvapoursynth*.dll`、`vsscript.dll`、`portable.vs`，只把 `mpv.exe` 换成官方版）
+- 运行脚本：`vk-interop/test/official-mpv-longplay.ps1`
+
+### 5.1 退出行为对照
+
+| 命令（`--vo=null --ao=null`） | 官方 mpv 结果 |
+|---|---|
+| `--no-config --frames=5` | 正常退出 |
+| 纯 VS 链 `_t_plain.vpy` | 正常退出（stderr 有 `libc++abi: terminating`） |
+| 最小插帧链 `_t_fg_min.vpy`（`LoadPlugin(vdlssg)` + `BlankClip` + `FrameGen(multi=2)`） | 正常退出 |
+| k7sfunc 链 `_r82_cpu_dlssg.vpy` / `MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy` / `_r82_cpu_vfg.vpy` | **播完不退出**（`--end=8`、`--frames=60`、`--vo=null`、`--vo=gpu-next` 都复现） |
+
+所以退出挂死**不是插件单独引起的**：不经过 k7sfunc 的最小链路在官方 mpv 下退出干净；
+只在 k7sfunc 链收尾时卡住。现场特征是：
+
+- mpv 日志停在 VO 收尾（`vo/gpu-next/libplacebo` 分配 slab 之后不再前进），没有 `Exiting...`
+- 插件侧没有 `close:` 轨迹：`PLAYKIT_DEBUG=0x40` 打开后仍无 `close: begin`，说明
+  `bridge->close()` 根本没被调用（滤镜没被释放）
+- 输出帧计数在 15 s 与 18 s 两次采样都是 `n=740` 不再增长，stdout 出现
+  `[vapoursynth] Returning black dummy frame with 0 duration`
+- 纯 VS 链也会打印 `libc++abi: terminating`（VS/libc++ 卸载期 abort），与本插件无关
+
+结论：退出挂死先按"k7sfunc + 本插件"的组合问题单列，不再算插件缺陷；官方 mpv 的退出码
+可以当插件健康信号（与 4.4 的结论相反，4.4 针对的是本机自编译构建）。
+
+## 6. 待办
 
 1. ~~优雅退出 AV~~：已定位为宿主退出时 NGX 未关闭导致的 NVIDIA 后端 detach 崩溃（见 4.4），
    插件侧正常释放滤镜时已会关闭；宿主侧（mpv 的 `0xC0000409`/挂死）另行处理。

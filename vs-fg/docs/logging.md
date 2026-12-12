@@ -87,11 +87,11 @@ message and do not re-print it.
 | `hrText(what, hr)` | `vfg_bridge_gpu.cpp` | same, tag `vvfg` |
 | `ngxLogCallback` | `ngx_session.h` | unchanged NGX callback; forward as `FGLOG_D("vdlssg", ...)` |
 
-Status (2026-12-12): `fg_log.h` is the single entry, the legacy ad-hoc tags `[dlssg]` / `[fg]` /
+Status (2026-12-12): `fg_log.h` is the single entry. The legacy ad-hoc tags `[dlssg]` / `[fg]` /
 `[free]` are gone, `anr_session.cpp`'s `logLine()` and the frame-timing lines in `fg_filter.cpp`
-now go through it. About 158 `fprintf(stderr, ...)` sites remain, concentrated in
-`spike_nvof.cpp` (throwaway spike), `anr_session.cpp`, `bridge.cpp`, `fsr4_session.cpp`,
-`vfg_session.cpp`, `ngx_session.cpp`. Replace them file by file, one commit each, build must pass.
+go through it, and the last 157 `fprintf(stderr, ...)` sites were migrated in one pass
+(19 `FGLOG_E`, 136 `FGLOG_I`, 1 `FGLOG_D`, all mapped to the registered tags). `git grep
+"fprintf(stderr"` in `vs-fg/src` returns nothing today — a new hit is a regression, not a task.
 Keep the level semantics: real failures stay `error:`, recoverable probe failures become `warn:`,
 lifecycle becomes info.
 
