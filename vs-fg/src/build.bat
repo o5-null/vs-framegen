@@ -77,7 +77,7 @@ rem GPU build swaps VS_INCLUDE for them and the CPU build keeps the configured o
 set VS_INCLUDE_CPU=%VS_INCLUDE%
 if defined VFG_GPU (
   set VS_INCLUDE=%VS_R82_INCLUDE%
-  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp vsgpu_cu.cpp vfg_gpu.cpp vfg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
+  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_plugin_pin.cpp vfg_row_pack.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp vsgpu_cu.cpp vfg_gpu.cpp vfg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
   rem The kernels are loaded by name from a cubin next to the DLL; sm_86 is the oldest card this
   rem path targets (the 10 GB Ampere pair it is measured on). Rebuild the cubin for other arches.
   echo [build] vvfg kernels
@@ -85,7 +85,7 @@ if defined VFG_GPU (
   set VS_INCLUDE=%VS_INCLUDE_CPU%
 ) else (
   echo [build] vvfg GPU path skipped: needs VS_R82_INCLUDE with VSVulkan4.h, and CUDA_PATH
-  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp" || goto build_failed
+  call :build_one vvfg FG_PLUGIN_VVFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp vfg_session.cpp vfg_plugin_pin.cpp vfg_row_pack.cpp vfg_bridge.cpp vfg_bridge_gpu.cpp dispatch.cpp" || goto build_failed
 )
 rem FSR4 drives smv_fsrfg_bridge.dll over Vulkan: the bridge hands out its shared textures as raw
 rem Vulkan exports (the bundled vkd3d-proton is patched), so the host imports them with Vulkan.
