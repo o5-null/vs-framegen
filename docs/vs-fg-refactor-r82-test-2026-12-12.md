@@ -118,18 +118,47 @@ R82 的 python 绑定下逐个 `LoadPlugin` 并建节点：
 
 日志与摘要：`vk-interop/results/r82-dlssg.log`、`r82-vfg.log` 与同名 `.summary.txt`。
 
-### 4.4 新发现：优雅退出时 0xC0000005
+### 4.4 优雅退出时 0xC0000005：已定位到 NVIDIA 后端，不是本插件的指针错误
 
-同一份 DLL 在 python 里加载后创建 `FrameGen` 节点、跑 6 秒再退出，**进程退出码固定为
-`0xC0000005`**；只 `LoadPlugin` 不建节点时退出码为 0。打印全部完成（`tick 0..5`）才崩，
-说明崩在 `ExitProcess` 的 DLL detach 阶段（静态对象/线程析构），不是执行期出错。
+本机没有 `cdb`（仓库根 `cdb.zip` 是 0 字节空文件），改用进程内 first-chance VEH 抓栈
+（`C:%TEMP%\opencode\probe_exit_av.py`）：装 handler → 建节点/取帧 → `os._exit` 前用
+toolhelp 刷新模块表 → 把异常地址与 `RtlCaptureStackBackTrace` 的返回地址解析成 `模块+偏移`。
 
-mpv 侧没有暴露，是因为长播脚本用 `taskkill /F` 强杀进程，从未走优雅退出。这一项需要单独抓
-dump 定位（怀疑 NGX 租约与 CUDA context 的销毁顺序），记为待办，不与本轮验收混在一起。
+| 试验 | 退出码 | 结果 |
+|---|---|---|
+| 只建 `FrameGen` 节点，不取帧 | `0` | 干净 |
+| 取 4 帧后 `os._exit(0)` | `0xC0000005` | 异常地址 = **`sm86_backend.dll+0x2b042`** |
+| 取 4 帧 → ctypes 调 `_nvngx.dll!NVSDK_NGX_D3D12_Shutdown()`（返回 `0x1`）→ 退出 | `0` | 干净 |
+
+`sm86_backend.dll` 是 NVIDIA 的 sm86 DLSS-G 后端（由 `_nvngx.dll` 懒加载），栈上是 ntdll 的
+DLL detach 链（`ntdll+0xc3c75` → `ntdll+0x165dee`，即 `LdrpCallInitRoutine` 一类）。同一 DLL、
+同一帧数，唯一的差别是 detach 之前有没有调用 `Shutdown`。
+
+结论：**NGX 仍处于已初始化状态时进程直接退出，NVIDIA 后端在自己的 `DllMain(DETACH)` 里踩到失效
+状态**。插件侧的"宿主正常释放滤镜"路径本来就会关：`bridge.cpp:262` 走
+`NgxSession::release(bridge->session, /*keep=*/false)` → `NVSDK_NGX_D3D12_Shutdown1`。AV 只出现在
+宿主**不释放节点就退出**的进程里（python 脚本正如此）。
+
+在 `vdlssg.dll` 内部修不掉：`sm86_backend.dll` 比我们晚加载、因而**先** detach，我们的
+`DllMain(DETACH)` / DLL 级 atexit 都在它之后，抢不到；要抢在 detach 之前只能给宿主 IAT 打
+`ExitProcess` 钩子，收益不抵风险，不做。
+
+**mpv 侧另有一层独立问题**，本轮实测：
+
+| 命令（`--vo=null`，`--frames=30`） | 退出码 | 事件日志出错模块 |
+|---|---|---|
+| 纯 VS 链（不加载任何插件） | `0xC0000409` | `ucrtbase.dll+0xa527e` |
+| DLSS-G 链（`MEMC_DLSSG_NV.vpy`） | `0xC0000005` | `ucrtbase.dll+0xee2bb` |
+| VFG 链（`MEMC_VFG_NV.vpy`） | `0xC0000005` | `ucrtbase.dll+0xee2bb` |
+
+`--end=8` 自然播完后 **90 秒不退出（挂死）**，日志停在 VO 释放阶段。也就是说这台机上
+mpv 自带的 vapoursynth 滤镜优雅退出本来就不干净（`0xC0000409` = fail-fast），mpv 的退出码不能
+当插件健康信号；长播验收继续用 `taskkill`，宿主侧这两条单独成项。
 
 ## 5. 待办
 
-1. 优雅退出 AV（见 4.4）：抓 dump，确认销毁顺序。
+1. ~~优雅退出 AV~~：已定位为宿主退出时 NGX 未关闭导致的 NVIDIA 后端 detach 崩溃（见 4.4），
+   插件侧正常释放滤镜时已会关闭；宿主侧（mpv 的 `0xC0000409`/挂死）另行处理。
 2. `fprintf(stderr, ...)` 158 处按文件迁到 `fglog`。
 3. 5–10 分钟长播回归（本轮只跑了 60 秒窗口）。
 4. `vfg_bridge_gpu.cpp` 若要拆，先抽出 `vfg_bridge_internal.h`（私有 `Gpu`/`CuApi` 上提）。
