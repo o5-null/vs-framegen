@@ -159,7 +159,7 @@ DLL detach 链（`ntdll+0xc3c75` → `ntdll+0x165dee`，即 `LdrpCallInitRoutine
 能当作插件健康信号**；优雅退出只能靠 python + VEH 这类受控宿主来研究，而那条结论已经明确（见上表）。
 长播验收继续用 `taskkill`，宿主侧这两条单独成项、不算插件缺陷。
 
-## 5. 改用官方 mpv 构建复验（2026-12-12 21:15）
+## 5. 改用官方 mpv 构建复验（2026-12-12 21:15）〔宿主已被污染，结论以第 7 节为准〕
 
 本机自编译的 `2.0.0.0` 构建连退出都是坏的（`--no-config --vo=null --ao=null --frames=5`
 25 秒不退出），不能当验收宿主。改用 GitHub 上 shinchiro 的发行版：
@@ -191,7 +191,7 @@ DLL detach 链（`ntdll+0xc3c75` → `ntdll+0x165dee`，即 `LdrpCallInitRoutine
 结论：退出挂死先按"k7sfunc + 本插件"的组合问题单列，不再算插件缺陷；官方 mpv 的退出码
 可以当插件健康信号（与 4.4 的结论相反，4.4 针对的是本机自编译构建）。
 
-## 6. 10 分钟长播（官方 mpv，CPU 帧路径）
+## 6. 10 分钟长播（CPU 帧路径）〔当时宿主混装，长播结论对插件仍有效，退出行为见第 7 节〕
 
 vpy 均为 `Resident = 0`（VS 交 CPU 帧、插件上传生成再回读），`--loop-file=inf`，4000:3000 窗口，
 `--vo=gpu-next --gpu-api=vulkan --hwdec=auto`，跑满 600 秒后由脚本 `taskkill` 收尾。
@@ -213,7 +213,33 @@ vpy 均为 `Resident = 0`（VS 交 CPU 帧、插件上传生成再回读），`-
   `release(keep=false)` 与进程级租约在真实 host 的重启路径上都被走过一遍。
 
 
-## 7. 待办
+## 7. 修正：之前的"官方 mpv"其实不是官方 mpv
+
+5 节、6 节的宿主被污染过，结论要按这一节重读：
+
+- `vk-interop/dev/mpv-github/` 那份 `mpv.exe` 在装配时被 **resident 包的 3,360,256 字节自编译 mpv
+  覆盖**（它是 `2.0.0.0 / v0.41.0-946-g6b89b839a-dirty`，事件日志里的出错程序也一直是这个名字）。
+  所以"官方 mpv 退出干净 / k7sfunc 链退出挂死 / 官方 mpv 下 10 分钟长播通过"这三条，实际测的都是
+  resident 包的那份自编译 mpv，不是 shinchiro 的发行版。
+- 容器里残留了 resident 包的 `libc++.dll` / `libunwind.dll`，覆盖了官方 mpv 静态链接的 libc++；
+  `libc++abi: terminating` 与 `0xC0000409`（`ucrtbase.dll+0xa527e` = abort 的 fail-fast）来自这层混装。
+
+修正后的装配与结果（`mpv v0.42.0-269-gafd386480`，123,271,680 字节，从 `mpv-github.7z` 重新取出）：
+
+| 组合（`--vo=null --frames=30`） | 退出码 |
+|---|---|
+| DLSS-G CPU 主线 `_r82_cpu_dlssg.vpy` | `0x0` |
+| DLSS-G VK 互操作 `MEMC_DLSSG_NV.vpy` | `0x0` |
+| VFG CPU 主线 `_r82_cpu_vfg.vpy` | `0x0` |
+| VFG VK 互操作 `MEMC_VFG_NV.vpy` | `0x0` |
+| DLSS-G CPU 主线 + `--vo=gpu-next` | `0x0` |
+
+即：**换回真正的官方 mpv 后，k7sfunc 链播完能正常退出**（5.1 节那条"不退出"是伪影），
+`libc++abi: terminating` 也不再出现。装配规则：官方 `mpv.exe`/`mpv.com` 必须最后放，之后不许再让
+任何包镜像覆盖它；`.gitignore` 已挡掉整个 `vk-interop/dev/`。
+
+
+## 8. 待办
 
 1. ~~优雅退出 AV~~：已定位为宿主退出时 NGX 未关闭导致的 NVIDIA 后端 detach 崩溃（见 4.4），
    插件侧正常释放滤镜时已会关闭；宿主侧（mpv 的 `0xC0000409`/挂死）另行处理。
