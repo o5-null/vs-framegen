@@ -5,6 +5,8 @@
 
 namespace vsgpu {
 
+static int s_hitLog = 0;
+
 bool Cu::load() {
   if (lib) return true;
   lib = LoadLibraryW(L"nvcuda.dll");
@@ -55,12 +57,32 @@ const char* Cu::err(CUresult rc) const {
 }
 
 bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std::string& error) {
-  auto it = map.find(e.memoryId);
-  if (it != map.end() && it->second.size >= e.size) {
+  /* 键必须带上平面的 (offset,size)：VS 会把同一块分配（同 memoryId）分别导出成
+     y/u/v 三个平面，offset 各不相同。只按 memoryId 建键时，后一个平面会命中前一个
+     平面的条目 → 覆盖并 free 掉它的 devPtr → 同一分配一帧内被 free 两次，驱动随后对
+     所有 cuImportExternalMemory 返回 CUDA_ERROR_OPERATING_SYSTEM (304) 并禁用滤镜。
+     2026-12-11 实测：修前日志里成对出现 DOUBLE FREE 与 304。 */
+  const ImportKey key{e.memoryId, uint64_t(e.offset), uint64_t(e.size)};
+  auto it = map.find(key);
+  if (it != map.end()) {
+    // 命中：这块分配本代已导入并映射过，直接复用 devPtr。句柄是新的、已由调用点关闭。
     out = it->second;
+    /* 旧版在这里 `return true` 而调用方紧接着 `CloseHandle(e.handle)`：get 内部已经关过一次，
+       调用方的第二刀关的是一个可能被驱动/系统复用的旧句柄值 —— 与 DOUBLE FREE 同一类错误。
+       回调约定把句柄交给 get 的调用方**不要**再关（见 vfg_gpu.cpp 的 importFrame）。 */
+    ++borrow[e.memoryId];
+    if (std::getenv("VSGPU_IMPORT_TRACE") && s_hitLog++ < 5)
+      std::fprintf(stderr, "[vvfg] import HIT memId=%llu off=%llu size=%llu borrow=%d\n",
+                   (unsigned long long)e.memoryId, (unsigned long long)e.offset,
+                   (unsigned long long)e.size, borrow[e.memoryId]);
     return true;
   }
-  if (map.size() >= kMaxImports) clear(cu);
+  if (map.size() >= kMaxImports) {
+    if (std::getenv("VSGPU_IMPORT_TRACE"))
+      std::fprintf(stderr, "[vvfg] import table overflow (%zu), clearing all entries\n", map.size());
+
+    clear(cu);
+  }
   PlaneImport pi{};
   CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
   hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
@@ -69,6 +91,7 @@ bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std
   hd.flags = 0;
   CUresult rc = cu.importExternalMemory(&pi.mem, &hd);
   if (rc != CUDA_SUCCESS) {
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
     error = std::string("cuImportExternalMemory: ") + cu.err(rc);
     return false;
   }
@@ -78,14 +101,78 @@ bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std
   bd.flags = 0;
   rc = cu.externalMemoryGetMappedBuffer(&pi.ptr, pi.mem, &bd);
   if (rc != CUDA_SUCCESS) {
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
     error = std::string("cuExternalMemoryGetMappedBuffer: ") + cu.err(rc);
     cu.destroyExternalMemory(pi.mem);
     return false;
   }
+  /* VS 的约定：exportGPUPlane 交出的句柄归调用方，导入成功后由我方关闭。
+     不关的话每帧每平面漏一个 NT 句柄，且驱动侧共享引用计数不降。 */
+  CloseHandle(reinterpret_cast<HANDLE>(e.handle));
   pi.size = e.memorySize;
-  map.emplace(e.memoryId, pi);
+  pi.memoryId = e.memoryId;
+  pi.baseOffset = e.offset;
+  pi.allocSize = e.memorySize;
+  map.emplace(key, pi);
+  ++borrow[e.memoryId];
   out = pi;
   return true;
+}
+
+/* 归还一笔借用（与 get 成对）。
+ * 2026-12-12 收敛为「借用」模型：条目只在借用期间存在，最后一个借用者归还时立即
+ * cuMemFree(mapped) + cuDestroyExternalMemory。调用方负责在归还前把这条流排空。
+ *
+ * 为什么不能跨帧缓存（2026-12-11 试过方案 B，2026-12-12 复现为崩溃）：
+ * VS 的池块在最后一个区域归还时会立即 vkFreeMemory（vsvulkanalloc.cpp 的 free()），
+ * memoryId 是块级 id —— 块被驱动回收后重新分配可能拿到同一个 id，但物理上是另一块内存。
+ * 跨帧留下的 devPtr 因此指向已失效映射（核读 → CUDA_ERROR_ILLEGAL_ADDRESS），
+ * 而按旧键再次 release 会把这块 devPtr 第二次 cuMemFree（日志里的 DOUBLE FREE），
+ * 之后整条链被禁用。逐帧 import/export 的代价（每次 seek +107 MiB）由 VS 侧的池与
+ * 本表的借用计数吸收，不能再拿稳定性换。 */
+bool Imports::releaseOne(Cu& cu, uint64_t memoryId, uint64_t offset, uint64_t size) {
+  auto b = borrow.find(memoryId);
+  if (b != borrow.end() && b->second > 1) {
+    --b->second;
+    return true;
+  }
+  if (b != borrow.end()) borrow.erase(b);
+  const ImportKey key{memoryId, offset, size};
+  auto it = map.find(key);
+  if (it == map.end()) {
+    // 键对不上（平面偏移/尺寸与导入时不同）：退化为整块释放，保证不留下悬挂映射。
+    return releaseAllFor(cu, memoryId);
+  }
+  // cuda.h 要求：cuExternalMemoryGetMappedBuffer 返回的 devPtr 必须用 cuMemFree 释放，
+  // 否则映射本身一直钉住外部分配（VS 的整块池内存）。
+  CUresult frc = CUDA_SUCCESS;
+  if (it->second.ptr && cu.memFree) frc = cu.memFree(it->second.ptr);
+  CUresult drc = cu.destroyExternalMemory(it->second.mem);
+  if (std::getenv("VSGPU_IMPORT_TRACE") && (frc != CUDA_SUCCESS || drc != CUDA_SUCCESS)) {
+    std::string m = "[vvfg] release FAILED memId=" + std::to_string(memoryId) +
+                    " off=" + std::to_string(offset) + " free=" + cu.err(frc) +
+                    " destroy=" + cu.err(drc);
+    m.push_back(static_cast<char>(10));
+    std::fputs(m.c_str(), stderr);
+  }
+  map.erase(it);
+  return true;
+}
+
+bool Imports::releaseAllFor(Cu& cu, uint64_t memoryId) {
+  borrow.erase(memoryId);
+  bool any = false;
+  for (auto it = map.begin(); it != map.end();) {
+    if (it->first.memoryId == memoryId) {
+      if (it->second.ptr && cu.memFree) cu.memFree(it->second.ptr);
+      cu.destroyExternalMemory(it->second.mem);
+      it = map.erase(it);
+      any = true;
+    } else {
+      ++it;
+    }
+  }
+  return any;
 }
 
 void Imports::clear(Cu& cu) {
@@ -99,6 +186,7 @@ void Imports::clear(Cu& cu) {
     cu.destroyExternalMemory(kv.second.mem);
   }
   map.clear();
+  borrow.clear();
 }
 
 int64_t Imports::totalBytes() const {
@@ -194,8 +282,10 @@ std::string toUtf8(const std::wstring& s) {
   const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0,
                                     nullptr, nullptr);
   std::string out(static_cast<size_t>(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n, nullptr,
-                      nullptr);
+  // 有的标准库把 out.data() 暴露成 char8_t*（/std:c++20），这里统一成可写的 char*。
+  auto* u8 = reinterpret_cast<const char*>(out.data());
+  WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), const_cast<char*>(u8), n,
+                      nullptr, nullptr);
   return out;
 }
 

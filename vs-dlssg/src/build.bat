@@ -35,6 +35,10 @@ rem CUDA; without either, the same sources build the CPU-only plugin and residen
 rem run time instead of being ignored.
 set VDLSSG_GPU=
 if exist "%VS_R82_INCLUDE%\VSVulkan4.h" if exist "%CUDA_PATH%\include\cuda.h" if exist "%CUDA_PATH%\bin\nvcc.exe" set VDLSSG_GPU=1
+rem vsgpu_cu.h 无条件包含 VSVulkan4.h：CPU-only 单元（vanr 也编译 vsgpu_cu.cpp）同样要能
+rem 找到它，所以 4.3 头存在时统一加进 include 路径，与具体引擎无关。
+set VS_R82_INC_ARG=
+if exist "%VS_R82_INCLUDE%\VSVulkan4.h" set VS_R82_INC_ARG=/I"%VS_R82_INCLUDE%"
 set VS_INCLUDE_CPU=%VS_INCLUDE%
 if defined VDLSSG_GPU (
   set VS_INCLUDE=%VS_R82_INCLUDE%
@@ -63,6 +67,10 @@ rem rest. Without them the same sources build exactly the old CPU-only plugin, a
 rem rejected at run time instead of silently ignored.
 set VFG_GPU=
 if exist "%VS_R82_INCLUDE%\VSVulkan4.h" if exist "%CUDA_PATH%\include\cuda.h" if exist "%CUDA_PATH%\bin\nvcc.exe" set VFG_GPU=1
+rem vsgpu_cu.h 无条件包含 VSVulkan4.h：CPU-only 单元（vanr 也编译 vsgpu_cu.cpp）同样要能
+rem 找到它，所以 4.3 头存在时统一加进 include 路径，与具体引擎无关。
+set VS_R82_INC_ARG=
+if exist "%VS_R82_INCLUDE%\VSVulkan4.h" set VS_R82_INC_ARG=/I"%VS_R82_INCLUDE%"
 rem The VFG sources and the last few arguments are identical in both modes; only the include order,
 rem the define and the two extra translation units differ. The 4.3 headers must come first, so the
 rem GPU build swaps VS_INCLUDE for them and the CPU build keeps the configured one.
@@ -119,7 +127,7 @@ set VK_INC_ARG=
 if exist "%VULKAN_SDK%\Include\vulkan\vulkan_core.h" set VK_INC_ARG=/I"%VULKAN_SDK%\Include"
 echo [build] %NAME%
 if not exist "..\obj\%NAME%" mkdir "..\obj\%NAME%"
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /D%PROFILE% %EXTRA_DEF% /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" %VK_INC_ARG% /I"%ROOT%..\third_party\nvof" %INC_ARG% ^
+cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /D%PROFILE% %EXTRA_DEF% /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" %VS_R82_INC_ARG% %VK_INC_ARG% /I"%ROOT%..\third_party\nvof" %INC_ARG% ^
    /Fo:..\obj\%NAME%\ /Fe:..\bin\%NAME%.dll ^
    %SOURCES% ^
    /link /DLL /SUBSYSTEM:WINDOWS ^

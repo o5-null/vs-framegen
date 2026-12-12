@@ -30,10 +30,28 @@ struct PlaneRef {
   int height = 0;
 };
 
+// 导出平面在导入表里的键（块 id + 平面偏移 + 平面字节数）。
+struct ImportKey {
+  uint64_t memoryId = 0;
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  bool operator==(const ImportKey& o) const {
+    return memoryId == o.memoryId && offset == o.offset && size == o.size;
+  }
+};
+
+inline ImportKey borrowKey(const VSVulkanExportedMemory& e) {
+  return ImportKey{e.memoryId, uint64_t(e.offset), uint64_t(e.size)};
+}
+
 // The three planes of one exported frame, and what has to be released after the kernels are done.
+// 导入是「借用」：这条流的节点用完、排空之后必须按 release[] 的键归还（见 finishImports），
+// 否则映射一直钉住 VS 的池块，且下一帧撞上同号 devPtr 会重复释放。
 struct ImportedFrame {
   PlaneRef plane[3];
   int planes = 0;
+  ImportKey release[3];
+  int releases = 0;
 };
 
 struct Stage {
@@ -70,6 +88,9 @@ struct Stage {
 // Exports and imports every plane of `frame`, and host-waits the frame's producers so the memory is
 // visible outside the device's own domain (the part a producer-pair wait does not give).
 bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error);
+
+// 归还该帧的导入借用（排空流后 cuMemFree + cuDestroyExternalMemory）。每个出口都要调用。
+void finishImports(Stage& stage, ImportedFrame& frame);
 
 // Records that this filter is done reading `frame`'s planes, on the given timeline value, and lets
 // the imports go once the cache is full. Called after the value's signal is already in flight.

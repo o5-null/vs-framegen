@@ -282,6 +282,20 @@ void destroyStage(Stage* stage, VSCore* core) {
   delete stage;
 }
 
+/* 归还一帧的导入借用（与 importFrame/importOutput 成对）。
+ * 排空这条流是必须的：cuMemFree 要求映射上没有在飞访问，而帧路径只靠外部信号量做
+ * GPU 侧同步。这里每个输入帧两次主机同步（约几十微秒），换来映射生命周期不超过一次使用。
+ * 输出帧的 SSD 映射同理。 */
+void finishImports(Stage& stage, ImportedFrame& frame) {
+  if (!frame.releases) return;
+  if (stage.stream) stage.cu.streamSynchronize(stage.stream);
+  for (int i = 0; i < frame.releases; ++i) {
+    const ImportKey& k = frame.release[i];
+    stage.imports.releaseOne(stage.cu, k.memoryId, k.offset, k.size);
+  }
+  frame.releases = 0;
+}
+
 bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error) {
   out = ImportedFrame{};
   if (!bindContext(stage, error)) return false;
@@ -305,9 +319,12 @@ bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
       return false;
     }
     vsgpu::PlaneImport imported{};
-    const bool ok = stage.imports.get(stage.cu, e, imported, error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    // get 成功时句柄已由它关闭（成功/失败都关了），调用方不得再 CloseHandle ——
+    // 二次关闭会放掉一个可能已被复用的句柄值（2026-12-12 复现的 DOUBLE FREE 家族）。
+    if (!stage.imports.get(stage.cu, e, imported, error)) return false;
+    const ImportKey key = borrowKey(e);
+    if (std::find(out.release, out.release + out.releases, key) == out.release + out.releases)
+      out.release[out.releases++] = key;
     const int height = stage.vsapi->getFrameHeight(frame, p);
     out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
     out.plane[p].height = height;
@@ -337,9 +354,12 @@ bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string
       return false;
     }
     vsgpu::PlaneImport imported{};
-    const bool ok = stage.imports.get(stage.cu, e, imported, error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    // 句柄由 get 关闭（见 importFrame 的注释）。
+    if (!stage.imports.get(stage.cu, e, imported, error)) return false;
+    const ImportKey key = borrowKey(e);
+    if (std::find(planes.release, planes.release + planes.releases, key) ==
+        planes.release + planes.releases)
+      planes.release[planes.releases++] = key;
     const int height = stage.vsapi->getFrameHeight(out, p);
     planes.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
     planes.plane[p].height = height;
@@ -350,69 +370,88 @@ bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string
   return true;
 }
 
-bool measurePair(Stage& stage, const ImportedFrame& a, const ImportedFrame& b,
-                 const fg::ColorFormat& format, fg::SceneMeasure& out, std::string& error) {
+// Host-side luma measurement, same arithmetic as fg::measureScene: a 9-bin gradient-direction
+// histogram for the cut distance and the max block difference for duplicates. It reads the luma
+// plane through the pointer the caller already imported, so nothing crosses CUDA streams and no
+// device buffer has to be read back (that readback failed after a few seconds of playback).
+static bool measurePairHost(const void* aBase, int aPitch, const void* bBase, int bPitch, int width,
+                            int height, const fg::ColorFormat& format, fg::SceneMeasure& out) {
   out = fg::SceneMeasure{};
-  if (!bindContext(stage, error)) return false;
-  int width = stage.width, height = stage.height;
   const int cols = (width + kStep - 1) / kStep;
   const int rows = (height + kStep - 1) / kStep;
   if (cols < 3 || rows < 3) return true;  // too small for a direction histogram, like the CPU path
-
+  if (!aBase || !bBase) return true;
   const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
-  if (stage.cu.memsetD8Async(stage.measure, 0, sizeof(VfgGpuMeasure), stage.stream) !=
-      CUDA_SUCCESS) {
-    error = "cuMemsetD8Async(measure) failed";
-    return false;
+  const int bytes = format.bytesPerSample();
+  const uint8_t* pa = reinterpret_cast<const uint8_t*>(aBase);
+  const uint8_t* pb = reinterpret_cast<const uint8_t*>(bBase);
+  constexpr int kBinsH = 9;      // orientation bins over 0..pi
+  constexpr int kMaxPts = 1024;  // bounded cost: the grid is sampled, not walked
+  double histA[kBinsH] = {0}, histB[kBinsH] = {0};
+  double coverA = 0, coverB = 0, blockMax = 0;
+  const int total = (cols - 1) * (rows - 1);
+  const int stridePts = total > kMaxPts ? total / kMaxPts : 1;
+  auto luma = [&](const uint8_t* p, size_t off) {
+    float v = bytes == 2 ? float(*reinterpret_cast<const uint16_t*>(p + off)) : float(*(p + off));
+    return (v - quant.lumaOffset) * quant.lumaScale;
+  };
+  for (int i = 0; i < total; i += stridePts) {
+    const int x = i % cols, y = i / cols;
+    const size_t oa = size_t(y) * size_t(kStep) * size_t(aPitch) +
+                      size_t(x) * size_t(kStep) * size_t(bytes);
+    const size_t ob = size_t(y) * size_t(kStep) * size_t(bPitch) +
+                      size_t(x) * size_t(kStep) * size_t(bytes);
+    const float ca = luma(pa, oa), cb = luma(pb, ob);
+    const float ax = luma(pa, oa + size_t(kStep) * size_t(bytes)) - ca;
+    const float ay = luma(pa, oa + size_t(kStep) * size_t(aPitch)) - ca;
+    const float bx = luma(pb, ob + size_t(kStep) * size_t(bytes)) - cb;
+    const float by = luma(pb, ob + size_t(kStep) * size_t(bPitch)) - cb;
+    const double diff = std::fabs(ca - cb);
+    if (diff > blockMax) blockMax = diff;
+    const double magA = std::fabs(ax) + std::fabs(ay), magB = std::fabs(bx) + std::fabs(by);
+    if (magA > 0.01) {
+      double ang = std::atan2((double)ay, (double)ax);
+      if (ang < 0) ang += 3.14159265358979323846;
+      int bin = int(ang / 3.14159265358979323846 * kBinsH);
+      if (bin < 0) bin = 0;
+      if (bin >= kBinsH) bin = kBinsH - 1;
+      histA[bin] += magA;
+      coverA += magA;
+    }
+    if (magB > 0.01) {
+      double ang = std::atan2((double)by, (double)bx);
+      if (ang < 0) ang += 3.14159265358979323846;
+      int bin = int(ang / 3.14159265358979323846 * kBinsH);
+      if (bin < 0) bin = 0;
+      if (bin >= kBinsH) bin = kBinsH - 1;
+      histB[bin] += magB;
+      coverB += magB;
+    }
   }
-  const unsigned char* ya = reinterpret_cast<const unsigned char*>(a.plane[0].base);
-  const unsigned char* yb = reinterpret_cast<const unsigned char*>(b.plane[0].base);
-  int yaPitch = a.plane[0].pitch, ybPitch = b.plane[0].pitch;
-  int step = kStep, bytes = format.bytesPerSample();
-  float lumaOffset = quant.lumaOffset, lumaScale = quant.lumaScale;
-  VfgGpuMeasure* target = reinterpret_cast<VfgGpuMeasure*>(stage.measure);
-  void* args[] = {&ya, &yaPitch, &yb, &ybPitch, &width, &height, &bytes, &step,
-                  &lumaOffset, &lumaScale, &target};
-  const unsigned bx = 16, by = 16;
-  const CUresult rc = stage.cu.launchKernel(
-      stage.kernels.sceneMeasure, unsigned((cols + bx - 1) / bx), unsigned((rows + by - 1) / by), 1,
-      bx, by, 1, 0, stage.stream, args, nullptr);
-  if (rc != CUDA_SUCCESS) {
-    error = "cuLaunchKernel(scene_measure): " + cudaError(stage.cu, rc);
-    return false;
-  }
-  VfgGpuMeasure host{};
-  CUDA_MEMCPY2D cp{};
-  cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-  cp.srcDevice = stage.measure;
-  cp.srcPitch = sizeof(VfgGpuMeasure);
-  cp.dstMemoryType = CU_MEMORYTYPE_HOST;
-  cp.dstHost = &host;
-  cp.dstPitch = sizeof(VfgGpuMeasure);
-  cp.WidthInBytes = sizeof(VfgGpuMeasure);
-  cp.Height = 1;
-  if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
-    error = "cuMemcpy2DAsync(measure) failed";
-    return false;
-  }
-  if (!sync(stage, error)) return false;
-
-  // Same arithmetic as fg::measureScene: the kernel produced the pieces, the host decides with them.
-  out.blockMax = host.blockMax;
-  const int sampleCount = (cols - 1) * (rows - 1);
-  double totalA = 0.0, totalB = 0.0;
-  for (int i = 0; i < kBins; ++i) {
-    totalA += host.histA[i];
-    totalB += host.histB[i];
-  }
-  if (host.coverA < kMinCoverage * sampleCount || host.coverB < kMinCoverage * sampleCount) return true;
-  if (totalA <= 1e-8 || totalB <= 1e-8) return true;
-  double distance = 0.0;
-  for (int i = 0; i < kBins; ++i)
-    distance += std::fabs(host.histA[i] / totalA - host.histB[i] / totalB);
-  out.hog = 0.5 * distance;
+  out.blockMax = float(blockMax);
+  if (coverA <= 1e-8 || coverB <= 1e-8) return true;
+  double dist = 0.0;
+  for (int i = 0; i < kBinsH; ++i) dist += std::fabs(histA[i] / coverA - histB[i] / coverB);
+  out.hog = 0.5 * dist;
   return true;
 }
+
+bool measurePair(Stage& stage, const ImportedFrame& a, const ImportedFrame& b,
+                 const fg::ColorFormat& format, fg::SceneMeasure& out, std::string& error) {
+  out = fg::SceneMeasure{};
+  // 2026-12-11: the old GPU measurement read a small struct back with cuMemcpy2DAsync and failed
+  // after ~3 s of playback (cuMemcpy2DAsync(measure) failed / CUDA_ERROR_ILLEGAL_ADDRESS), which
+  // killed the whole chain. The measurement only reads the two luma planes, so do the same
+  // arithmetic on the host: no stream traffic, no device read-back.
+  if (!a.plane[0].base || !b.plane[0].base) {
+    error = "measurePair: plane not imported";
+    return false;
+  }
+  return measurePairHost(reinterpret_cast<const void*>(a.plane[0].base), a.plane[0].pitch,
+                         reinterpret_cast<const void*>(b.plane[0].base), b.plane[0].pitch,
+                         stage.width, stage.height, format, out);
+}
+
 
 bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::ColorFormat& format,
                   std::string& error) {
@@ -499,8 +538,11 @@ bool fromDstSlot(Stage& stage, VSFrame* out, int slot, const fg::ColorFormat& fo
                                             stage.stream, args, nullptr);
   if (rc != CUDA_SUCCESS) {
     error = "cuLaunchKernel(rgba_to_yuv): " + cudaError(stage.cu, rc);
+    finishImports(stage, planes);
     return false;
   }
+  // 写出的平面就此归还借用；调用方的 publishOutput 仍在这条流上，同步顺序由它保证。
+  finishImports(stage, planes);
   return true;
 }
 
@@ -510,6 +552,7 @@ bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::stri
   if (!importOutput(stage, out, planes, error)) return false;
   if (planes.planes != frame.planes) {
     error = "the source and output plane counts differ";
+    finishImports(stage, planes);
     return false;
   }
   for (int p = 0; p < frame.planes; ++p) {
@@ -527,9 +570,11 @@ bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::stri
                            : planes.plane[p].height);
     if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
       error = "cuMemcpy2DAsync(plane copy) failed";
+      finishImports(stage, planes);
       return false;
     }
   }
+  finishImports(stage, planes);
   return true;
 }
 

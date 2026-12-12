@@ -51,7 +51,7 @@ struct Decision {
 // rather than quietly holding it, because it means the device path itself is broken.
 bool decide(Stage& stage, FilterData* data, const VSFrame* a, const VSFrame* b,
             const ImportedFrame& ia, const ImportedFrame& ib, const ColorFormat& format,
-            Decision& decision, std::string& error) {
+            Decision& decision, const SceneMeasure* premeasured, std::string& error) {
   const VSAPI* vsapi = stage.vsapi;
   int64_t cutNext = 0, cutPrev = 0;
   const bool haveCutNext = fg::framePropInt(vsapi, a, "_SceneChangeNext", cutNext);
@@ -63,7 +63,11 @@ bool decide(Stage& stage, FilterData* data, const VSFrame* a, const VSFrame* b,
   const bool checkDuplicate = data->duplicateThreshold > 0.0;
   decision.duplicateAll = checkDuplicate && data->duplicateThreshold >= 1.0;
   const bool measure = runBuiltin || (checkDuplicate && !decision.duplicateAll);
-  if (measure && !measurePair(stage, ia, ib, format, decision.measure, error)) return false;
+  if (measure && premeasured) {
+    decision.measure = *premeasured;
+  } else if (measure && !measurePair(stage, ia, ib, format, decision.measure, error)) {
+    return false;
+  }
 
   if (decision.external) {
     decision.sceneCut = (haveCutNext && cutNext != 0) || (haveCutPrev && cutPrev != 0);
@@ -274,6 +278,10 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // three, and the held path copies them. One import covers every use.
   ImportedFrame ia, ib;
   if (!importFrame(*stage, a, ia, error) || !importFrame(*stage, b, ib, error)) {
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -286,8 +294,20 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const bool holdOnly = format.dolbyVision || cutEnd;
   // With a cadence stage the cut flags are the only host-side decision left; the built-in
   // duplicate/cut measurement only runs when the properties are absent.
+  // 2026-12-11：这里原来走 GPU 侧 measurePair（回读一个小结构体），3 秒内必报
+  // cuMemcpy2DAsync(measure) failed。测量本身只读两帧亮度平面的稀疏网格，直接复用
+  // 引擎里那把已经在用的主机侧度量（fg::measureScene），不再经 CUDA 映射。
+  const bool needsMeasure =
+      !holdOnly && !haveCadence && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
+  fg::SceneMeasure hostMeasure;
+  if (needsMeasure) {
+    hostMeasure = fg::measureScene(stage->vsapi, a, b, stage->width, stage->height, format);
+  }
   if (!holdOnly && !haveCadence &&
-      !decide(*stage, data, a, b, ia, ib, format, decision, error)) {
+      !decide(*stage, data, a, b, ia, ib, format, decision, needsMeasure ? &hostMeasure : nullptr,
+              error)) {
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -298,6 +318,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   VSFrame* out = stage->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height, a,
                                              core);
   if (!out) {
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the output frame");
@@ -320,6 +342,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                  holdOnly ? FB_SUPPRESSED
                           : (decision.sceneCut ? FB_SCENE_CUT : FB_DUPLICATE),
                  decision.sceneCut ? 1 : 0);
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     return out;
@@ -349,7 +373,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     prepared = false;
   if (prepared && !haveCadence) stage->cadenceG = -1;  // built-in path wrote dst[0]
   if (!prepared) {
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
     vsapi->freeFrame(out);
+    finishImports(*stage, ia);
+    finishImports(*stage, ib);
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -358,6 +386,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   finishFrame(*stage, a, ia, stage->value);
   finishFrame(*stage, b, ib, stage->value);
   finishOutput(*stage, data, out, a, slot, 1, FB_NONE, 0);
+  finishImports(*stage, ia);
+  finishImports(*stage, ib);
 
   if (data->log || std::getenv("VFG_TIMING")) {
     const double ms =

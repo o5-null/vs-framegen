@@ -25,6 +25,7 @@ Gpu = None
 Pre_H = 0
 Log = False
 Stats = False
+Debug = False
 DebugColors = None
 ## 整数 2..8：输出倍数。插件用单个 CUDA context 连续出帧（模型只加载一份），
 ##   vfg 模型本身能连续内插，不需要"只填中点"；越界会被钳回 2..8
@@ -60,6 +61,6 @@ out = k7f.FRAMEGEN_VPY(
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
 # 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
-out = k7f.VPY_DEBUG_OVERLAY(out, colors=DebugColors, gpu=bool(Resident == 2))
+out = k7f.VPY_DEBUG_OVERLAY(out, colors=DebugColors, gpu=bool(Resident == 2)) if Debug else out
 
 out.set_output()

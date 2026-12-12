@@ -11,6 +11,8 @@
 // its planes to be exported; the frames of the held slots are not exported and share their planes
 // with the returned frame.
 
+#include "profiles.h"
+
 #include "dlssg_gpu.h"
 
 #include "dlssg_gpu_stage.h"
@@ -271,13 +273,23 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   ImportedFrame prevField;
   ImportedFrame curField;
   const bool haveFields = data->mvNode && pair.mvA && pair.mvB;
+  // 导入是借用：每个出口都要归还（见 dlssg_gpu.cpp 的 finishImports）。
+  auto releaseImports = [&] {
+    finishImports(*s, prev);
+    finishImports(*s, cur);
+    finishImports(*s, prevField);
+    finishImports(*s, curField);
+  };
   if (!importFrame(*s, pair.a, prev, error) || !importFrame(*s, pair.b, cur, error)) {
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
   if (haveFields && (!importField(*s, pair.mvA, prevField, error) ||
                      !importField(*s, pair.mvB, curField, error))) {
+    releaseImports();
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -294,6 +306,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const bool needsMeasure =
       !haveCadence && !haveExternal && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
   if (needsMeasure && !measurePair(*s, prev, cur, format, measure, error)) {
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -309,11 +322,13 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     VSFrame* out = s->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height,
                                            pair.a, core);
     if (!out) {
+      releaseImports();
       fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the held frame");
       return nullptr;
     }
     if (!copyFrame(*s, prev, out, error) || !publishOutput(*s, out, error)) {
       vsapi->freeFrame(out);
+      releaseImports();
       fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
       return nullptr;
     }
@@ -355,6 +370,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const bool sendMotion = s->hasMotion && haveFields;
   if (!toColorBuffer(*s, prev, kColor0, format, error) ||
       (sendMotion && !packMotion(*s, prevField, kMotion0, error)) || !signalFence(*s, error)) {
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -373,6 +389,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   pass1.multiFrameIndex = 0;
   pass1.cudaValue = cudaValue;
   if (!s->session->residentRun(pass1, result, signal1, error)) {
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -380,6 +397,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   if (!toColorBuffer(*s, cur, kColor1, format, error) ||
       (sendMotion && !packMotion(*s, curField, kMotion1, error)) || !signalFence(*s, error)) {
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -397,6 +415,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   pass2.multiFrameIndex = uint32_t(haveCadence ? pos : slot);
   pass2.cudaValue = cudaValue;
   if (!s->session->residentRun(pass2, result, signal2, error)) {
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -412,6 +431,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   VSFrame* out =
       s->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height, pair.a, core);
   if (!out) {
+    releaseImports();
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the output frame");
     return nullptr;
@@ -421,6 +442,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (!waitFence(*s, signal2, error) || !fromOutputBuffer(*s, out, format, error) ||
       !publishOutput(*s, out, error)) {
     vsapi->freeFrame(out);
+    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -439,6 +461,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                  n, srcA, srcA + 1, slot, mult - 1, result.evaluateMs, result.gpuMs, result.copyMs,
                  wall);
   }
+  releaseImports();
   releasePair(vsapi, pair);
   return out;
 }

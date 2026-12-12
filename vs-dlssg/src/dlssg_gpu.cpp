@@ -209,7 +209,8 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
   stage->vsapi = data->vsapi;
   stage->core = core;
   stage->vk = data->vsapi->getVulkanAPI();
-  stage->session = data->session;
+  // FilterData::session 的类型由当前 build 的 profile 决定（FG_SESSION_CLASS）。
+  stage->session = static_cast<vdlssg::NgxSession*>(data->session);
   stage->width = data->vi.width;
   stage->height = data->vi.height;
   stage->fieldWidth = data->mvWidth;
@@ -418,6 +419,27 @@ void destroyStage(Stage* stage, VSCore* core) {
 
 // ---- importing the clip's frames --------------------------------------------------------------
 
+/* 记一笔导入借用（与 get 成对；同一块分配多个平面只记一次）。 */
+void addBorrow(ImportedFrame& f, const VSVulkanExportedMemory& e) {
+  const ImportKey key = borrowKey(e);
+  for (int i = 0; i < f.releases; ++i)
+    if (f.release[i] == key) return;
+  if (f.releases < 3) f.release[f.releases++] = key;
+}
+
+/* 归还一帧的全部导入借用：先排空这条流（cuMemFree 要求映射上没有在飞访问），再逐个拆映射。
+ * 2026-12-12 之前这里按「只 memoryId」去拆，键对不上 → 条目残留 → 下一帧同一 devPtr 被
+ * 再 free 一次（[vvfg] DOUBLE FREE ...），随后读已失效映射、滤镜被禁用。 */
+void finishImports(Stage& stage, ImportedFrame& f) {
+  if (!f.releases) return;
+  if (stage.stream) stage.cu.streamSynchronize(stage.stream);
+  for (int i = 0; i < f.releases; ++i) {
+    const ImportKey& k = f.release[i];
+    stage.imports.releaseOne(stage.cu, k.memoryId, k.offset, k.size);
+  }
+  f.releases = 0;
+}
+
 bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error) {
   out = ImportedFrame{};
   if (!bindContext(stage, error)) return false;
@@ -441,11 +463,11 @@ bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
       return false;
     }
     vsgpu::PlaneImport imported{};
-    const bool ok = stage.imports.get(stage.cu, e, imported, error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    // get 成功时句柄已由它关闭；调用方不得再关（二次关闭会放掉可能已被复用的句柄值）。
+    if (!stage.imports.get(stage.cu, e, imported, error)) return false;
+    addBorrow(out, e);
     const int height = stage.vsapi->getFrameHeight(frame, p);
-    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
+    out.plane[p].base = imported.ptr;
     out.plane[p].height = height;
     out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
     out.planes = p + 1;
@@ -475,11 +497,11 @@ bool importField(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
       return false;
     }
     vsgpu::PlaneImport imported{};
-    const bool ok = stage.imports.get(stage.cu, e, imported, error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    // 句柄由 get 关闭（同 importFrame 的注释）。
+    if (!stage.imports.get(stage.cu, e, imported, error)) return false;
+    addBorrow(out, e);
     const int height = stage.vsapi->getFrameHeight(frame, p);
-    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
+    out.plane[p].base = imported.ptr;
     out.plane[p].height = height;
     out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
     out.planes = p + 1;
@@ -508,11 +530,11 @@ bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string
       return false;
     }
     vsgpu::PlaneImport imported{};
-    const bool ok = stage.imports.get(stage.cu, e, imported, error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    // 句柄由 get 关闭（同 importFrame 的注释）。
+    if (!stage.imports.get(stage.cu, e, imported, error)) return false;
+    addBorrow(planes, e);
     const int height = stage.vsapi->getFrameHeight(out, p);
-    planes.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
+    planes.plane[p].base = imported.ptr;
     planes.plane[p].height = height;
     planes.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
     planes.planes = p + 1;

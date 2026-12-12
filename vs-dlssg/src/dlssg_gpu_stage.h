@@ -32,9 +32,27 @@ struct PlaneRef {
 };
 
 // The planes of one exported frame, and what has to be released after the kernels are done.
+// 导出平面在导入表里的键（块 id + 平面偏移 + 平面字节数），归还借用时用。
+struct ImportKey {
+  uint64_t memoryId = 0;
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  bool operator==(const ImportKey& o) const {
+    return memoryId == o.memoryId && offset == o.offset && size == o.size;
+  }
+};
+
+inline ImportKey borrowKey(const VSVulkanExportedMemory& e) {
+  return ImportKey{e.memoryId, uint64_t(e.offset), uint64_t(e.size)};
+}
+
 struct ImportedFrame {
   PlaneRef plane[3];
   int planes = 0;
+  // 导入是「借用」（见 vsgpu_cu.h 的 Imports）：这条流的节点用完、排空之后必须按
+  // release[] 归还，否则映射钉住 VS 的池块，下一帧同号 devPtr 会被重复释放。
+  ImportKey release[3];
+  int releases = 0;
 };
 
 // The five buffers the session shares with CUDA, in the order ngx_session::ResidentBuffer names them.
@@ -97,6 +115,9 @@ bool importField(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
 
 // Records that this filter is done reading `frame`'s planes, at the given timeline value.
 void finishFrame(Stage& stage, const VSFrame* frame, const ImportedFrame& imported, uint64_t value);
+
+// 归还该帧的导入借用（排空流后 cuMemFree + cuDestroyExternalMemory）。每个出口都要调用。
+void finishImports(Stage& stage, ImportedFrame& frame);
 
 // fg::measureScene's kernel: same grid, bins and gates, so a cut and a duplicate pair are decided
 // exactly like the CPU path decides them.
