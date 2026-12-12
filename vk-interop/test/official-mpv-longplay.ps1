@@ -34,7 +34,7 @@ $p = Start-Process -FilePath "$pack\mpv.exe" -WorkingDirectory $cfg -PassThru `
 $alive = -not $p.WaitForExit($Seconds * 1000)
 if ($alive) { & taskkill /PID $p.Id /T /F | Out-Null }
 $exit = if ($alive) { $null } else { $p.ExitCode }
-$patterns = @('Disabling filter', 'DOUBLE FREE', 'ILLEGAL_ADDRESS', 'access violation', 'Abort', 'assert')
+$patterns = @('Disabling filter', 'DOUBLE FREE', 'ILLEGAL_ADDRESS', 'access violation', 'abort()', 'assert')
 $lines = Get-Content $log -ErrorAction SilentlyContinue
 $hits = foreach ($pat in $patterns) {
     $n = ($lines | Select-String -SimpleMatch $pat | Measure-Object).Count

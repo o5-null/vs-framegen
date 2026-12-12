@@ -191,7 +191,29 @@ DLL detach 链（`ntdll+0xc3c75` → `ntdll+0x165dee`，即 `LdrpCallInitRoutine
 结论：退出挂死先按"k7sfunc + 本插件"的组合问题单列，不再算插件缺陷；官方 mpv 的退出码
 可以当插件健康信号（与 4.4 的结论相反，4.4 针对的是本机自编译构建）。
 
-## 6. 待办
+## 6. 10 分钟长播（官方 mpv，CPU 帧路径）
+
+vpy 均为 `Resident = 0`（VS 交 CPU 帧、插件上传生成再回读），`--loop-file=inf`，4000:3000 窗口，
+`--vo=gpu-next --gpu-api=vulkan --hwdec=auto`，跑满 600 秒后由脚本 `taskkill` 收尾。
+
+| 链 | 存活 | 崩溃签名 | 插件 error/warn | 驱动/系统事件 | 帧率 | 中途事件 |
+|---|---|---|---|---|---|---|
+| `_r82_cpu_dlssg.vpy`（DLSS-G CPU） | 600 s 全程 | 无 | 0 行 | 无 nvlddmkm / Display / Kernel-Power | 90/90 稳定 | 324.4 s 文件播完（5:20）自动 loop，滤镜链重建（`initialized.` 共 3 次） |
+| `_r82_cpu_vfg.vpy`（VFG CPU） | 600 s 全程 | 无 | 0 行 | 同上，无 | 90/90 稳定 | 323.8 s 同样 loop，`vapoursynth uninitialized. → initialized.` 一次 |
+
+日志：`vk-interop/results/off-dlssg-cpu-600.*`、`off-vfg-cpu-600.*`（mpv 日志 5.6 万行/条）。
+
+两点值得单独记：
+
+- 扫描器报的唯一 `Abort` 命中是 libplacebo 的 `VK_KHR_shader_abort` 扩展名，非崩溃；
+  `official-mpv-longplay.ps1` 的签名表已从 `Abort` 改为 `abort()`，避免再误报。
+- 两条链都在同一进程里经历了"滤镜链销毁 → 重新初始化"：VFG 链路明确打印
+  `vapoursynth uninitialized. → initialized.`，DLSS-G 链路在同一个进程里重建 NGX 链
+  （`initialized.` 3 次）也没有触发 `Shutdown1 → Init` 的 `0xbad0000b`。也就是说
+  `release(keep=false)` 与进程级租约在真实 host 的重启路径上都被走过一遍。
+
+
+## 7. 待办
 
 1. ~~优雅退出 AV~~：已定位为宿主退出时 NGX 未关闭导致的 NVIDIA 后端 detach 崩溃（见 4.4），
    插件侧正常释放滤镜时已会关闭；宿主侧（mpv 的 `0xC0000409`/挂死）另行处理。
