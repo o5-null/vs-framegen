@@ -42,24 +42,24 @@ if exist "%VS_R82_INCLUDE%\VSVulkan4.h" set VS_R82_INC_ARG=/I"%VS_R82_INCLUDE%"
 set VS_INCLUDE_CPU=%VS_INCLUDE%
 if defined VDLSSG_GPU (
   set VS_INCLUDE=%VS_R82_INCLUDE%
-  call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp dlssg_gpu.cpp dlssg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
+  call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_sr_bridge.cpp ngx_resident.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp dlssg_gpu.cpp dlssg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
   echo [build] vdlssg kernels
   "%CUDA_PATH%\bin\nvcc.exe" -Xcompiler /utf-8 -cubin -arch=sm_86 -o "%ROOT%..\bin\dlssg_kernels.cubin" dlssg_kernels.cu || goto build_failed
   set VS_INCLUDE=%VS_INCLUDE_CPU%
 ) else (
   echo [build] vdlssg GPU path skipped: needs VS_R82_INCLUDE with VSVulkan4.h, and CUDA_PATH
-  call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp" || goto build_failed
+  call :build_one vdlssg FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_sr_bridge.cpp ngx_resident.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp" || goto build_failed
 )
 if defined VDLSSG_GPU (
   rem XeSS-FG runs through the same NGX frame generator and therefore the same bridge; the two
   rem plugins share the kernels, so the cubin built above serves both. The 4.3 headers have to come
   rem first here as well (the block above restored the configured include path).
   set VS_INCLUDE=%VS_R82_INCLUDE%
-  call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp dlssg_gpu.cpp dlssg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
+  call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_sr_bridge.cpp ngx_resident.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp vsgpu_cu.cpp dlssg_gpu.cpp dlssg_gpu_filter.cpp" "%CUDA_PATH%\include" "" "/DFG_RESIDENT_BUILD" || goto build_failed
   set VS_INCLUDE=%VS_INCLUDE_CPU%
 ) else (
   echo [build] vxessfg GPU path skipped: needs VS_R82_INCLUDE with VSVulkan4.h, and CUDA_PATH
-  call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp" || goto build_failed
+  call :build_one vxessfg FG_PLUGIN_VXESSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_sr_bridge.cpp ngx_resident.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp" || goto build_failed
 )
 rem vvfg has two builds. With the 4.3 headers and CUDA present it is built with FG_GPU_RESIDENT: the
 rem plugin then exports an ffGPUOutput node for GPU-resident clips and keeps the CPU path for the
@@ -104,7 +104,7 @@ rem helpers in ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_
 rem for the supersampling repro: same source, same plugin code, only without DLSS-G in the same
 rem process. Only the frame generator's default size and format are fixed, so a plain VapourSynth
 rem script can drive it (see test/sr_probe.py).
-call :build_one sront FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp vsgpu_cu.cpp" "%CUDA_PATH%\include" "%CUDA_PATH%\lib\x64" "/DFG_SR_ONLY" || goto build_failed
+call :build_one sront FG_PLUGIN_VDLSSG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp ngx_sr_bridge.cpp ngx_resident.cpp ngx_lease.cpp sr_session.cpp sr_ini.cpp d3d12_ctx.cpp d3d12_ctx_yuv.cpp d3d12_ctx_sr.cpp d3d12_ctx_shared.cpp d3d12_ctx_resident.cpp d3d12_shaders.cpp nvof_motion.cpp vector_field.cpp vsgpu_cu.cpp" "%CUDA_PATH%\include" "%CUDA_PATH%\lib\x64" "/DFG_SR_ONLY" || goto build_failed
 
 popd
 exit /b 0
