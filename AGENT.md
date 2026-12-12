@@ -276,6 +276,37 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 - 报告实验结果必须写明：宿主（自编译 mpv / 官方 mpv / python）、`Resident` 值、脚本名。
   只说"DLSS-G 崩了"没有意义，四条组合（CPU/互操作 × 两个宿主）是完全不同的东西。
 
+## 参数变更：重建会话，不拒绝（全局约定，2026-12-12）
+
+会话（`NgxSession` / `SrSession` / `VfgSession` / `Fsr4Session` / `AnrSession` …）都是进程级单例，
+形状与关键参数一经建立就固化。**当用户改了会改变会话形状的参数时，正确行为是拆掉旧会话、
+按新参数重建，而不是报错让用户重启进程。** 这条适用于插件、k7sfunc、测试脚本三处，任何
+"restart with a single X" / "only one ... per process is supported" 的报错都应该改成重建。
+
+**会触发重建的参数**（低频，一次 `Shutdown1` + `Init`，含引擎包 ini 重写）：
+
+- `preset`（DLSS-G 模型层级，proxy 装机时钉进 `dlssg_sm86.ini`）
+- `sr`（开/关、目标尺寸、顺序）、源尺寸/目标尺寸/像素布局
+- 引擎切换、`resident` 模式、`gpu=`（选卡）、`force8bit`
+- `rgb10Backbuffer` / 色彩格式（特征创建时烘焙进纹理格式）
+
+**不触发重建的参数**（逐帧传参或帧属性）：
+
+- `multi`、`scene_threshold`、`cadence_threshold`、`duplicate_threshold`
+- `mode`（VFG 模型档位）、`camera`、日志/统计开关
+
+**重建约定**：
+
+- 顺序固定为 `SrSession::release` → `NgxSession` 析构（feature → params → capabilities →
+  `ngxLeaseRelease` → `Gpu`）→ 新 `acquire`；反过来会先放掉补帧会话的 `Gpu`，SR 的输出纹理
+  会指向已释放资源。
+- 重建后必须重新读能力值（`multiFrameCountMax`、SR 的 `SuperSampling.Available`、色彩格式），
+  不能沿用旧实例的那份。
+- 重建期间 `ngx_lease` 的进程级租约保持不动：NGX runtime 本身 `Shutdown1 → Init` 在同一进程
+  不返回（`0xbad0000b`），所以租约只在"最后一个持有者释放"时才真正 Shutdown。
+- 同一进程里"滤镜销毁 → 播放器 loop 重建滤镜"是这条规则的真实场景，已在官方 mpv 下验证
+  （`docs/vs-fg-refactor-r82-test-2026-12-12.md` 第 6 节）。
+
 ## 开发用播放器（`dev\mpv`）
 
 `dev\mpv\` 是根下的一次性测试播放器：某个 mpv-playkit stage 的完整副本（`mpv.exe`、VapourSynth、

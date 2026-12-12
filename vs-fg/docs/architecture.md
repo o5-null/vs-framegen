@@ -94,6 +94,16 @@
 - `acquire`/`release`/`generate` 全部持 `g_lock`（VapourSynth 会多线程调 `getFrame`）。
 - `release(keep=true)` 只减引用计数，不销毁 GPU 资源；计数归零才真正 shutdown。
 - 单例的键是"设备 + 尺寸 + 引擎 + 关键参数"；不匹配时旧实例先 shutdown。
+- **换参数就重建，不拒绝**（2026-12-12 的约定）：键不匹配时宿主的正确动作是拆掉旧会话、
+  按新参数重新 `acquire`，而不是返回 "restart with a single preset" / "only one source size ...
+  per process is supported" 这类要求重启进程的 error。重建顺序固定：
+  `SrSession::release` → `NgxSession` 析构（feature → params → capabilities → `ngxLeaseRelease`
+  → `Gpu`）→ 重新 `acquire`；反过来会先放掉补帧会话的 `Gpu`，SR 输出纹理指向已释放资源。
+- 重建要重读的能力值（`multiFrameCountMax`、SR 的 `SuperSampling.Available`、色彩格式）
+  必须跟着新会话重新查询，不能沿用旧实例持有的那份。
+- 重建是一次 `Shutdown1` + `Init`（含引擎包 ini 重写），属于低频事件：`set` 滤镜、跳段、
+  换预设可以承受；逐帧参数（`multi`、`scene_threshold`、`cadence_threshold`、`duplicate_threshold`）
+  走帧属性，不触发重建。
 
 ### 3.3 NGX 的进程级租约
 

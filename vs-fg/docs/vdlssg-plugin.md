@@ -151,9 +151,14 @@ NGX 的 CUDA 内核链按设备绑定，同进程第二个设备会让每次 `Ev
   像素内抖动，`InJitterOffsetX/Y` 随之变化。
 - 与纹理桥互斥：`generateTextures` / `generateTexturesMulti`（宿主直接共享纹理的零拷贝通路）在
   `sr` 打开时报错，因为它的输入纹理尺寸与目标尺寸不同。走平面（`generate`）的通路不受影响。
-- 进程级单例：SR 会话与补帧会话一样按进程复用，源尺寸/目标尺寸/像素布局任一变化都会要求重启
-  进程（`SrSession::acquire` 报 "only one source size, target size and pixel layout per process is
-  supported"）。
+- 进程级单例：SR 会话与补帧会话一样按进程复用。**参数变了就重建，不拒绝**（2026-12-12 起的约定）：
+  源尺寸/目标尺寸/像素布局、`preset`、`sr` 开关任一变化时，宿主应当拆掉旧会话再按新参数
+  `acquire`，而不是报 "only one source size, target size and pixel layout per process is supported"
+  或 "the DLSS-G preset is fixed for the process (pinned X)" 要求重启进程。重建顺序固定为
+  `SrSession::release` → `NgxSession` 析构（feature → params → capabilities → `ngxLeaseRelease` → `Gpu`），
+  不能反过来，否则 SR 的输出纹理会跟补帧会话的 `Gpu` 一起释放。
+  重建的代价是一次 `Shutdown1` + `Init`（含引擎包 ini 重写），适合 set 滤镜 / 跳段 / 换预设这类
+  低频事件；逐帧参数（`multi`、`scene`、`cadence`、`duplicate`）不需要重建，按帧传参即可。
 - `sr` 依赖引擎包里的 SR 运行库：`<proxy_dir>\dlssg_sm86\runtime\nvngx_dlss.dll`。缺件时
   `SuperSampling.Available=0`，初始化直接失败并打印驱动/运行库提示（原因与实测见
   `docs\sr-capability-2026-11-30.md`）。

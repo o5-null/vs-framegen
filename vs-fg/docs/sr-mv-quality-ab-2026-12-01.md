@@ -14,7 +14,9 @@
 4. `FrameGen(multi=1, sr=1280x720, camera=0, mv=...)` 纯超分放大回 HR；
 5. 逐帧对 GT 算 PSNR/SSIM（skimage），跳过前 4 帧预热取均值。
 
-NgxSession/SrSession 进程级单例，`real`/`zero` 分进程跑（同进程切配置会建第二个 SR feature 失败）。场景三种：全局平移、局部运动（静态背景+移动方块）、大位移局部运动（含反符号对照）。
+NgxSession/SrSession 进程级单例，`real`/`zero` 当时分进程跑（同进程切配置会建第二个 SR feature 失败）。
+按 2026-12-12 的约定，同进程切配置应当重建 SR 会话而不是失败，见 `AGENT.md`「参数变更」；本表的分进程
+做法保留作原始测试记录。场景三种：全局平移、局部运动（静态背景+移动方块）、大位移局部运动（含反符号对照）。
 
 ## 结果
 
