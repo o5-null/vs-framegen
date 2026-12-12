@@ -105,11 +105,45 @@ dlssg_sm86.ini)`，代理日志对应进程 `preset_id:3, lite_effective:1`；`b
 library path couldn't be determined`，改用 venv 的 python 直接 `exec` 那个 `.vpy`、取 `out.get_frame(i)`
 循环即可（`vspipe` 只在源脚本读不进来时才需要）。
 
-## 超分 `sr` / `sr_order`
+## 超分 `sr` / `sr_order` / `sr_sharpness`
 
-`core.vdlssg.FrameGen(clip, multi=2, sr="1920x1080", sr_order=0, ...)`：先用 DLSS 超分把画面放大到
-`sr` 指定的尺寸，再走补帧。只有 `vdlssg`（引擎包 `dlss45`）带 SR 运行库，其它引擎包（`xessfg`、
-`vfg`、`fsr4`、`anr`）传 `sr` 会直接报错。实现见 `src/sr_session.{h,cpp}`。
+`core.vdlssg.FrameGen(clip, multi=2, sr="h:1080,w:1920", sr_order=0, sr_sharpness=0.3, ...)`：先用
+DLSS 超分把画面放大到 `sr` 指定的尺寸，再走补帧。只有 `vdlssg`（引擎包 `dlss45`）带 SR 运行库，
+其它引擎包（`xessfg`、`vfg`、`fsr4`、`anr`）传 `sr` 会直接报错。实现见 `src/sr_session.{h,cpp}`。
+
+### `sr` 的写法（2026-12-12 起：上限语义，自动缩放，不拉伸）
+
+| 写法 | 含义 |
+|---|---|
+| `"1080"` | 裸数字 = 目标高度：`h:1080`，宽度按源宽高比折算 |
+| `"h:1080"` / `"w:1920"` | 只限一个轴（上限），另一轴跟随源比例 |
+| `"h:1080,w:1920"` | 两轴都给上限：**先到达的那个轴停住**，另一轴跟随源比例——不拉伸 |
+| `"1920x1080"` / `"1920 1080"` | 两轴都给：仍按上限取 `min(w/width, h/height)`；等比源（16:9 源上的 1920x1080）就是该尺寸 |
+| `"2x"` / `"1.5x"` / `"2倍"` | 相对倍率（源宽高各乘，取偶） |
+| `"dlaa"` | **DLAA**：不放大，SR 在源尺寸上跑，只有 `sr_sharpness` 生效（`""` = 不超分） |
+
+- 目标不大于源时**不再报错**：`readSuperResolution` 把目标清成 0，该次调用就当纯补帧跑（k7 侧
+  `FRAMEGEN_SR_SIZE` 同样返回空串，插件拿到的是 `sr` 的原始写法或 `"dlaa"`）。这样切换片源后，
+  上一部片子存下的超分目标不会让整条链失败。
+- 周界为偶数（`_even` / C++ 侧 `& ~1u`）：奇数列会在 RGBS→YUV 4:2:0 的转换里被裁掉。
+- 目标尺寸同时成为节点输出尺寸（`vi.width/height`）；DLAA 不改变尺寸。
+- `sr_sharpness`：DLSS 自己的对比度自适应锐化（`NVSDK_NGX_D3D12_DLSS_Eval_Params::Feature.
+  InSharpness`，SDK 文档范围 -1..1，0 = 运行时默认——此前所有调用都是 0）。只在 `sr` 存在时可用：
+  有目标时叠加在超分结果上，无目标时就是 DLAA 的全部意义。`readSharpness()` 钳制而不是拒绝。
+
+### DLAA（`sr` 无目标）
+
+`multi>1, sr="dlaa"`：补帧照常（在源尺寸上），每个交付帧（含生成的帧）各过一次 SR（`srDlaa` →
+`SrSession::acquireDlaa`，会话按源尺寸建、目标是源尺寸）。`multi=1, sr="dlaa"`：只跑 SR+锐化，
+帧数和帧率不变。`sr` 留空只给锐化不算 DLAA（锐化只是 SR 评估里的一个字段，没有 SR 就没有地方
+用它），所以面板的 DLAA 选项下发 `dlaa only`，而不是 `sr=""`。实现上 DLAA 走 `upscaleFrame` 的
+"就地写"分支（`out == nullptr` 时直接把 SR 结果回写到交付帧），不分配目标帧；失败时返回空帧
+而不是交付未锐化的画面。
+
+### `multi` 可省略（2026-12-12）
+
+vdlssg 只给 `sr`、不给 `multi` 时按 `multi=1`（只超分）处理（`applySrOnlyDefault`）。面板/菜单开超分
+时只注入 `sr`，不再强制同时写 `multi=1`；显式 `multi=2` 仍按补帧处理。
 
 **它是同一个 D3D12 设备上的第二条会话，不是第二个设备**：补帧会话建好设备后立刻用
 `srPublishDevice()` 发布，SR 会话用 `Gpu::initShared()` 建在自己的命令队列上。这是硬要求——
@@ -118,18 +152,14 @@ NGX 的 CUDA 内核链按设备绑定，同进程第二个设备会让每次 `Ev
 因此 SR 存在时补帧排最前：`NgxSession::Impl::init` 在 `gpu` 就绪后才
 `SrSession::acquire`，拿不到共享设备就直接失败而不是退化成拷贝。
 
-- `sr` 只放大：目标小于源尺寸、或与源尺寸相等都在 `fg_create.cpp` 里被拒绝并给出具体文案；
+- `sr` 只放大：目标不大于源（任一轴 ≤ 源）时**自动跳过**、按纯补帧跑而不是报错；
   目标尺寸同时成为节点输出尺寸（`vi.width/height`）。
-- 两档顺序由 `sr_order` 选，默认 `0`：
+- 两档顺序由 `sr_order` 选，**默认 `1`（先补帧再超分）**：
 
   | `sr_order` | 做法 | 补帧分辨率 | 每源帧的 SR 次数 |
   |---|---|---|---|
-  | `0`（默认） | 每个源帧先 SR 到目标尺寸，再在目标尺寸上补帧 | 目标尺寸 | 1 |
-  | `1` | 在源尺寸上补帧，所有输出帧（含生成的帧）事后再统一 SR | 源尺寸 | 每输出帧 1 次 |
-
-  `0` 的补帧在目标分辨率上做，边缘与运动矢量都更精确，代价是 SR 的历史序列被补帧"插队"
-  （补出来的帧不参与 SR 的历史）；`1` 的 SR 历史是等间隔的真实时间序列，但补帧本身是在低分辨率上
-  完成的，放大后生成的帧会比源帧更糊。默认取 `0`。
+  | `0` | 每个源帧先 SR 到目标尺寸，再在目标尺寸上补帧 | 目标尺寸 | 1 |
+  | `1`（默认） | 在源尺寸上补帧，所有输出帧（含生成的帧）事后再统一 SR | 源尺寸 | 每输出帧 1 次 |
 - **两种尺寸必须分开传**：`Config::srWidth/srHeight` 是**目标**尺寸（`sr` 参数的解析结果），
   `Config::srSrcWidth/srSrcHeight` 是脚本送进来的**源**尺寸。`sr_order 0` 时会话把
   `width/height` 抬到目标，源尺寸只剩在后者里——`UploadColorImpl` 按源尺寸逐行读、

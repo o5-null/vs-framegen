@@ -165,6 +165,9 @@ struct SrSession::Impl {
   float jitterX = 0.0f;
   float jitterY = 0.0f;
 
+  // DLSS's own sharpening, handed to every evaluation. 0 leaves the runtime's default.
+  float sharpness = 0.0f;
+
   bool init(const fg::Config& config, std::string& error);
   void shutdown();
 
@@ -188,7 +191,8 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   width = config.width;
   height = config.height;
   // The frame generator hands the clip's own frames, so they arrive at the clip's size while the
-  // SR input texture is this session's `width` x `height`.
+  // SR input texture is this session's `width` x `height`. sr_order 0 puts the engine at the target,
+  // and srSrcWidth then names the clip size instead: the planes walked here are the clip's.
   srcWidth = config.srSrcWidth ? config.srSrcWidth : config.width;
   srcHeight = config.srSrcHeight ? config.srSrcHeight : config.height;
   outWidth = config.srWidth ? config.srWidth : config.width;
@@ -378,7 +382,7 @@ bool SrSession::Impl::evaluateUploaded(bool reset, GenerateResult& result, std::
   NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
   eval.Feature.pInColor = gpu->srInTexture();
   eval.Feature.pInOutput = gpu->srOutTexture();
-  eval.Feature.InSharpness = 0.0f;
+  eval.Feature.InSharpness = sharpness;
   eval.pInDepth = gpu->srDepthTexture();
   eval.pInMotionVectors = gpu->srMotionTexture();
   // Jitter only applies with a real camera: the recorded pattern is meaningless without a
@@ -478,6 +482,46 @@ SrSession* SrSession::acquire(const fg::Config& config, std::string& error) {
   }
   std::unique_ptr<SrSession> session(new SrSession());
   if (!session->impl_->init(config, error)) return nullptr;
+  session->impl_->sharpness = config.sharpness;
+  g_srSession = session.release();
+  g_srRefCount = 1;
+  return g_srSession;
+}
+
+// DLAA is the same feature at the input size: the texture family is the source's, and the only knob
+// left is sharpness. The caller's Config describes a shared pipeline, so it is copied and pinned to
+// the source before init (a plain acquire() with sr == the source would make out < width on the
+// sr_order 0 path, which init refuses).
+SrSession* SrSession::acquireDlaa(const fg::Config& config, float sharpness, std::string& error) {
+  fg::Config dlaa = config;
+  dlaa.srWidth = config.width;
+  dlaa.srHeight = config.height;
+  dlaa.srSrcWidth = config.width;
+  dlaa.srSrcHeight = config.height;
+  dlaa.srOrder = 1;
+  dlaa.sharpness = sharpness;
+  std::lock_guard<std::mutex> guard(g_srLock);
+  if (g_srSession) {
+    Impl& s = *g_srSession->impl_;
+    if (s.width == config.width && s.height == config.height && s.outWidth == config.width &&
+        s.outHeight == config.height && s.format.sameLayout(config.format)) {
+      s.camera = config.camera;
+      s.log = config.log;
+      s.sharpness = sharpness;
+      ++g_srRefCount;
+      return g_srSession;
+    }
+    if (g_srRefCount > 0) {
+      error = "vdlssg sr: only one source size, target size and pixel layout per process is "
+              "supported (restart with a single configuration)";
+      return nullptr;
+    }
+    delete g_srSession;
+    g_srSession = nullptr;
+  }
+  std::unique_ptr<SrSession> session(new SrSession());
+  if (!session->impl_->init(dlaa, error)) return nullptr;
+  session->impl_->sharpness = sharpness;
   g_srSession = session.release();
   g_srRefCount = 1;
   return g_srSession;

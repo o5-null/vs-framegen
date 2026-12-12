@@ -1,4 +1,4 @@
-﻿// frameGenCreate(): the vs.FrameGen() constructor.
+// frameGenCreate(): the vs.FrameGen() constructor.
 //
 // Everything here runs once per filter creation and never on the frame path: validating the clip,
 // resolving the engine package folder, parsing the parameters (each one either taken or refused
@@ -194,9 +194,43 @@ bool readMode(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config
   return true;
 }
 
-// sr: super resolution target size, "1920x1080" or "1920 1080". Empty disables it. The engine only
-// upscales, so a target smaller than the clip is an error rather than a silently ignored argument.
-bool parseSize(const std::string& text, uint32_t& width, uint32_t& height) {
+// sr: super resolution target. Accepted shapes, all producing an absolute WxH (0 = "not capped,
+// derive from the source aspect"):
+//   "1920x1080" / "1920 1080"      both axes
+//   "1080"                         a bare number is the target height
+//   "h:1080" / "w:1920" / "h:1080,w:1920"   a cap on one or both axes; never a stretch, the result
+//                                  stops at the first axis that reaches its cap
+//   "2x"                           a relative factor
+// No numbers at all is a caller error (parseSize returns false); "dlaa" is filtered out by the
+// caller before this runs, since it is the one word that legitimately has no size.
+const char* const BEI_UTF8 = "倍";
+
+// A relative factor: "2x", "1.5x", "2倍". Returns the scale, 0 when the text is not one.
+double parseFactor(const std::string& text) {
+  std::string lower;
+  for (char c : text) lower.push_back(char(std::tolower(static_cast<unsigned char>(c))));
+  const size_t mark = lower.find_first_of(std::string("x") + BEI_UTF8);
+  if (mark == std::string::npos) return 0.0;
+  const std::string digits = lower.substr(0, mark);
+  if (digits.empty() || digits.size() > 4) return 0.0;
+  char* endp = nullptr;
+  const double scale = std::strtod(digits.c_str(), &endp);
+  if (endp == digits.c_str() || *endp != '\0') return 0.0;
+  return (scale >= 1.0 && scale <= 16.0) ? scale : 0.0;
+}
+
+// sr: super resolution target. Everything accepted here is either an absolute size, a cap on one or
+// two axes (0 = "follow the source aspect"), or a relative factor (scaled against the source size).
+//   "1920x1080" / "1920 1080"      both axes
+//   "1080"                         a bare number is the target height
+//   "h:1080" / "w:1920" / "h:1080,w:1920"   a cap on one or both axes; never a stretch, the result
+//                                  stops at the first axis that reaches its cap
+//   "2x"                           a relative factor
+// No numbers at all is a caller error (parseSize returns false); "dlaa" is filtered out by the
+// caller before this runs, since it is the one word that legitimately has no size.
+bool parseSize(const std::string& text, uint32_t& width, uint32_t& height,
+               double& factor) {
+  factor = 0.0;
   long long values[2] = {0, 0};
   int found = 0;
   size_t i = 0;
@@ -206,53 +240,138 @@ bool parseSize(const std::string& text, uint32_t& width, uint32_t& height) {
     long long value = 0;
     while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
       value = value * 10 + (text[i] - '0');
-      if (value > 65535) return false;
       ++i;
     }
     values[found++] = value;
   }
-  if (found != 2 || values[0] <= 0 || values[1] <= 0) return false;
-  width = uint32_t(values[0]);
-  height = uint32_t(values[1]);
+  if (found == 2) {
+    if (values[0] <= 0 || values[1] <= 0 || values[0] > 65535 || values[1] > 65535) return false;
+    width = uint32_t(values[0]);
+    height = uint32_t(values[1]);
+    return true;
+  }
+  if (found != 1) return false;
+
+  std::string lower;
+  lower.reserve(text.size());
+  for (char c : text) lower.push_back(char(std::tolower(static_cast<unsigned char>(c))));
+
+  // A single number with a factor marker: a relative scale, resolved against the source size by the
+  // caller (which knows it). "1080p" / "4k" carry a suffix, not an 'x', and stay absolute caps.
+  const bool factorMarker =
+      lower.find('x') != std::string::npos || lower.find(BEI_UTF8) != std::string::npos;
+  if (factorMarker) {
+    factor = parseFactor(text);
+    return factor > 0.0;
+  }
+
+  const bool capWidth =
+      lower.find("w:") != std::string::npos || lower.find("width:") != std::string::npos ||
+      lower.find("width=") != std::string::npos;
+  const bool capHeight = lower.find("h:") != std::string::npos ||
+                         lower.find("height:") != std::string::npos ||
+                         lower.find("height=") != std::string::npos;
+  if (capWidth && capHeight) return false;  // two caps, one number: which axis is it?
+  if (values[0] <= 0 || values[0] > 65535) return false;
+  if (capWidth) {
+    width = uint32_t(values[0]);  // height 0 = derive from the source aspect
+    return true;
+  }
+  // capHeight or a bare number: both mean the target height.
+  height = uint32_t(values[0]);
   return true;
 }
 
 // Only vdlssg carries the DLSS super resolution runtime, so naming sr on another engine is an error
 // rather than a value that is silently ignored.
+//
+// Two shapes of `sr` reach the runtime:
+//  * no target (empty, "dlaa") -- DLAA: the runtime still runs, at the clip's own size, so only the
+//    sharpness knob does anything. An explicit `sr` is what asks for the pass; without one the
+//    filter is the plain frame generator and never upscales.
+//  * a target -- a size, optionally with a cap marker on one axis ("1080", "h:1080", "w:1920",
+//    "h:1080,w:1920", "1920x1080"). A bare number means the target *height* on the short side at a
+//    fixed width, scaled proportionally. A capped axis never stretches: the result stops at the
+//    first axis that reaches its cap, the other one follows the source aspect ratio. A target that
+//    does not exceed the source is not an error: SR has nothing to do, so the pass is dropped and
+//    the filter runs as the frame generator alone (the "auto" contract).
 bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int width, int height,
                          int multi, Config& config, std::string& error) {
   int err = 0;
   const char* srArg = vsapi->mapGetData(in, "sr", 0, &err);
   uint32_t outWidth = 0;
   uint32_t outHeight = 0;
-  if (err == 0 && srArg && *srArg) {
+  const bool srGiven = err == 0 && srArg && *srArg;
+  // "dlaa" is a word, not a size: it is the one legitimate no-target spelling, so it is recognised
+  // before the size parser runs (that parser rejects anything without digits).
+  bool dlaa = false;
+  if (srGiven) {
+    std::string text(srArg);
+    for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
+    dlaa = text == "dlaa";
+  }
+  if (srGiven) {
     if (engine != Engine::Dlss) {
       error = std::string("sr needs the DLSS super resolution runtime, which only vdlssg carries; "
                           "this plugin is ") + engineName(engine);
       return false;
     }
-    if (!parseSize(srArg, outWidth, outHeight)) {
-      error = std::string("sr must be a target size such as \"1920x1080\", got \"") + srArg + "\"";
+    double factor = 0.0;
+    if (!dlaa && !parseSize(srArg, outWidth, outHeight, factor)) {
+      error = std::string("sr must be a target such as \"1080\", \"h:1080\", \"w:1920\", "
+                          "\"h:1080,w:1920\", \"1920x1080\" or \"2x\" (empty/\"dlaa\" = no upscale), "
+                          "got \"") + srArg + "\"";
       return false;
     }
-    // Upscaling only: DLSS SR refuses to shrink, and one meaning for both order modes keeps them
-    // interchangeable.
-    if (outWidth < uint32_t(width) || outHeight < uint32_t(height)) {
-      error = "sr target " + std::to_string(outWidth) + "x" + std::to_string(outHeight) +
-              " is smaller than the clip's " + std::to_string(width) + "x" + std::to_string(height) +
-              "; super resolution only upscales";
+    // A cap on one axis leaves the other at 0: it follows the source aspect ratio (a "w:1920" on a
+    // 16:9 source becomes 1920x1080, a "1080" the same). Nothing here stretches.
+    const uint32_t srcW = uint32_t(width);
+    const uint32_t srcH = uint32_t(height);
+    if (factor > 0.0) {
+      // "2x": both axes scale, rounded to even so the RGBS -> YUV 4:2:0 conversion keeps them.
+      outWidth = (uint32_t)(double(srcW) * factor + 0.5) & ~1u;
+      outHeight = (uint32_t)(double(srcH) * factor + 0.5) & ~1u;
+    } else if (outWidth != 0 && outHeight != 0) {
+      // Both axes given: they are caps, not a size. The axis that reaches its cap first stops the
+      // scale, the other one follows the source aspect ratio -- never a stretch.
+      const double scaleX = double(outWidth) / double(srcW);
+      const double scaleY = double(outHeight) / double(srcH);
+      if (scaleX != scaleY) {
+        if (scaleX < scaleY) {
+          outHeight = (uint32_t)(double(srcH) * scaleX + 0.5) & ~1u;
+        } else {
+          outWidth = (uint32_t)(double(srcW) * scaleY + 0.5) & ~1u;
+        }
+      }
+    }
+    if (outWidth != 0 && outHeight == 0) {
+      outHeight = (uint32_t)((uint64_t(outWidth) * srcH + srcW / 2) / srcW) & ~1u;
+    } else if (outHeight != 0 && outWidth == 0) {
+      outWidth = (uint32_t)((uint64_t(outHeight) * srcW + srcH / 2) / srcH) & ~1u;
+    }
+    // No target at all and not the DLAA word: the text names no size, which is a caller error.
+    if (outWidth == 0 && outHeight == 0 && !dlaa) {
+      error = std::string("sr target \"") + srArg +
+              "\" names no size; use \"1080\", \"h:1080\", \"w:1920\", \"h:1080,w:1920\", "
+              "\"1920x1080\", \"2x\" or \"dlaa\"";
       return false;
     }
-    if (outWidth == uint32_t(width) && outHeight == uint32_t(height)) {
-      error = "sr target equals the clip size (" + std::to_string(width) + "x" +
-              std::to_string(height) + "), so there is nothing to upscale; drop sr";
-      return false;
+    if (!dlaa) {
+      // Auto: a capped axis stops at the first axis that reaches its cap, and an uncapped one
+      // follows the source aspect ratio -- never a stretch. A target that does not outgrow the
+      // source has nothing to upscale, so the pass is dropped rather than rejected: a stored menu
+      // value that went stale when the clip changed size must not fail the whole chain.
+      if ((outWidth != 0 && outWidth <= uint32_t(width)) ||
+          (outHeight != 0 && outHeight <= uint32_t(height))) {
+        outWidth = 0;
+        outHeight = 0;
+      }
     }
   }
 
   err = 0;
   const int64_t order = vsapi->mapGetInt(in, "sr_order", 0, &err);
-  if (err == 0 && !outWidth) {
+  if (err == 0 && !srGiven) {
     error = "sr_order only applies together with sr";
     return false;
   }
@@ -275,9 +394,39 @@ bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int
   config.srSrcWidth = uint32_t(width);
   config.srSrcHeight = uint32_t(height);
   // With multi=1 nothing is interpolated, so the upscale is the whole job and the order has no
-  // meaning: 0 is kept because that is the mode whose session machinery this path reuses.
-  config.srOrder = err == 0 ? int(order) : 0;
+  // meaning: 0 is kept because that is the mode whose session machinery this path reuses. Otherwise
+  // the default is 1: interpolate at the source size, upscale every delivered frame on the way out.
+  config.srOrder = err == 0 ? int(order) : (multi == 1 ? 0 : 1);
   return true;
+}
+
+// Sharpness: DLSS SR's own contrast-adaptive sharpening, run inside the SR evaluation. 0 is the
+// runtime's default and what every caller before this passed; the SDK documents -1..1. Only vdlssg
+// carries an SR session, so naming it elsewhere is an error rather than a silently ignored value.
+// It is meaningful without a target too: that is the DLAA case, where sharpness is the only thing
+// the pass does.
+bool readSharpness(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+                   std::string& error) {
+  int err = 0;
+  const double value = vsapi->mapGetFloat(in, "sr_sharpness", 0, &err);
+  if (err != 0) return true;
+  if (engine != Engine::Dlss) {
+    error = std::string("sr_sharpness only applies to vdlssg (DLSS SR); this plugin is ") +
+            engineName(engine);
+    return false;
+  }
+  // Clamped, not rejected: the runtime is the authority on what the number means, and a value
+  // outside the documented band only makes the picture silly, it does not break anything.
+  config.sharpness = float(value < -1.0 ? -1.0 : (value > 1.0 ? 1.0 : value));
+  return true;
+}
+
+// True when the caller named `sr` at all, with or without a target. An explicit sr is what asks for
+// the SR pass; DLAA is the case where it names no target, and then only sharpness does anything.
+bool srRequested(const VSAPI* vsapi, const VSMap* in) {
+  int err = 0;
+  const char* srArg = vsapi->mapGetData(in, "sr", 0, &err);
+  return err == 0 && srArg && *srArg;
 }
 
 // Applies the multi bound for this engine. Reports the error text when the value does not fit.
@@ -298,7 +447,8 @@ bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& mult
   }
   if (value == 1) {
     // Upscale only. The frame generator is never asked to interpolate, so the engine's own limit
-    // does not apply; what does is that there is an upscale to do.
+    // does not apply; DLAA (sr with no target) is valid here too: sharpening a frame is still
+    // something to do.
     int srErr = 0;
     const char* srArg = vsapi->mapGetData(in, "sr", 0, &srErr);
     if (srErr != 0 || !srArg || !*srArg) {
@@ -325,6 +475,19 @@ bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& mult
   return true;
 }
 
+// multi is optional for vdlssg: a call that names `sr` and no `multi` is the upscale-only case
+// (multi=1), which is exactly what the menu does when it switches SR on and leaves the multiplier
+// alone -- and what the old "multi=1 needs sr" gate made impossible. An absent multi keeps its
+// historical default (2) for every other engine and for a call without sr.
+void applySrOnlyDefault(const VSAPI* vsapi, const VSMap* in, Engine engine, int& multi) {
+  if (engine != Engine::Dlss || multi != 2) return;
+  int err = 0;
+  vsapi->mapGetInt(in, "multi", 0, &err);
+  if (err == 0) return;  // the caller said 2 explicitly
+  const char* srArg = vsapi->mapGetData(in, "sr", 0, &err);
+  if (err == 0 && srArg && *srArg) multi = 1;
+}
+
 }  // namespace
 
 // 构造函数失败的兜底见文件末尾的 frameGenCreate 包装：真正的实现放在这里，便于整体包 try。
@@ -349,6 +512,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       return;
     }
+    applySrOnlyDefault(vsapi, in, engine, multi);
   }
 
   err = 0;
@@ -392,7 +556,8 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   data->format = format;
   data->multi = multi;
   // multi=1 (super resolution only) leaves the frame count alone: one output frame per source
-  // frame, no group and no rate change. Every other value is a group of multi frames.
+  // frame, no group and no rate change -- including DLAA, where the SR pass does not even change
+  // the size. Every other value is a group of multi frames.
   data->vi.numFrames = vi->numFrames >= 0 ? vi->numFrames * data->multi : vi->numFrames;
   data->numFrames = vi->numFrames;
   // The same length of video now covers multi times as many frames, so the rate is the source's
@@ -473,6 +638,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     std::string error;
     if (!readPreset(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
+        !readSharpness(vsapi, in, engine, config, error) ||
         !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -534,6 +700,10 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   data->srWidth = config.srWidth;
   data->srHeight = config.srHeight;
   data->srOrder = config.srOrder;
+  // DLAA is the SR pass at the source size: an explicit sr with no surviving target. The node keeps
+  // the clip's geometry, and sr_order 0 keeps its meaning (the engine already runs at that size).
+  data->srDlaa = config.srWidth == 0 && srRequested(vsapi, in);
+  data->srSharpness = config.sharpness;
   data->srConfig = config;
   if (config.srWidth) {
     data->vi.width = int(config.srWidth);

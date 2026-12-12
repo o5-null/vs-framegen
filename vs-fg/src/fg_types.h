@@ -224,8 +224,13 @@ struct Config {
   // Where SR sits relative to interpolation:
   //   0 = SR first: one upscale per source frame, then the interpolated frames are generated at
   //       the output size (an interpolated frame never costs a second SR pass)
-  //   1 = FG first: every output frame, source and interpolated alike, is upscaled afterwards
-  int srOrder = 0;
+  //   1 = FG first (the default): interpolation runs at the source size and every delivered frame,
+  //       interpolated ones included, is upscaled on the way out
+  int srOrder = 1;
+  // DLSS sharpness (0 = the runtime's own default, which is what has always been passed; positive
+  // sharpens, negative softens; the SDK documents -1..1). Carried into InSharpness of every SR
+  // evaluation, which is the only place it can be applied.
+  float sharpness = 0.0f;
   // GPU-resident path: the engine's colour and output textures are R10G10B10A2 instead of RGBA16F,
   // which is what the shared mid-buffers hold (4 bytes per pixel, 10 bits per channel). Set by
   // fg_create when the device path will run; the CPU path keeps the float default. A process runs

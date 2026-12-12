@@ -53,6 +53,10 @@ class SrSession {
   // rather than silently reallocating the first clip's textures.
  public:
   static SrSession* acquire(const fg::Config& config, std::string& error);
+  // A session for DLAA: the same DLSS pass run at the input size, where the sharpness knob (not an
+  // upscale) is what the call is for. Keyed like acquire() and refused if a different target or
+  // sharpness is already up, because the process runs one SR feature at a time.
+  static SrSession* acquireDlaa(const fg::Config& config, float sharpness, std::string& error);
   static void release(SrSession* session);
 
   // One frame, entirely on the GPU: `src` and `mv` are already in the session's colour and motion

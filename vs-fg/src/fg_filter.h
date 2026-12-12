@@ -108,6 +108,12 @@ struct FilterData {
   int srWidth = 0;
   int srHeight = 0;
   int srOrder = 0;
+  // DLAA: the SR pass runs at the clip's own size, so there is no srWidth and the node keeps its
+  // geometry; sr_sharpness is the only thing the pass does. Set from fg::Config::srWidth == 0 with
+  // an explicit sr argument.
+  bool srDlaa = false;
+  // DLSS sharpness handed to every SR evaluation (fg::Config::sharpness).
+  float srSharpness = 0.0f;
   // Everything SrSession::acquire needs, so the upscale pass can find the same session the engine
   // path uses. Only srWidth/srHeight differ from the frame generator's config.
   fg::Config srConfig;

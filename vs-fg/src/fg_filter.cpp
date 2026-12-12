@@ -119,14 +119,19 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
   // size or layout changes, so this costs a lock and a compare per frame.
   std::string error;
   auto config = data->srConfig;
-  auto* session = SrSession::acquire(config, error);
+  auto* session = data->srDlaa ? SrSession::acquireDlaa(config, data->srSharpness, error)
+                               : SrSession::acquire(config, error);
   if (!session) {
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
-  VSFrame* out = vsapi->newVideoFrame(vsapi->getVideoFrameFormat(src), data->srWidth,
-                                      data->srHeight, propSrc, core);
-  if (!out) {
+  // DLAA has no target: the output keeps the picture's size, so only an sr_order 1 pass (or a DLAA
+  // node) allocates a frame of its own; sr_order 0 delivers clip-sized frames either way.
+  const bool rescale = data->srWidth != 0;
+  VSFrame* out = rescale ? vsapi->newVideoFrame(vsapi->getVideoFrameFormat(src), data->srWidth,
+                                                data->srHeight, propSrc, core)
+                         : nullptr;
+  if (rescale && !out) {
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the upscaled frame");
     return nullptr;
   }
@@ -135,8 +140,9 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
   for (int plane = 0; plane < 3; ++plane) {
     view.data[plane] = vsapi->getReadPtr(src, plane);
     view.stride[plane] = vsapi->getStride(src, plane);
-    sink.data[plane] = vsapi->getWritePtr(out, plane);
-    sink.stride[plane] = vsapi->getStride(out, plane);
+    // DLAA writes in place: the SR result is copied straight back over the picture being delivered.
+    sink.data[plane] = out ? vsapi->getWritePtr(out, plane) : const_cast<uint8_t*>(view.data[plane]);
+    sink.stride[plane] = out ? vsapi->getStride(out, plane) : view.stride[plane];
   }
   // One stream id for both orders, so a seek resets them together and sr_order 1 does not blend the
   // previous shot into the first frame after the seek.
@@ -151,10 +157,15 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
   if (ok) ok = session->readback(sink, data->streamId, format, result, error);
   SrSession::release(session);
   if (!ok) {
-    vsapi->freeFrame(out);
+    // A DLAA pass writes into the caller's frame: with nothing to hand back, the picture is
+    // dropped rather than delivered without the sharpening it asked for.
+    if (out) vsapi->freeFrame(out);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
+  // DLAA leaves the picture where it already is (see the sink above); there is no frame of its own
+  // to describe.
+  if (!out) return const_cast<VSFrame*>(src);
   fg::Timeline timeline = data->timeline;
   timeline.slot = slot;
   fg::applyTimelineProps(vsapi, out, propSrc, timeline);
@@ -179,6 +190,16 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       // The picture being upscaled is the source frame itself, so its own field is the history
       // DLSS SR asks for. One frame, one field: no pair and no look-ahead.
       vsapi->requestFrameFilter(srcA, data->mvNode, frameCtx);
+    }
+    // DLAA sharpens every delivered frame, interpolated or not: the sr_order 1 branch below walks
+    // one pair for its fields, and the upscale-only branch is always slot 0.
+    if (data->srWidth && data->srOrder == 1 && !upscaleOnly) {
+      const int mvOff = kFeedAhead ? 1 : 0;
+      vsapi->requestFrameFilter(srcA + mvOff, data->mvNode ? data->mvNode : data->node, frameCtx);
+      if (srcA + 1 + mvOff < data->numFrames) {
+        vsapi->requestFrameFilter(srcA + 1 + mvOff,
+                                  data->mvNode ? data->mvNode : data->node, frameCtx);
+      }
     }
     if (slot != 0 && srcA + 1 < data->numFrames) {
       vsapi->requestFrameFilter(srcA + 1, data->node, frameCtx);
@@ -573,10 +594,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return held;
   }
 
-  // With sr_order 1 the pair was interpolated at the clip's own size, so the generated frame still
-  // has to be upscaled. Slot 0 and every hold are scaled by the filter itself, which is what makes the
-  // node legal at a single size. sr_order 0 needs nothing here: the engine already ran at the target.
-  if (data->srWidth && data->srOrder == 1) {
+  // SR side pass: an explicit `sr` with no target is DLAA, and `sr_order 1` upscales every output
+  // frame after interpolation. Both run the SR session on the frame being delivered; only the first
+  // changes the size (and marks itself), the second copies across to a target-sized frame. sr_order 0
+  // needs nothing here: its engine already ran at the target.
+  if (data->srDlaa || (data->srWidth && data->srOrder == 1)) {
     // The field has to describe the picture being upscaled. Without kFeedAhead the picture is the
     // pair's own interpolation, between a and b, so a's field is its backward history. With kFeedAhead
     // it is the interpolation between b and c, and only b's field says where that picture came from.
