@@ -54,6 +54,21 @@ bool framePropInt(const VSAPI* vsapi, const VSFrame* frame, const char* key, int
 void applyTimelineProps(const VSAPI* vsapi, VSFrame* frame, const VSFrame* src,
                         const Timeline& timeline) {
   VSMap* props = vsapi->getFramePropertiesRW(frame);
+  /* 2026-12-12：输出帧从空白属性表起步，色彩元数据不会自己跟过来。逐帧源帧的颜色键显式
+     复制，帧生成插出来的画面才能和源一起被 VO 当成同一个 HDR/SDR 信号；mpv 的
+     vf_vapoursynth 靠 _Transfer/_Primaries 判断源是 PQ/HLG 并把它写进 GPU 帧，缺了这些
+     键 HDR 直通（target-colorspace-hint）就在滤镜后面断掉。只复制源里确实存在的键。 */
+  static const char* const kColorKeys[] = {
+      "_Matrix",        "_ColorSpace",   "_Primaries", "_ColorPrimaries",
+      "_Transfer",      "_TransferCharacteristics", "_Range", "_ColorRange",
+      "_ChromaLocation", "_DolbyVision",
+  };
+  const VSMap* srcProps = vsapi->getFramePropertiesRO(src);
+  for (const char* key : kColorKeys) {
+    int err = 0;
+    const int64_t v = vsapi->mapGetInt(srcProps, key, 0, &err);
+    if (err == 0) vsapi->mapSetInt(props, key, v, maReplace);
+  }
   if (timeline.fpsNum > 0 && timeline.fpsDen > 0) {
     // One output frame lasts fpsDen/fpsNum seconds; the rate itself lives in the node's VSVideoInfo.
     vsapi->mapSetInt(props, "_DurationNum", timeline.fpsDen, maReplace);

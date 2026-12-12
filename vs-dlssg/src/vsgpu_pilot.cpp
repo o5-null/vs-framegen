@@ -35,10 +35,14 @@ namespace {
 enum class Mode { Copy, ToRgb, FromRgb, Interp, Scene, Cadence };
 
 // 一个平面的导入结果：基址 + 本平面在导出块里的偏移与行跨度。
+// memoryId 记录这次导入的键，供 planeRelease 归还；0 表示已归还（或还没导入）。
 struct PlaneRef {
   CUdeviceptr base = 0;
-  size_t offset = 0;
+  size_t offset = 0;      // 恒为 0：base 已经是平面首字节（见 planeRef）
   int pitch = 0;
+  uint64_t memoryId = 0;  // 归还用的键三件套之一
+  uint64_t importOffset = 0;  // 键里的平面偏移（VS 的 e.offset）
+  uint64_t importSize = 0;    // 键里的平面字节数（VS 的 e.size）
 };
 
 struct Data {
@@ -107,6 +111,34 @@ bool cudaDeviceFor(Data& d, VkPhysicalDevice phys, CUdevice& out, std::string& e
   return false;
 }
 
+/* 失败回滚：把 initCuda 已经拿到的 CUDA 对象按逆序还回去。
+ * 2026-12-11 修：原来任何一步失败都直接 return，primaryCtxRetain 的引用计数留在那儿，
+ * 每次重建 VS core 都会多钉一份上下文——显存账目随 seek 次数虚高。 */
+static void undoInitCuda(Data& d, CUdevice dev, bool ctxRetained) {
+  if (d.measure) {
+    d.cu.memFree(d.measure);
+    d.measure = 0;
+  }
+  if (d.kernels.module) d.kernels.unload(d.cu);
+  if (d.outSem) {
+    d.cu.destroyExternalSemaphore(d.outSem);
+    d.outSem = nullptr;
+  }
+  if (d.timeline) {
+    d.vk->freeGPUTimeline(d.timeline);
+    d.timeline = nullptr;
+  }
+  if (d.stream) {
+    d.cu.streamDestroy(d.stream);
+    d.stream = nullptr;
+  }
+  if (ctxRetained) {
+    d.cu.ctxSetCurrent(nullptr);
+    d.cu.primaryCtxRelease(dev);
+    d.ctx = nullptr;
+  }
+}
+
 bool initCuda(Data& d, std::string& error) {
   if (!d.cu.load()) {
     error = "nvcuda.dll not loadable";
@@ -128,23 +160,28 @@ bool initCuda(Data& d, std::string& error) {
     error = "cuDevicePrimaryCtxRetain failed";
     return false;
   }
+  // 从这里开始每一步失败都要回滚（上下文引用已经拿到）。
   if (d.cu.ctxSetCurrent(d.ctx) != CUDA_SUCCESS) {
     error = "cuCtxSetCurrent failed";
+    undoInitCuda(d, dev, true);
     return false;
   }
   if (d.cu.streamCreate(&d.stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
     error = "cuStreamCreate failed";
+    undoInitCuda(d, dev, true);
     return false;
   }
   d.timeline = d.vk->createGPUTimeline(d.core, msg, sizeof msg);
   if (!d.timeline) {
     error = msg[0] ? msg : "createGPUTimeline failed";
+    undoInitCuda(d, dev, true);
     return false;
   }
   VSVulkanExportedSemaphore exp{};
   if (d.vk->exportGPUSemaphore(d.core, d.vk->getGPUTimelineSemaphore(d.timeline), &exp, msg,
                                sizeof msg)) {
     error = msg[0] ? msg : "exportGPUSemaphore(timeline) failed";
+    undoInitCuda(d, dev, true);
     return false;
   }
   CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC hd{};
@@ -155,20 +192,25 @@ bool initCuda(Data& d, std::string& error) {
   CloseHandle(reinterpret_cast<HANDLE>(exp.handle));
   if (rc != CUDA_SUCCESS) {
     error = std::string("import timeline semaphore: ") + d.cu.err(rc);
+    undoInitCuda(d, dev, true);
     return false;
   }
   if (d.mode != Mode::Copy) {
-    if (!d.kernels.load(d.cu, vsgpu::moduleDirectory(g_self) + L"\\vsgpu_kernels.cubin", error))
+    if (!d.kernels.load(d.cu, vsgpu::moduleDirectory(g_self) + L"\\vsgpu_kernels.cubin", error)) {
+      undoInitCuda(d, dev, true);
       return false;
+    }
   }
   if (d.mode == Mode::Scene || d.mode == Mode::Cadence) {
     // The cubin's scene_measure is optional for the other modes; these two cannot run without it.
     if (!d.kernels.sceneMeasure) {
       error = "cubin carries no scene_measure kernel (rebuild vsgpu_kernels.cubin)";
+      undoInitCuda(d, dev, true);
       return false;
     }
     if (d.cu.memAlloc(&d.measure, sizeof(VfgGpuMeasure)) != CUDA_SUCCESS) {
       error = "cuMemAlloc(measure) failed";
+      undoInitCuda(d, dev, true);
       return false;
     }
   }
@@ -176,15 +218,84 @@ bool initCuda(Data& d, std::string& error) {
   return true;
 }
 
-/* 导入一个导出的平面，并按平面高度反推行跨度（导出尺寸即本平面大小）。 */
+/* 导入一个导出的平面，并按平面高度反推行跨度（导出尺寸即本平面大小）。
+ * 映射基址已按 e.offset 落定（见 vsgpu_cu.cpp 的 bd.offset = e.offset），所以 out.base 就是
+ * 平面首字节，out.offset 恒为 0 —— 调用点若再加一次 offset 会多跳一段。
+ * 导入本身由 planeRelease 在核/拷贝提交之后归还，这里只取地址。 */
 bool planeRef(Data& d, const VSVulkanExportedMemory& e, int planeHeight, PlaneRef& out,
               std::string& error) {
   vsgpu::PlaneImport pi{};
-  if (!d.imports.get(d.cu, e, pi, error)) return false;
-  out.base = pi.ptr;
-  out.offset = e.offset;
+  const bool trace = std::getenv("VSGPU_IMPORT_TRACE") != nullptr;
+  if (trace)
+    std::fprintf(stderr, "[vsgpu] planeRef enter memId=%llu off=%llu size=%llu\n",
+                 (unsigned long long)e.memoryId, (unsigned long long)e.offset,
+                 (unsigned long long)e.size);
+  if (!d.imports.get(d.cu, e, pi, error)) {
+    if (trace)
+      std::fprintf(stderr, "[vsgpu] planeRef get FAILED: %s\n", error.c_str());
+    return false;
+  }
+  if (trace)
+    std::fprintf(stderr, "[vsgpu] planeRef get ok ptr=%llx\n", (unsigned long long)pi.ptr);
+  /* 映射从分配起点开始（见 vsgpu_cu.cpp 的 bd.offset=0 注释），平面偏移在这里加一次。
+     out.offset 必须保持 0：调用点普遍用 base + offset，这里再写回 e.offset 会算两次。 */
+  out.base = pi.ptr + static_cast<CUdeviceptr>(e.offset);
+  out.offset = 0;
+  out.memoryId = e.memoryId;
+  out.importOffset = e.offset;
+  out.importSize = e.size;
   out.pitch = planeHeight > 0 ? static_cast<int>(e.size / planeHeight) : 0;
   return true;
+}
+
+/* 归还 planeRef 那一刀的导入。
+ * 保守策略：先排空这条流（核与拷贝都排在 d.stream 上），再拆映射 —— 这样才能保证
+ * cuMemFree 时没有在飞访问。每刀一次主机同步，换来"导入表恒为空、显存随刀归还"。
+ * 顺序与 destroyStage 一致：sync → release。
+ * 2026-12-11 实测：这里把导入拆得太勤，同一块内存一帧内反复 import/export，
+ * 第 4 帧就撞上 cuImportExternalMemory: CUDA_ERROR_OPERATING_SYSTEM（驱动对同一
+ * 共享分配的重复导入有配额）。所以改成按帧释放 —— 见 frameReleaseAll。 */
+void planeRelease(Data& d, PlaneRef& p) {
+  if (!p.memoryId) return;
+  if (d.cu.streamSynchronize && d.stream) d.cu.streamSynchronize(d.stream);
+  d.imports.releaseOne(d.cu, p.memoryId, p.importOffset, p.importSize);
+  p.memoryId = 0;
+}
+
+/* 一帧的所有平面导入一起归还：一帧一次同步、一帧一次拆。
+ * 把 release 粒度从「每刀」放宽到「每帧」，既保住「断开式归还」，又不至于把
+ * 同一块共享分配在一帧里反复导入导出（那样驱动会拒）。 */
+/* 指针版：refs 指向调用点真正的 PlaneRef，归还后把 memoryId 清零（副本版做不到）。 */
+void frameReleaseAllRef(Data& d, PlaneRef** refs, int count) {
+  bool any = false;
+  for (int i = 0; i < count; i++)
+    if (refs[i] && refs[i]->memoryId) any = true;
+  if (!any) return;
+  if (d.cu.streamSynchronize && d.stream) d.cu.streamSynchronize(d.stream);
+  for (int i = 0; i < count; i++) {
+    if (!refs[i] || !refs[i]->memoryId) continue;
+    const uint64_t id = refs[i]->memoryId;
+    const uint64_t off = refs[i]->importOffset;
+    const uint64_t sz = refs[i]->importSize;
+    refs[i]->memoryId = 0;
+    d.imports.releaseOne(d.cu, id, off, sz);
+  }
+}
+
+void frameReleaseAll(Data& d, PlaneRef* refs, int count) {
+  bool any = false;
+  for (int i = 0; i < count; i++)
+    if (refs[i].memoryId) any = true;
+  if (!any) return;
+  if (d.cu.streamSynchronize && d.stream) d.cu.streamSynchronize(d.stream);
+  for (int i = 0; i < count; i++) {
+    // 只拆真句柄：releaseOne 自己解引用 map 条目，空 id 会走到 releaseEntry(空) →
+    // cuMemFree(0) / cuDestroyExternalMemory(nullptr)，驱动直接报 INVALID_VALUE，
+    // 后续 releaseEntry 里 pi = PlaneImport{} 又把条目清掉，map 里出现 null 键。
+    if (!refs[i].memoryId) continue;
+    d.imports.releaseOne(d.cu, refs[i].memoryId, refs[i].importOffset, refs[i].importSize);
+    refs[i].memoryId = 0;
+  }
 }
 
 /* 等输入帧的每个平面就绪（VS 用时间线信号量发布 readyValue）。 */
@@ -225,42 +336,59 @@ bool publishOutput(Data& d, VSFrame* out, int planes, std::string& error) {
   return true;
 }
 
-/* 逐平面拷贝（Copy 模式）。 */
+/* 逐平面拷贝（Copy 模式）。
+ * 导入在循环里只取地址，循环结束后由 frameReleaseAll 一次性归还（见 planeRelease 的注释：
+ * 同一共享分配在一帧内反复 import 会被驱动拒）。
+ *
+ * 2026-12-11：不要在这里 `newGPUVideoFrame(..., in, ...)` 之后长期持有 out 帧再拷贝 ——
+ * 那块内存是 VS 池里给别人切出来的（导出时 offset 466944 这类），我们每帧整帧 import 一次
+ * 就会把驱动对「进程内同时存在的共享分配导入」的配额吃光，第 20 多帧起
+ * cuImportExternalMemory 直接 CUDA_ERROR_OPERATING_SYSTEM。拷贝本身必须走一次导入、
+ * 立即归还（见下面 release）。 */
 bool copyPlanes(Data& d, const VSFrame* in, VSFrame* out, std::string& error) {
   const VSVideoInfo& vi = d.vi;
   char msg[512] = {};
+  PlaneRef all[6]{};
+  int used = 0;
+  auto release = [&](int count) { frameReleaseAll(d, all, count); };
   for (int p = 0; p < vi.format.numPlanes; p++) {
     VSVulkanExportedMemory ein{}, eout{};
     if (d.vk->exportGPUPlane(in, p, &ein, msg, sizeof msg)) {
       error = msg[0] ? msg : "exportGPUPlane(input) failed";
+      release(used);
       return false;
     }
     if (d.vk->exportGPUPlane(out, p, &eout, msg, sizeof msg)) {
-      CloseHandle(reinterpret_cast<HANDLE>(ein.handle));
       error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      release(used);
       return false;
     }
     const int h = p == 0 ? vi.height : (vi.height + 1) / 2;
-    PlaneRef pin{}, pout{};
+    PlaneRef& pin = all[used];
+    PlaneRef& pout = all[used + 1];
+    used += 2;
     const bool ok = planeRef(d, ein, h, pin, error) && planeRef(d, eout, h, pout, error);
-    CloseHandle(reinterpret_cast<HANDLE>(ein.handle));
-    CloseHandle(reinterpret_cast<HANDLE>(eout.handle));
-    if (!ok) return false;
+    if (!ok) {
+      release(used);
+      return false;
+    }
 
     CUDA_MEMCPY2D cp{};
     cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.srcDevice = pin.base + static_cast<CUdeviceptr>(ein.offset);
+    cp.srcDevice = pin.base;
     cp.srcPitch = pin.pitch;
     cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.dstDevice = pout.base + static_cast<CUdeviceptr>(eout.offset);
+    cp.dstDevice = pout.base;
     cp.dstPitch = pout.pitch;
     cp.WidthInBytes = pin.pitch < pout.pitch ? pin.pitch : pout.pitch;
     cp.Height = static_cast<size_t>(h);
     if (d.cu.memcpy2DAsync(&cp, d.stream) != CUDA_SUCCESS) {
       error = std::string("cuMemcpy2DAsync: ") + d.cu.err(CUDA_ERROR_UNKNOWN);
+      release(used);
       return false;
     }
   }
+  release(used);
   return true;
 }
 
@@ -297,10 +425,15 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
   }
 
   PlaneRef pin[3]{}, pout[3]{};
+  auto releaseAll = [&] {
+    PlaneRef* all[6] = {&pin[0], &pin[1], &pin[2], &pout[0], &pout[1], &pout[2]};
+    frameReleaseAllRef(d, all, 6);
+  };
   for (int p = 0; p < 3; p++) {
     VSVulkanExportedMemory e{};
     if (d.vk->exportGPUPlane(in, p, &e, msg, sizeof msg)) {
       error = msg[0] ? msg : "exportGPUPlane(input) failed";
+      releaseAll();
       return false;
     }
     if (std::getenv("VSGPU_DEBUG"))
@@ -311,15 +444,19 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
                       ? svi.height
                       : (p == 0 ? svi.height : (svi.height + (1 << d.subY) - 1) >> d.subY);
     const bool ok = planeRef(d, e, h, pin[p], error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    if (!ok) {
+      releaseAll();
+      return false;
+    }
   }
   for (int p = 0; p < 3; p++) {
     VSVulkanExportedMemory e{};
     if (d.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {
       error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      releaseAll();
       return false;
     }
+
     if (std::getenv("VSGPU_DEBUG"))
       fprintf(stderr, "[vsgpu] out p%d off=%llu size=%llu mem=%llu pitch=%llu\n", p,
               (unsigned long long)e.offset, (unsigned long long)e.size,
@@ -328,8 +465,10 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
                       ? ovi.height
                       : (p == 0 ? ovi.height : (ovi.height + (1 << d.subY) - 1) >> d.subY);
     const bool ok = planeRef(d, e, h, pout[p], error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
+    if (!ok) {
+      releaseAll();
+      return false;
+    }
   }
 
   // 8 bit 容器之外都按 16 bit 容器存放，实际数值范围是 2^bits-1；浮点平面是 0..1。
@@ -354,11 +493,7 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
   const unsigned gy = (static_cast<unsigned>(h) + by - 1) / by;
 
   int rc = 0;
-  // 平面上可能带偏移，核里直接用平面首地址。
-  for (int p = 0; p < 3; p++) {
-    if (pin[p].offset) pin[p].base += static_cast<CUdeviceptr>(pin[p].offset);
-    if (pout[p].offset) pout[p].base += static_cast<CUdeviceptr>(pout[p].offset);
-  }
+  // 平面基址已经是本平面首字节（planeRef 的 out.offset 恒为 0），核里直接用。
   if (d.mode == Mode::ToRgb) {
     const bool limited = true;
     const float yOff = limited ? 16.0f : 0.0f;
@@ -400,8 +535,11 @@ bool launchConvert(Data& d, const VSFrame* in, VSFrame* out, std::string& error)
   }
   if (rc != 0) {
     error = std::string("cuLaunchKernel: ") + d.cu.err(static_cast<CUresult>(rc));
+    releaseAll();
     return false;
   }
+  // 保守释放：核排在 d.stream 上，先排空这条流再拆导入。
+  releaseAll();
   return true;
 }
 
@@ -415,17 +553,20 @@ bool toSessionSlot(Data& d, const VSFrame* f, int slot, std::string& error) {
   }
   char msg[512] = {};
   PlaneRef pin[3]{};
+  auto releaseAll = [&] { frameReleaseAll(d, pin, 3); };
   for (int p = 0; p < 3; p++) {
     VSVulkanExportedMemory e{};
     if (d.vk->exportGPUPlane(f, p, &e, msg, sizeof msg)) {
       error = msg[0] ? msg : "exportGPUPlane(input) failed";
+      releaseAll();
       return false;
     }
     const int h = p == 0 ? svi.height : (svi.height + (1 << d.subY) - 1) >> d.subY;
     const bool ok = planeRef(d, e, h, pin[p], error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
-    pin[p].base += static_cast<CUdeviceptr>(pin[p].offset);
+    if (!ok) {
+      releaseAll();
+      return false;
+    }
   }
 
   float kr = 0.2126f, kb = 0.0722f;
@@ -462,12 +603,15 @@ bool toSessionSlot(Data& d, const VSFrame* f, int slot, std::string& error) {
                                         d.stream, args, nullptr);
   if (rc != CUDA_SUCCESS) {
     error = std::string("cuLaunchKernel(yuv_to_rgba): ") + d.cu.err(rc);
+    releaseAll();
     return false;
   }
   if (d.cu.streamSynchronize(d.stream) != CUDA_SUCCESS) {
+    releaseAll();
     error = "cuStreamSynchronize failed";
     return false;
   }
+  releaseAll();
   return true;
 }
 
@@ -480,17 +624,20 @@ bool fromSessionSlot(Data& d, VSFrame* out, int slot, std::string& error) {
   }
   char msg[512] = {};
   PlaneRef pout[3]{};
+  auto releaseAll = [&] { frameReleaseAll(d, pout, 3); };
   for (int p = 0; p < 3; p++) {
     VSVulkanExportedMemory e{};
     if (d.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {
       error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      releaseAll();
       return false;
     }
     const int h = p == 0 ? ovi.height : (ovi.height + (1 << d.subY) - 1) >> d.subY;
     const bool ok = planeRef(d, e, h, pout[p], error);
-    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
-    if (!ok) return false;
-    pout[p].base += static_cast<CUdeviceptr>(pout[p].offset);
+    if (!ok) {
+      releaseAll();
+      return false;
+    }
   }
 
   float kr = 0.2126f, kb = 0.0722f;
@@ -515,8 +662,10 @@ bool fromSessionSlot(Data& d, VSFrame* out, int slot, std::string& error) {
                                         d.stream, args, nullptr);
   if (rc != CUDA_SUCCESS) {
     error = std::string("cuLaunchKernel(rgba_to_yuv): ") + d.cu.err(rc);
+    releaseAll();
     return false;
   }
+  releaseAll();
   return true;
 }
 
@@ -527,6 +676,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   (void)core;
 
   if (activationReason == arInitial) {
+    if (std::getenv("VSGPU_FREE_TRACE"))
+      std::fprintf(stderr, "[vsgpucopy] arInitial n=%d instance=%p\n", n, instanceData);
     vsapi->requestFrameFilter(n, d->src, frameCtx);
     return nullptr;
   }
@@ -542,6 +693,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   }
 
   char msg[512] = {};
+  if (std::getenv("VSGPU_FREE_TRACE"))
+    std::fprintf(stderr, "[vsgpucopy] arAllFramesReady n=%d src=%p\n", n, (void *)d->src);
   const VSFrame* in = d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
   if (!in) {
     vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter failed", frameCtx);
@@ -660,15 +813,22 @@ bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeig
     return false;
   }
   if (d.vk->exportGPUPlane(b, 0, &eb, msg, sizeof msg)) {
-    CloseHandle(reinterpret_cast<HANDLE>(ea.handle));
+    CloseHandle(reinterpret_cast<HANDLE>(ea.handle));  // planeRef 没拿到，句柄仍归我们
     error = msg[0] ? msg : "exportGPUPlane(b) failed";
     return false;
   }
   PlaneRef pa{}, pb{};
   const bool ok = planeRef(d, ea, h, pa, error) && planeRef(d, eb, h, pb, error);
-  CloseHandle(reinterpret_cast<HANDLE>(ea.handle));
-  CloseHandle(reinterpret_cast<HANDLE>(eb.handle));
-  if (!ok) return false;
+  if (!ok) {
+    PlaneRef* both[2] = {&pa, &pb};
+    frameReleaseAllRef(d, both, 2);
+    return false;
+  }
+  // 保守释放：测量做完（流已排空）后归还两帧的导入。
+  auto releaseBoth = [&] {
+    PlaneRef* both[2] = {&pa, &pb};
+    frameReleaseAllRef(d, both, 2);
+  };
 
   // 亮度归一化口径与 fg_scene.cpp 一致：full 用峰值，limited 用 16~235 这段。
   int err = 0;
@@ -678,10 +838,12 @@ bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeig
 
   if (d.cu.memsetD8Async(d.measure, 0, sizeof(VfgGpuMeasure), d.stream) != CUDA_SUCCESS) {
     error = "cuMemsetD8Async(measure) failed";
+    releaseBoth();
     return false;
   }
-  const unsigned char* ya = reinterpret_cast<const unsigned char*>(pa.base + pa.offset);
-  const unsigned char* yb = reinterpret_cast<const unsigned char*>(pb.base + pb.offset);
+  // 平面基址已是本平面首字节（planeRef 恒置 offset=0）。
+  const unsigned char* ya = reinterpret_cast<const unsigned char*>(pa.base);
+  const unsigned char* yb = reinterpret_cast<const unsigned char*>(pb.base);
   int yaPitch = pa.pitch, ybPitch = pb.pitch;
   int wi = w, hi = h, bytesv = vi.format.bytesPerSample, stepv = step;
   float lumaOffset = quant.lumaOffset, lumaScale = quant.lumaScale;
@@ -695,6 +857,7 @@ bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeig
                                         d.stream, args, nullptr);
   if (rc != CUDA_SUCCESS) {
     error = std::string("cuLaunchKernel(scene_measure): ") + d.cu.err(rc);
+    releaseBoth();
     return false;
   }
   VfgGpuMeasure host{};
@@ -709,12 +872,15 @@ bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeig
   cp.Height = 1;
   if (d.cu.memcpy2DAsync(&cp, d.stream) != CUDA_SUCCESS) {
     error = "cuMemcpy2DAsync(measure) failed";
+    releaseBoth();
     return false;
   }
   if (d.cu.streamSynchronize(d.stream) != CUDA_SUCCESS) {
     error = "cuStreamSynchronize(measure) failed";
+    releaseBoth();
     return false;
   }
+  releaseBoth();
 
   // 与 vfg_gpu.cpp 的 host 归约逐句一致。
   const int sampleCount = (cols - 1) * (rows - 1);
@@ -935,9 +1101,16 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
 }
 
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
+  if (std::getenv("VSGPU_FREE_TRACE")) std::fprintf(stderr, "[vsgpucopy] freeFilter instance=%p\n", instanceData);
+
   (void)core;
   auto* d = static_cast<Data*>(instanceData);
   if (d->cu.lib) {
+    if (std::getenv("VSGPU_IMPORT_TRACE"))
+      std::fprintf(stderr, "[vsgpu] freeFilter: live imports=%zu bytes=%.1f MiB\n",
+                   d->imports.map.size(), double(d->imports.totalBytes()) / 1048576.0);
+    // 保守顺序：cuMemFree 要求映射上没有在飞访问，先把这条流排空，再拆导入/信号量。
+    if (d->stream) d->cu.streamSynchronize(d->stream);
     d->imports.clear(d->cu);
     d->sems.clear(d->cu);
     if (d->outSem) d->cu.destroyExternalSemaphore(d->outSem);
@@ -1118,6 +1291,7 @@ void VS_CC createCommon(const VSMap* in, VSMap* out, Mode mode, VSCore* core,
       (mode == Mode::Scene || mode == Mode::Cadence) ? fmUnordered : fmParallel;
   VSNode* outNode = vsapi->createVideoFilterEx2(name, &d->vi, get, freeFilter, filterMode,
                                                 ffGPUOutput, deps, 1, d, core);
+
   if (!outNode) {
     vsapi->freeNode(node);
     delete d;

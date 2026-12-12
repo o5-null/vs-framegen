@@ -488,7 +488,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return held;
   }
 
-  if (decision.duplicate) {
+  // kFeedAhead 的引擎（ANR）不能在这里 hold：它每压进一帧才给出“此前两帧之间”的插值，跳过一个组
+  // 会让引擎历史与请求的 pair 永久错位——一拍二的动画里两者交替出现，于是每一对都触发 reset，
+  // 永远走不到 primed，整段等于不插帧（work/anr_ontwos.py 实测 0 帧插值）。把重复帧照常喂进去，
+  // 引擎自己插出来的就是同一张画面，代价只是一次无意义的 evaluate。
+  if (decision.duplicate && !kFeedAhead) {
     // Two frames a code value or two apart everywhere: an interpolated frame would be the same
     // picture, so skip the runtime and copy. Cheap way to serve 24fps holds in 60/120fps output.
     // Marker for the timeline: an instant on its own axis, so the view can tell a held duplicate
