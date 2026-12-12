@@ -107,7 +107,7 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg` 2-8（单 context），`vxessfg` 2，`vfsr4` 2 |
+| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg` 2-8（单 context），`vxessfg` 2-4，`vfsr4` 2 |
 | `mv` | 无 | 外部运动矢量 clip（两平面，浮点），不给则由插件自己估 |
 | `scene_threshold` | 0.12 | 切镜检测阈值：两帧梯度方向直方图（HOG）距离，超过就不生成中间帧、整对 hold。与亮度无关，闪光/曝光跳变不会误判 |
 | `duplicate_threshold` | 0.005 | 重复帧检测：两帧块内亮度最大差低于它就复制前一帧、跳过引擎。luma 归一化到 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
@@ -118,6 +118,9 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 | `log` | 0 | 1 时每帧在 stderr 打计时与槽位 |
 | `force8bit` | 0 | 1 时把输出压回 8 bit |
 | `preset` | 无 | 仅 `vdlssg`：`a` 或 `c`；不给就沿用引擎包里的值（出厂是 `a`） |
+| `sr` | 无 | 仅 `vdlssg`：超分上限，`1080`（= `h:1080`）/ `w:1920` / `h:1080,w:1920` / `1920x1080` / `2x` / `dlaa`（不放大、只锐化）；按源比例缩放不拉伸，目标不大于源时自动跳过；`multi=1` 即只超分不插帧 |
+| `sr_order` | 1 | 仅 `vdlssg`：`1`（默认）先补帧再超分——插帧在源尺寸做、交付帧逐张放大；`0` 先超分再补帧——补帧在目标尺寸做（零拷贝，边缘/运动矢量更准，但 SR 历史被插出的帧打断）；`multi=1` 时不能给 |
+| `sr_sharpness` | 0 | 仅 `vdlssg`：DLSS 对比度自适应锐化，`-1..1` 钳制、`0` 不注入；`sr=dlaa` 时单这一项也生效 |
 
 直接调用示例：
 
@@ -153,7 +156,7 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | 插件 | 引擎 | 倍率 | 依赖 |
 |---|---|---|---|
 | `core.vdlssg.FrameGen` | DLSS-G | 2-6× | RTX 20/30 系（sm86 解锁）；6× 需要本仓库 `dlss45` 包 |
-| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2× | 无硬件锁定，走同一套代理；插件上限 3×，本机 sm86 实测 3× 致命错误，预设固定 2× |
+| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2-4× | 无硬件锁定，走同一套代理；上限 4×（`MaxGeneratedFrames=3`）；sm86 上旧的 3×/4× `0xe0d55001` 已由新桥修复 |
 | `core.vvfg.FrameGen` | VFG（NVIDIA Video Frame Generation） | 2-8× | NVIDIA Video Effects 运行库（不随本仓库源码分发） |
 | `core.vfsr4.FrameGen` | FSR4（AMD FidelityFX Frame Generation） | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库源码分发） |
 | `core.vanr.FrameGen` | ANR（Apex Neural Rendering，D3D12） | 2-6× | 引擎包 `anr\` 随 release 附件提供；上游无 LICENSE/NOTICE，再分发自行确认授权 |
