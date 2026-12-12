@@ -30,7 +30,7 @@ a = p.parse_args()
 W, H, STEP = a.width, a.height, a.step
 BAR_W = 40
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", "vanr.dll"))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-fg", "bin", "vanr.dll"))
 
 frames_dir = os.path.join(ROOT, "测试数据", "results", "anr_geom_frames")
 src = core.imwri.Read(os.path.join(frames_dir, "bar_%05d.png"))

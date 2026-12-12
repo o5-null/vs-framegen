@@ -3,7 +3,7 @@ import time
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 W, H = 1920, 1080
 
 for color, tag in (([16, 128, 128], "black"), ([235, 128, 128], "white")):

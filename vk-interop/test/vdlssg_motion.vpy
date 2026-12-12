@@ -1,6 +1,6 @@
 import vapoursynth as vs
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg_r82.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vdlssg_r82.dll")
 
 # 每帧亮度递增，模拟持续运动，让 DLSS-G 真正插帧
 parts = []

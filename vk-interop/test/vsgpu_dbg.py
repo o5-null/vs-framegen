@@ -1,7 +1,7 @@
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 W, H = 64, 32
 steps = [(16, 128, 128), (235, 130, 128)]
 blocks = [core.std.BlankClip(width=W, height=H, format=vs.YUV420P8, color=[y, u, v]) for y, u, v in steps]

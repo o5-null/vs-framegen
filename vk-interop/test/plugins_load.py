@@ -9,7 +9,7 @@ import sys
 
 import vapoursynth as vs
 
-BIN = "E:/code/dlssg-vfi/vs-dlssg/bin"
+BIN = "E:/code/dlssg-vfi/vs-fg/bin"
 NAMES = ["vdlssg", "vxessfg", "vvfg", "vfsr4", "vanr", "vanrvk"]
 # vvfg_cpu is the same namespace as vvfg, so it cannot load in the same process; its check is a
 # separate run (test/plugins_load_cpu.py).

@@ -3,7 +3,7 @@
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 print("Scene available:", hasattr(core.vsgpucopy, "Scene"))
 
 

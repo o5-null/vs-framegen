@@ -16,8 +16,8 @@ from lib.util import require
 
 pytestmark = [pytest.mark.vs, pytest.mark.gpu]
 
-PLUGIN = paths.repo_root() / "vs-dlssg" / "bin" / "vdlssg.dll"
-ENGINE = paths.repo_root() / "vs-dlssg" / "bin" / "dlss45"
+PLUGIN = paths.repo_root() / "vs-fg" / "bin" / "vdlssg.dll"
+ENGINE = paths.repo_root() / "vs-fg" / "bin" / "dlss45"
 
 # 5 帧 24fps 的 RGBS 片源；帧数是判断 multi 的依据
 SOURCE = """

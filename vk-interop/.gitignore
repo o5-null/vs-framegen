@@ -12,7 +12,7 @@
 /prefix/
 /vs-build82/
 /playkit-vs82/
-/vs-dlssg-build/
+/vs-fg-build/
 /build-*/
 
 # ---- è¿è¡Œç»“æœä¸é‡‡æ · ----
@@ -96,5 +96,5 @@ __pycache__/
 Thumbs.db
 desktop.ini
 
-# ÔËĞĞÆÚ´íÎó×ª´¢
+# ï¿½ï¿½ï¿½ï¿½ï¿½Ú´ï¿½ï¿½ï¿½×ªï¿½ï¿½
 /test/*_err.txt

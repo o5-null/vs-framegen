@@ -8,20 +8,20 @@
   路径全部由脚本自身位置推导（脚本搬到哪就用哪，不再依赖写死的 work/vk-interop）。
   工具链：
     mpv / vsxexport / ffmpeg  → MSYS2 CLANG64（C:\msys64），经由 env.sh
-    engines（vdlssg 等）        → MSVC vcvars64 + NGX SDK + CUDA（vs-dlssg\src\build.bat）
+    engines（vdlssg 等）        → MSVC vcvars64 + NGX SDK + CUDA（vs-fg\src\build.bat）
   构建都是长任务，输出实时打到控制台，同时存一份到 logs\。
 
 .PARAMETER Target
   mpv        重建 mpv-src\build-interop（meson+ninja）
   vsxexport  重建 vs-plugin\vsxexport.dll
-  engines    重建 vs-dlssg\bin 下的 vdlssg / vvfg / vxessfg / vfsr4 / vanr
+  engines    重建 vs-fg\bin 下的 vdlssg / vvfg / vxessfg / vfsr4 / vanr
   ffmpeg     重建 prefix\ 下的 FFmpeg（PR #24316）
   vs         重建 vs-build82（带 GPU 驻留补丁的 VapourSynth R82）
   all        mpv + vsxexport + engines（日常最常用）
   list       只列目标与工具链状态，不构建
 
 .PARAMETER Clean
-  构建前先删掉对应构建目录（mpv → build-interop，engines → vs-dlssg\obj）。
+  构建前先删掉对应构建目录（mpv → build-interop，engines → vs-fg\obj）。
 
 .PARAMETER NoSync
   不做产物同步，只编译。
@@ -56,7 +56,7 @@ $Clang   = 'C:\msys64\clang64\bin\clang.exe'
 $Vcvars  = 'C:\software\msvc\VC\Auxiliary\Build\vcvars64.bat'
 $RepoRoot = Split-Path -Parent $Root
 $NgxSdk  = Join-Path $RepoRoot 'ngxsdk'
-$EngSrc  = Join-Path $RepoRoot 'vs-dlssg'   # 引擎源码不在 vk-interop 内
+$EngSrc  = Join-Path $RepoRoot 'vs-fg'   # 引擎源码不在 vk-interop 内
 $VsSrc   = Join-Path $Root 'vs-src'
 $VsBuild = Join-Path $Root 'vs-build82'
 $VsPrefix = Join-Path $Root 'prefix-vs82'
@@ -153,13 +153,13 @@ $SyncFiles = @{
         @{ Src = 'vs-plugin\vsxexport.dll'; Dst = 'Lib\site-packages\vapoursynth\plugins\vsxexport.dll' }
     )
     engines    = @(
-        @{ Src = 'vs-dlssg\bin\vdlssg.dll';        Dst = 'vs-plugins\vdlssg.dll' }
-        @{ Src = 'vs-dlssg\bin\vvfg.dll';          Dst = 'vs-plugins\vvfg.dll' }
-        @{ Src = 'vs-dlssg\bin\vxessfg.dll';       Dst = 'vs-plugins\vxessfg.dll' }
-        @{ Src = 'vs-dlssg\bin\vfsr4.dll';         Dst = 'vs-plugins\vfsr4.dll' }
-        @{ Src = 'vs-dlssg\bin\dlssg_kernels.cubin'; Dst = 'vs-plugins\dlssg_kernels.cubin' }
-        @{ Src = 'vs-dlssg\bin\vsgpu_kernels.cubin'; Dst = 'vs-plugins\vsgpu_kernels.cubin' }
-        @{ Src = 'vs-dlssg\bin\vsgpucopy.dll';     Dst = 'vs-plugins\vsgpucopy.dll' }
+        @{ Src = 'vs-fg\bin\vdlssg.dll';        Dst = 'vs-plugins\vdlssg.dll' }
+        @{ Src = 'vs-fg\bin\vvfg.dll';          Dst = 'vs-plugins\vvfg.dll' }
+        @{ Src = 'vs-fg\bin\vxessfg.dll';       Dst = 'vs-plugins\vxessfg.dll' }
+        @{ Src = 'vs-fg\bin\vfsr4.dll';         Dst = 'vs-plugins\vfsr4.dll' }
+        @{ Src = 'vs-fg\bin\dlssg_kernels.cubin'; Dst = 'vs-plugins\dlssg_kernels.cubin' }
+        @{ Src = 'vs-fg\bin\vsgpu_kernels.cubin'; Dst = 'vs-plugins\vsgpu_kernels.cubin' }
+        @{ Src = 'vs-fg\bin\vsgpucopy.dll';     Dst = 'vs-plugins\vsgpucopy.dll' }
     )
     ffmpeg     = @(
         @{ Src = 'prefix\bin\avcodec-63.dll';   Dst = '' }
@@ -186,15 +186,15 @@ $SyncFiles = @{
 
 # 引擎子目录（模型/运行时包）：整目录镜像
 $SyncDirs = @(
-    @{ Src = 'vs-dlssg\bin\dlss45';  Dst = 'vs-plugins\dlss45' }
-    @{ Src = 'vs-dlssg\bin\vfg';     Dst = 'vs-plugins\vfg' }
-    @{ Src = 'vs-dlssg\bin\xessfg';  Dst = 'vs-plugins\xessfg' }
-    @{ Src = 'vs-dlssg\bin\fsr4';    Dst = 'vs-plugins\fsr4' }
+    @{ Src = 'vs-fg\bin\dlss45';  Dst = 'vs-plugins\dlss45' }
+    @{ Src = 'vs-fg\bin\vfg';     Dst = 'vs-plugins\vfg' }
+    @{ Src = 'vs-fg\bin\xessfg';  Dst = 'vs-plugins\xessfg' }
+    @{ Src = 'vs-fg\bin\fsr4';    Dst = 'vs-plugins\fsr4' }
 )
 
 function Resolve-Asset([string]$Rel) {
     # 产物既有 vk-interop 内的（mpv-src / vs-plugin / prefix / vs-build82），
-    # 也有仓库根下的（vs-dlssg）；按顺序找第一个存在的。
+    # 也有仓库根下的（vs-fg）；按顺序找第一个存在的。
     foreach ($base in @($Root, $RepoRoot)) {
         $p = Join-Path $base $Rel
         if (Test-Path $p) { return $p }
@@ -250,7 +250,7 @@ function Test-Toolchain {
         @{ Name = 'NGX SDK';           Path = $NgxSdk;  Ok = (Test-Path (Join-Path $NgxSdk 'include\nvsdk_ngx.h')) }
         @{ Name = 'mpv 源码';          Path = (Join-Path $Root 'mpv-src\meson.build'); Ok = (Test-Path (Join-Path $Root 'mpv-src\meson.build')) }
         @{ Name = 'vsxexport 源码';    Path = (Join-Path $Root 'vs-plugin\vsxexport.c'); Ok = (Test-Path (Join-Path $Root 'vs-plugin\vsxexport.c')) }
-        @{ Name = 'vs-dlssg build.bat'; Path = (Join-Path $EngSrc 'src\build.bat'); Ok = (Test-Path (Join-Path $EngSrc 'src\build.bat')) }
+        @{ Name = 'vs-fg build.bat'; Path = (Join-Path $EngSrc 'src\build.bat'); Ok = (Test-Path (Join-Path $EngSrc 'src\build.bat')) }
         @{ Name = '测试包 dev/';       Path = $Pack;    Ok = (Test-Path $Pack) }
     )
     foreach ($r in $rows) {

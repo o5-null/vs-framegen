@@ -2,8 +2,8 @@
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg.dll")
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vdlssg.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 
 
 def ramp(vertical):

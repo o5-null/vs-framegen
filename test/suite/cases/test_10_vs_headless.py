@@ -58,7 +58,7 @@ def test_props_json(case):
 
 
 def test_vdlssg_plugin_loads(case):
-    dll = paths.repo_root() / "vs-dlssg" / "bin" / "vdlssg.dll"
+    dll = paths.repo_root() / "vs-fg" / "bin" / "vdlssg.dll"
     require(dll.exists(), f"没有 {dll}，先构建插件")
 
     body = f"""

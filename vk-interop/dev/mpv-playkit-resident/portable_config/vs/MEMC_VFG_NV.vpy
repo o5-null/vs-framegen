@@ -46,6 +46,11 @@ DebugColors = None
 #   vf set @VVFG:vapoursynth="~~/vs/MEMC_VFG_NV.vpy":user-data="scene=0.12;duplicate=0.005;gpu=0"
 # 优先级：字面量 < 环境变量（VVFG_*）< user_data；解析/插件定位/上行报告都在 k7f.FRAMEGEN_VPY 里
 
+# 色彩标识：在链最前面（CPU 帧、属性可写）把 primaries/transfer/matrix/range
+# 钉到每一帧上，GPU 链与 vsxexport 导出会一路带到 VO；否则 VO 按 SDR 猜，
+# 插帧开了画面却发灰/像没插。
+video_in = k7f.color_carrier(video_in)
+
 clip = core.std.GPUUpload(video_in) if Resident else video_in
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
 clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__) if Resident else clip

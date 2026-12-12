@@ -12,7 +12,7 @@
 | Vulkan API 调用 / 结构体字段 / 扩展名 | `../vkspec.txt`（1.4.370 全文） | 字段与扩展名一律以规范为准；`VkPhysicalDeviceVulkan12Features` 等特性必须显式启用；`pNext` 链顺序有意义 |
 | Vulkan 文档、注释、变更条目 | `vulkan-docs/styleguide.adoc` + `vulkan-docs/writing.adoc`、`naming.adoc`、`markup.adoc`、`vuid.adoc` | 术语首字母大小写、代码格式（`monospace`）、VUID 写法、扩展命名规则 |
 | CUDA Driver / Runtime API | `../cuda-driver-api.txt`、`../cuda-runtime-api.txt`；interop 章节 = **External Resource Interoperability** | 句柄类型枚举、导入/映射的尺寸与 offset 语义、`cuMemcpy2D` 的 pitch 单位是字节 |
-| CUDA / C++ 代码（vs-dlssg 插件、.cu） | `nvidia-cuda/.clang-format`（NVIDIA cuda-samples 官方格式配置） | 4 空格、禁 tab、120 列、`BreakBeforeBraces: Custom`、指针右对齐、include 分组排序 |
+| CUDA / C++ 代码（vs-fg 插件、.cu） | `nvidia-cuda/.clang-format`（NVIDIA cuda-samples 官方格式配置） | 4 空格、禁 tab、120 列、`BreakBeforeBraces: Custom`、指针右对齐、include 分组排序 |
 | C++ 语言级写法（RAII、所有权、接口） | `cpp-core-guidelines.html`（isocpp 官方单页） | 仅作语言层参考；与项目既有风格冲突时以项目为准 |
 
 ## 二、检索方式（不要整份通读）

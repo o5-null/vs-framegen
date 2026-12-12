@@ -1,8 +1,8 @@
-这是一个dlss帧生成尝试迁移到视频的项目仓库（vs-framegen；本地目录名是 vs-dlssg，两者指同一个仓库）
+这是一个dlss帧生成尝试迁移到视频的项目仓库（vs-framegen；本地目录名是 vs-fg，两者指同一个仓库）
 .\测试数据 是用来测试实际生成速度和质量的
 .\参考插件 不应该进行更改，只是用于参考
 .\bench 是八引擎帧生成基准（脚本 + 结果快照），原始数据在 .\测试数据\engines
-源码以 .\vs-dlssg\src 为准（五个引擎、六个发布 DLL，ANR 有 D3D12/Vulkan 两个后端；build.bat 一次编七个，多出的 sront.dll 只做 SR 对照）；.\archive 与 .\ref 只读
+源码以 .\vs-fg\src 为准（五个引擎、六个发布 DLL，ANR 有 D3D12/Vulkan 两个后端；build.bat 一次编七个，多出的 sront.dll 只做 SR 对照）；.\archive 与 .\ref 只读
 .\dev 是本地开发用播放器（一次性 mpv 副本，不进 git，见「开发用播放器」）
 构建产物、引擎包、SDK、第三方装包与媒体素材不进 git（见 .gitignore）；提交前跑 git status 确认没有大文件
 
@@ -72,7 +72,7 @@ git grep -n -E "预设 (补帧|超分|时序|叠加)"
 
 A log line exists to answer one question a reader actually has. If a line cannot change a
 decision, a diagnosis or a measurement, do not emit it. Scope: every log line this workspace
-emits: the C++ plugins (`vs-dlssg\src`, `vsaji\src`), the playkit filter
+emits: the C++ plugins (`vs-fg\src`, `vsaji\src`), the playkit filter
 (`mpv-src\video\filter`), k7sfunc Python, and all bench / test / tool scripts.
 
 No global logging spec existed before this section. The earlier rules were local: the playkit
@@ -139,9 +139,9 @@ convert a line when you touch it, never copy its style.
 - stderr is the default sink and the only sink for `error:`.
 - High-frequency diagnostics go through `fglog::debug_stream()`; `VDLSSG_LOG_FILE=<path>` redirects
   them to a 1 MiB buffered file so the render thread does not block on a pipe
-  (`vs-dlssg\src\fg_debug_log.h`).
+  (`vs-fg\src\fg_debug_log.h`).
 - Span/stage timing for thread timelines goes to `vtrace` (`VDLSSG_TRACE`, JSONL over the named
-  pipe `\\.\pipe\mpv_threadwatch`, `vs-dlssg\src\vtrace.h`). That is a trace, not a log: do not
+  pipe `\\.\pipe\mpv_threadwatch`, `vs-fg\src\vtrace.h`). That is a trace, not a log: do not
   duplicate a span as a log line.
 - The playkit filter logs through mpv (`mp_err` / `mp_warn` / `mp_info` / `mp_verbose` with the
   `playkit: ` prefix), not stderr; its level is mpv's `--msg-level`. Do not move those lines.
@@ -174,9 +174,9 @@ line in `key=value` form with units; failure lines carry stage and code; gated a
 frequent; printed at the origin only.
 
 ```bash
-git grep -n -E "\[(dlssg|fg|free)\]" -- vs-dlssg/src     # legacy ad-hoc tags (7 lines): do not add new ones
-git grep -n -E "fprintf\(stderr" -- vs-dlssg/src        # audit: each hit must be error/warn or a gated one-shot
-git grep -n -P "(fprintf|snprintf|vsnprintf|printf)\(.*[^\x00-\x7F]" -- "vs-dlssg/src/*.cpp" "vs-dlssg/src/*.h" "vsaji/src/*.cpp" "vsaji/src/*.h"   # expect 0
+git grep -n -E "\[(dlssg|fg|free)\]" -- vs-fg/src     # legacy ad-hoc tags (7 lines): do not add new ones
+git grep -n -E "fprintf\(stderr" -- vs-fg/src        # audit: each hit must be error/warn or a gated one-shot
+git grep -n -P "(fprintf|snprintf|vsnprintf|printf)\(.*[^\x00-\x7F]" -- "vs-fg/src/*.cpp" "vs-fg/src/*.h" "vsaji/src/*.cpp" "vsaji/src/*.h"   # expect 0
 git grep -n -P "(print\(|mp\.msg\.[a-z]+\().*[^\x00-\x7F]" -- "*.py" "*.lua"   # legacy non-English log lines: convert on touch
 ```
 
@@ -222,7 +222,7 @@ mpv-playkit / k7sfunc / vs-framegen 发版时按这个顺序做，避免正文�
 - vsaji：AnimeJaNai (libaji) 的 VapourSynth 插件，产物 dist\aji 供 k7sfunc 的 RIFE_AJI 使用；
   后端二进制取上游 release（`fetch-aji.ps1`），本仓库只构建插件本体，不再编引擎
 - mpv-src：mpv 源码与 msys 构建树（只读参考，`run-mpv-test.sh` 等脚本指向它的 build-msys）
-- ngxsdk：NVIDIA DLSS SDK 的克隆（`vs-dlssg\src\build.bat` 的默认 NGX_SDK）
+- ngxsdk：NVIDIA DLSS SDK 的克隆（`vs-fg\src\build.bat` 的默认 NGX_SDK）
 - k7sfunc-wiki：wiki 源；k7sfunc-wiki-pages、vs-framegen-wiki-pages 是静态页输出（不是仓库）
 
 跨仓库的改动要分别提交到各自的仓库；本仓库的 .gitignore 只负责把它们挡在外面，不会被一起提交。

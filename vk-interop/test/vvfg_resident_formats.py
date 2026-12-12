@@ -6,7 +6,7 @@
 import sys
 import vapoursynth as vs
 
-PLUGIN = "E:/code/dlssg-vfi/vs-dlssg/bin/vvfg.dll"
+PLUGIN = "E:/code/dlssg-vfi/vs-fg/bin/vvfg.dll"
 core = vs.core
 core.std.LoadPlugin(path=PLUGIN)
 

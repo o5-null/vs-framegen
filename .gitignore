@@ -55,9 +55,9 @@
 *.pdb
 *.ilk
 *.res
-# vs-dlssg\bin: 构建出的四个 DLL + 四个第三方引擎包（dlss45/xessfg/vfg/fsr4），都不进仓库
-/vs-dlssg/bin/
-/vs-dlssg/obj/
+# vs-fg\bin: 构建出的四个 DLL + 四个第三方引擎包（dlss45/xessfg/vfg/fsr4），都不进仓库
+/vs-fg/bin/
+/vs-fg/obj/
 /archive/**/*.obj
 /archive/**/*.dll
 
@@ -87,7 +87,7 @@ __pycache__/
 # 测试套件产物（保留目录，忽略每次运行的结果）
 /test/artifacts/
 # 探针输出帧（数十 MB 的原始像素）
-/vs-dlssg/test/probe/*.bin
+/vs-fg/test/probe/*.bin
 # 一次性的测速结果快照
 /anr_speed_4k2x_check.json
 

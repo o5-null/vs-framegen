@@ -10,7 +10,7 @@ import vapoursynth as vs
 
 core = vs.core
 print(core.version())
-core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-dlssg/bin/vvfg_cpu.dll")
+core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-fg/bin/vvfg_cpu.dll")
 has = getattr(core, "vvfg", None) is not None and getattr(core.vvfg, "FrameGen", None) is not None
 print("vvfg_cpu: loaded, FrameGen=", has)
 print("RESULT", "PASS" if has else "FAIL")

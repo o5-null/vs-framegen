@@ -18,6 +18,7 @@ param(
     [int]$MaxSeconds = 240,
     [string]$EnvList = "",
     [string]$MsgLevel = "all=info",
+[switch]$NoConfig,
     [int]$SampleMs = 400
 )
 
@@ -44,6 +45,9 @@ $mpvArgs = @(
     "--msg-level=$MsgLevel"
 )
 if ($Vf) { $mpvArgs += "--vf=vapoursynth=$Vf" }
+# -NoConfig: skip portable_config/mpv.conf entirely (profiles, interpolation, auto_profiles and the
+# k7f Lua that swaps the vpy on its own). One variable to blame at a time.
+if ($NoConfig) { $mpvArgs += "--no-config" }
 
 $saved = @{}
 $Env = @{}
@@ -75,10 +79,9 @@ if ($Capture) {
 $samples = New-Object System.Collections.Generic.List[string]
 $t0 = Get-Date
 $killed = $false
-$pw = "pid_$($p.Id)_"
 while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $MaxSeconds) {
     $line = (nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits) -join ";"
-    $procMiB = -1; $sharedMiB = -1; $wsMiB = -1; $adapterMiB = -1
+    $procMiB = -1; $sharedMiB = -1; $wsMiB = -1; $adapterMiB = -1; $procAdapter = -1
     try {
         # CIM perf classes: much faster than Get-Counter, so the 400 ms cadence holds.
         $pm = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction Stop
@@ -89,10 +92,16 @@ while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $MaxSeconds) {
         }
         $am = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop
         $adapterMiB = [math]::Round((($am | Measure-Object DedicatedUsage -Maximum).Maximum) / 1MB, 1)
+        # mpv 自己进程的 Adapter 级 DedicatedUsage：驱动在进程退出/重置后才归还的
+        # 外部内存（CUDA 导入、导出句柄）算在这里，而进程级计数会提前掉下来。
+        $amMine = $am | Where-Object { $_.Name.StartsWith("pid_$($p.Id)_") }
+        if ($amMine) {
+            $procAdapter = [math]::Round((($amMine | Measure-Object DedicatedUsage -Maximum).Maximum) / 1MB, 1)
+        }
         $wsMiB = [math]::Round($p.WorkingSet64 / 1MB, 1)
     } catch { }
     $t = ((Get-Date) - $t0).TotalSeconds
-    $samples.Add(("{0:F1}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $t, $line, $procMiB, $sharedMiB, $wsMiB, $adapterMiB))
+    $samples.Add(("{0:F1}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}" -f $t, $line, $procMiB, $sharedMiB, $wsMiB, $adapterMiB, $procAdapter))
     Start-Sleep -Milliseconds $SampleMs
 }
 if (-not $p.HasExited) { $killed = $true; Stop-Process -Id $p.Id -Force }
@@ -102,17 +111,17 @@ foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$
 $samples | Out-File $csv -Append -Encoding utf8
 
 # summary: last sample of each whole second
-"`n== $Name : per-second VRAM (sec  GPU0_MiB  GPU1_MiB  mpv_dedicated  mpv_shared  mpv_ws  adapter_dedicated)$(if ($killed) {'  [KILLED: process did not exit]'}) =="
+"`n== $Name : per-second VRAM (sec  GPU0_MiB  GPU1_MiB  mpv_dedicated  mpv_shared  mpv_ws  adapter_dedicated  mpv_adapter)$(if ($killed) {'  [KILLED: process did not exit]'}) =="
 $last = @{}
 foreach ($s in $samples) {
     $parts = $s -split "`t"
     $t = [double]$parts[0]
     $mem = $parts[1] -split ";"
-    $last[[math]::Floor($t)] = @($mem[0], $mem[1], $parts[2], $parts[3], $parts[4], $parts[5])
+    $last[[math]::Floor($t)] = @($mem[0], $mem[1], $parts[2], $parts[3], $parts[4], $parts[5], $parts[6])
 }
 $last.Keys | Sort-Object | ForEach-Object {
     $m = $last[$_]
-    "{0,4}`t{1,6}`t{2,6}`t{3,10}`t{4,9}`t{5,9}`t{6,10}" -f $_, $m[0], $m[1], $m[2], $m[3], $m[4], $m[5]
+    "{0,4}`t{1,6}`t{2,6}`t{3,10}`t{4,9}`t{5,9}`t{6,10}`t{7,10}" -f $_, $m[0], $m[1], $m[2], $m[3], $m[4], $m[5], $m[6]
 }
 if ($Capture -and (Test-Path $stderrFile)) {
     "`n== $Name : stderr tail 40 =="

@@ -1,8 +1,8 @@
 import vapoursynth as vs
 
-# 直接加载 vs-dlssg 插件（不做 autoload），在 mpv 的 VS 过滤器里跑真实 GPU 帧生成
+# 直接加载 vs-fg 插件（不做 autoload），在 mpv 的 VS 过滤器里跑真实 GPU 帧生成
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vdlssg.dll")
 
 clip = video_in
 try:

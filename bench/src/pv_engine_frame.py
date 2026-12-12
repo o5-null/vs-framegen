@@ -15,7 +15,7 @@ from vapoursynth import core
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
-BIN = os.path.join(ROOT, "vs-dlssg", "bin")
+BIN = os.path.join(ROOT, "vs-fg", "bin")
 
 ENGINES = {
     # name: (dll, namespace, pack, multi)

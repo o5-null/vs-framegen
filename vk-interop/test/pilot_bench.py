@@ -1,7 +1,7 @@
 import time
 import vapoursynth as vs
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 
 def run(w, h, frames=30):
     src = core.std.BlankClip(width=w, height=h, length=frames, format=vs.YUV420P8, color=[80, 128, 128])

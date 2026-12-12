@@ -5,7 +5,7 @@
 同一份宿主源码编译出六个 DLL（五个引擎，ANR 有 D3D12/Vulkan 两个后端）。仓库里还有一套**八引擎横向基准**（含 RIFE 四个变体）。
 
 ```
-src (vs-dlssg\src) ──┬── vdlssg.dll   DLSS-G       D3D12 + NGX（引擎跑在进程内）
+src (vs-fg\src) ──┬── vdlssg.dll   DLSS-G       D3D12 + NGX（引擎跑在进程内）
                      ├── vxessfg.dll  XeSS-FG      D3D12 + NGX
                      ├── vvfg.dll     VFG          CUDA（每中间帧一条 context）
                      ├── vfsr4.dll    FSR4         Vulkan 导入桥共享纹理
@@ -23,7 +23,7 @@ src = core.ffms2.Source(r"input.mkv")            # 平面 YUV 直接给，插件
 # 需要 RGB 流程时才转：src = core.resize.Bicubic(src, format=vs.RGBS, matrix_in_s="709")
 
 out = core.vdlssg.FrameGen(src, multi=2, scene_threshold=0.12,
-                           proxy_dir=r"E:\code\dlssg-vfi\vs-dlssg\bin\dlss45")
+                           proxy_dir=r"E:\code\dlssg-vfi\vs-fg\bin\dlss45")
 out.set_output()
 ```
 
@@ -38,7 +38,7 @@ out = core.vanrvk.FrameGen(src, multi=4, proxy_dir=r"...\anr")     # 2×–6×�
 ```
 
 参数、输出帧属性、部署（VapourSynth 插件目录 / mpv-lazy）与已知限制见
-[`vs-dlssg\README.md`](vs-dlssg/README.md)；引擎间的差异与取舍见 `vs-dlssg\docs\engines.md`。
+[`vs-fg\README.md`](vs-fg/README.md)；引擎间的差异与取舍见 `vs-fg\docs\engines.md`。
 
 **先了解三条硬约束**：单进程只支持一种帧尺寸与像素布局（`RGBS` 或平面 YUV 二选一，换布局要重启
 进程）；插件把输出帧率乘上 `multi` 并逐帧写好 `_Duration`/`_AbsoluteTime`，不需要（也不要）再自己
@@ -72,15 +72,15 @@ warning 一次。
 
 | 目录 | 内容 | 进 git |
 |---|---|---|
-| `vs-dlssg\src\` | **插件源码**：`frame_gen.cpp`（滤镜 + 切镜检测）、`d3d12_ctx.cpp`、每引擎一个 `*_session.cpp`，`profiles.h` 决定一个 DLL 用哪套；`build.bat` 一次编六个 DLL | ✓ |
-| `vs-dlssg\` | 成品包布局：`bin\` 放六个 DLL 和五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），另有 `mpv\` 脚本、`test\`、`docs\` | 源码 ✓，`bin`/`obj` ✗（第三方运行时，见 `THIRD_PARTY_NOTICES.md`） |
+| `vs-fg\src\` | **插件源码**：`frame_gen.cpp`（滤镜 + 切镜检测）、`d3d12_ctx.cpp`、每引擎一个 `*_session.cpp`，`profiles.h` 决定一个 DLL 用哪套；`build.bat` 一次编六个 DLL | ✓ |
+| `vs-fg\` | 成品包布局：`bin\` 放六个 DLL 和五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），另有 `mpv\` 脚本、`test\`、`docs\` | 源码 ✓，`bin`/`obj` ✗（第三方运行时，见 `THIRD_PARTY_NOTICES.md`） |
 | `bench\` | 八引擎基准：`src\` 脚本、`results\` 报告与图表快照、`docs\method.md` | ✓ |
 | `docs\` | 20 篇实测与设计记录（sm86 解锁、吞吐优化、画质对比、mpv 集成），图表在 `docs\benchmark\` | ✓ |
 | `spike\` | 不依赖 VapourSynth 的验证程序（NGX 调用序列、多帧、运动估计） | ✓ |
 | `test\` | 端到端 / 吞吐 / 一致性 / 日志解析脚本 | ✓ |
 | `media\` | 素材取样与各模型跑分脚本（`sintel_trailer_1080p.mp4` 自行准备） | 脚本 ✓ |
 | `ref\` | RTX Encore 运动估计器的参考源码片段与笔记 | ✓ |
-| `archive\` | 第一代单引擎 `vdlssg`（已被 `vs-dlssg\src` 取代，仅留对照） | ✓ |
+| `archive\` | 第一代单引擎 `vdlssg`（已被 `vs-fg\src` 取代，仅留对照） | ✓ |
 | `测试数据\` | 源帧、各引擎生成帧、指标（7.5 GB） | ✗ |
 | `参考插件\` `测试环境\` | SmoothMyVideo 源码/便携版、mpv-lazy 测试环境（第三方，只读） | ✗ |
 | `work\` `dist\` `rife\` `rife4k\` | 代理运行目录、引擎解锁包、模型 | ✗ |
@@ -91,7 +91,7 @@ warning 一次。
 ## 构建
 
 ```bat
-cmd /c E:\code\dlssg-vfi\vs-dlssg\src\build.bat
+cmd /c E:\code\dlssg-vfi\vs-fg\src\build.bat
 ```
 
 依赖（可用环境变量覆盖：`NGX_SDK` / `VS_INCLUDE` / `VCVARS` / `VULKAN_SDK`）：
@@ -110,11 +110,11 @@ cmd /c E:\code\dlssg-vfi\vs-dlssg\src\build.bat
 - 运行目录必须是含 `version.dll` 的目录（即 `bin\dlss45` 或 `bin\xessfg`，代理要被显式拉起）；
   VFG 不需要额外代理，`vvfg.dll` 在进程内改 `nvVFXVideoFrameGeneration.dll` 的导入表。
 - 每个进程只能初始化一次 NGX：同进程加载两个 NGX 系插件（`vdlssg` / `vxessfg`）会让第二个失败，
-  `vs-dlssg\test\all_engines.py` 因此每个引擎起一个子进程。
+  `vs-fg\test\all_engines.py` 因此每个引擎起一个子进程。
 
 ## 第三方运行时与许可
 
-引擎包不是本仓库的内容：`.gitignore` 忽略 `/vs-dlssg/bin/`，那里放构建产物与五个包
+引擎包不是本仓库的内容：`.gitignore` 忽略 `/vs-fg/bin/`，那里放构建产物与五个包
 （`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`）。NVIDIA 运行时以"并入应用的目标码"为准，代理与
 解锁属于本机自用补丁，都不适合进 git。
 
@@ -130,7 +130,7 @@ cmd /c E:\code\dlssg-vfi\vs-dlssg\src\build.bat
 
 | 文件 | 内容 |
 |---|---|
-| `vs-dlssg\README.md` | 插件组总览：部署、构建、参数表、性能表、已知限制 |
+| `vs-fg\README.md` | 插件组总览：部署、构建、参数表、性能表、已知限制 |
 | `docs\vdlssg-plugin.md` | 插件设计、切镜/抑制/hold 语义、三个已修 bug 与回归入口 |
 | `docs\dlssg-on-3080-spike.md` | 三条硬前提、NGX 调用序列、spike 探针、原始 VMAF/吞吐 |
 | `docs\vdlssg-engines.md` | 接入面实证：NGX 即接口、XeFG 的输入/格式契约、FSR 4.1 Lite 不存在 |

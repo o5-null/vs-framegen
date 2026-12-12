@@ -20,7 +20,7 @@
 - ~~`CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE` 不可用（返回 1），D3D12 侧只能吃 heap；~~
   **2026-12-09 更正**：可用。此前探针取值错误——导入 D3D12 resource 句柄必须
   `flags = CU_EXTERNAL_MEMORY_DEDICATED`、`size = 真实分配字节数`，否则返回 1。
-  vdlssg 驻留路径就是靠这条（`vs-dlssg/docs/vdlssg-gpu-resident.md`）；
+  vdlssg 驻留路径就是靠这条（`vs-fg/docs/vdlssg-gpu-resident.md`）；
 - CUDA 主上下文在本机不可用（`cuMemAlloc` 返回 201），必须 `cuCtxCreate_v2`，且**不要**在过程中创建第二个上下文（早期堆叠多个探测上下文导致后续 memcpy 全部返回 201）。
 
 ## 二、实施结构（方向 A：VS→VO）

@@ -4,7 +4,7 @@ ROOT = r"E:\code\dlssg-vfi"
 sys.path.insert(0, os.path.join(ROOT, "bench", "src"))
 import vapoursynth as vs
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", "vanrvk.dll"))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-fg", "bin", "vanrvk.dll"))
 from common import RESOLUTIONS
 RES_MAP = {name: (w, h) for w, h, name in RESOLUTIONS}
 w, h = RES_MAP["1080p"]

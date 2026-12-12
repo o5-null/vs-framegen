@@ -1,5 +1,5 @@
 """
-命名管道打点接收器：把插件（vs-dlssg，vtrace.h）推来的 JSONL 事件收进来。
+命名管道打点接收器：把插件（vs-fg，vtrace.h）推来的 JSONL 事件收进来。
 
 为什么能直接对齐到采样器的横轴：
   - 插件发的 t 是 QueryPerformanceCounter 的周期数，QPC 是系统级、自开机起算的计数器；

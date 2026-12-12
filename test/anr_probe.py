@@ -31,7 +31,7 @@ import vapoursynth as vs  # noqa: E402
 from PIL import Image  # noqa: E402
 
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", "vanr.dll"))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-fg", "bin", "vanr.dll"))
 
 res_map = {
     "720p": (1280, 720),

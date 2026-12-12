@@ -11,7 +11,7 @@ import sys
 
 import vapoursynth as vs
 
-PLUGIN = "E:/code/dlssg-vfi/vs-dlssg/bin/vvfg.dll"
+PLUGIN = "E:/code/dlssg-vfi/vs-fg/bin/vvfg.dll"
 W, H = 640, 360
 LUMA = [20, 60, 100, 140, 180, 220, 200, 160]
 

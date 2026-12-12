@@ -41,7 +41,7 @@
 
 | 来源 | 进哪个组 | 说明 |
 |---|---|---|
-| `vs-dlssg/src/vtrace.h` 写的 `cat=vfg/vsr/vpy` 区间与瞬时 | `vfg`/`vsr`/`vpy` | 环境变量 `VDLSSG_TRACE` |
+| `vs-fg/src/vtrace.h` 写的 `cat=vfg/vsr/vpy` 区间与瞬时 | `vfg`/`vsr`/`vpy` | 环境变量 `VDLSSG_TRACE` |
 | `mpv-src/video/filter/pk_trace.c` 写的 `cat=pk` 区间与瞬时 | `native` | 环境变量 `PLAYKIT_TRACE` |
 | mpv JSON IPC：`container-fps`、`video-codec`、`decoder-frame-drop-count` | `codec` | GUI 自动补 `--input-ipc-server` |
 | `nvidia-smi dmon -s umt`（1 s 一行） | `metric` | 无 N 卡自动跳过 |
@@ -60,7 +60,7 @@ $env:PLAYKIT_TRACE="1"     # 原生滤镜打点
 - 管道必须在 mpv 启动**之前**建好（GUI 在窗口构造时就开始监听，`watch.py` 在 `Popen` 之前）。
 - 从 GUI「启动并采样」拉起 mpv 时，`launch_and_sample()` 会自动把上面两个变量补进子进程
   环境（已有值时尊重原值）；手动启动的 mpv 仍需自己设。
-- 插件必须是带打点的本地构建：`vs-dlssg/bin` 里 `vxessfg/vfsr4/vvfg/vdlssg` 都含
+- 插件必须是带打点的本地构建：`vs-fg/bin` 里 `vxessfg/vfsr4/vvfg/vdlssg` 都含
   `mpv_threadwatch` 串；发行包里的上游 xessfg/fsr4 没有打点，换成它们会看不到 vfg 事件。
 - 两边的连接都是惰性 + 250 ms 限速重试：对已经在跑的 mpv 开始采样也能接上，调试器中途
   重启也不用重开播放。

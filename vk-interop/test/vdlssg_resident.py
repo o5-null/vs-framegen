@@ -11,7 +11,7 @@ import sys
 
 import vapoursynth as vs
 
-PLUGIN = "E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg.dll"
+PLUGIN = "E:/code/dlssg-vfi/vs-fg/bin/vdlssg.dll"
 W, H = 640, 360
 LUMA = [20, 60, 100, 140, 180, 220, 200, 160]
 # 2026-12-09, R82: the CPU path's luma at (0,0) for this clip, 16 frames (8 pairs x 2).

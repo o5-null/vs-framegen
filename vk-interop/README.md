@@ -36,7 +36,7 @@ Vulkan / CUDA 与 VapourSynth、mpv 之间**零拷贝 GPU 帧路径**的实验�
 cd vk-interop
 .\build.ps1 -Target list      # 检查工具链
 .\build.ps1                   # 重建 mpv 并同步到 dev 测试包
-.\build.ps1 -Target all       # mpv + vsxexport + 引擎（引擎源码在 ../vs-dlssg）
+.\build.ps1 -Target all       # mpv + vsxexport + 引擎（引擎源码在 ../vs-fg）
 ```
 
 跑之前先关闭正在播放的 mpv，否则复制 `mpv.exe` / `libmpv-2.dll` 会失败。

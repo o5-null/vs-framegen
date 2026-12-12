@@ -3,7 +3,7 @@ import time
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 
 # ---- 10 bit：受限范围黑/白应映射到 0 和 1
 W, H = 64, 32

@@ -62,7 +62,7 @@
    `core.set_message_handler` 不存在，用 `core.add_log_handler`。
    `vs.__api_version__` 是带 `api_major` 字段的对象（`R4.2`），不是 int。
 10. 引擎类用例（`test_70_vdlssg.py`）：`proxy_dir` 指**引擎包目录本身**
-    （`vs-dlssg\bin\dlss45`，内含 `version.dll`）；FrameGen 输出是 full range 且
+    （`vs-fg\bin\dlss45`，内含 `version.dll`）；FrameGen 输出是 full range 且
     只写 `_Duration*` 不写 `_AbsoluteTime`；RGBS 输出必须转成整数 YUV 才能过
     mpv 的 VS 桥，转换时给 `matrix_in_s`/`matrix_s`，否则
     `Resize error 3074: no path between colorspaces`。

@@ -53,12 +53,12 @@ p.add_argument("--no-mv", action="store_true", help="omit motion clip (zero-moti
 p.add_argument("--out", default=None,
                help="override output json path (used by the per-combination driver)")
 p.add_argument("--plugin", default="vanr", help="VapourSynth plugin namespace (vanr or vanrvk)")
-p.add_argument("--dll", default=None, help="override DLL filename under vs-dlssg/bin")
+p.add_argument("--dll", default=None, help="override DLL filename under vs-fg/bin")
 a = p.parse_args()
 
 RES_MAP = {name: (w, h) for w, h, name in RESOLUTIONS}
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", a.dll or (a.plugin + ".dll")))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-fg", "bin", a.dll or (a.plugin + ".dll")))
 
 
 def stage_source(w, h, frames):

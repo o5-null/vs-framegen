@@ -2,7 +2,7 @@
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 
 W, H = 640, 360
 # 七块不同亮度/色度的竖条，再 Point 放大成阶梯，保证 Y/U/V 都覆盖到 limited 范围两端。

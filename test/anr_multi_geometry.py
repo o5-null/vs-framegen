@@ -51,7 +51,7 @@ W = a.width
 H = a.height
 
 core = vs.core
-core.std.LoadPlugin(path=os.path.join(ROOT, "vs-dlssg", "bin", a.plugin + ".dll"))
+core.std.LoadPlugin(path=os.path.join(ROOT, "vs-fg", "bin", a.plugin + ".dll"))
 
 # A hard-edged bar shifting STEP px to the right on every frame. std.Expr has no frame-number or
 # coordinate variable (its `x` is the pixel value of the input clip), so the bar sequence is drawn

@@ -7,10 +7,10 @@ import vapoursynth as vs
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "new"
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vvfg_old.dll" if mode == "old"
-                    else r"E:/code/dlssg-vfi/vs-dlssg/bin/vvfg.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vvfg_old.dll" if mode == "old"
+                    else r"E:/code/dlssg-vfi/vs-fg/bin/vvfg.dll")
 if mode == "new":
-    core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+    core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 
 
 def ramp(vertical):

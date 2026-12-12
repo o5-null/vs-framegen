@@ -303,6 +303,7 @@ struct VsxFlags {
     int no_producer;    /* VSX_NO_PRODUCER=1  ：不导 done 句柄、不发布 producer 对 */
     int no_handle_dup;  /* VSX_NO_HANDLE_DUP=1：pf_ensure_sem 不复制/不导入时间线 */
     int plain_frame;    /* VSX_PLAIN_FRAME=1  ：完全不导出，返回普通帧 */
+    int host_done;      /* VSX_HOST_DONE=1    ：不发布 producer 对（host ready），读完成走 waitGPUFrame */
 };
 
 static const struct VsxFlags *vsx_flags(void)
@@ -316,6 +317,7 @@ static const struct VsxFlags *vsx_flags(void)
         f.no_producer   = vsx_env_on("VSX_NO_PRODUCER");
         f.no_handle_dup = vsx_env_on("VSX_NO_HANDLE_DUP");
         f.plain_frame   = vsx_env_on("VSX_PLAIN_FRAME");
+        f.host_done     = vsx_env_on("VSX_HOST_DONE");
     }
     return &f;
 }
@@ -448,8 +450,9 @@ static int pf_push(struct VsxInstance *ins, const VSFrame *f, uint64_t seq,
     return ok;
 }
 
-/* pf FIFO 满时被丢弃（未登记）的 take 帧数：这些帧只能靠 core teardown 回收，
- * 也就是每条都会钉住池分配。仅用于诊断（VSX_PF_LOG）。 */
+/* 累计统计：导入表饱和时用来判断是「出货快」还是「回收慢」。 */
+static int g_imp_miss;
+static int g_imp_hit;
 static int g_pf_overflow;
 
 /* vsxFree 专用：core 销毁前把 FIFO 里剩下的 take 帧**强制归还**。
@@ -483,21 +486,14 @@ static void pf_release_teardown(struct VsxInstance *ins, const VSAPI *vsapi)
     }
     ins->npf = 0;
     ReleaseSRWLockExclusive(&ins->pf_lock);
-
     if (n == 0)
         return;
-    /* 诊断：VSX_NO_FREE —— 保持改动前行为（留给 core teardown）。 */
-    if (vsx_flags()->no_free) {
-        fprintf(stderr, "[vsx] vsxFree: %d take frame(s) kept (VSX_NO_FREE)\n", n);
-        return;
-    }
 
     uint64_t cur = 0;
     int query_ok = 0;
     if (pf_ensure_sem(ins) &&
         ins->get_sem_value(ins->vkdev, ins->done_sem_vk, &cur) == VK_SUCCESS)
         query_ok = 1;
-
     uint64_t last_popped = ring_last_popped();
 
     /* 只等「宿主取过但还没确认」的帧：宿主的 done 是异步 vkQueueSubmit，最多等 500 ms
@@ -527,7 +523,6 @@ static void pf_release_teardown(struct VsxInstance *ins, const VSAPI *vsapi)
         if (query_ok)
             ins->get_sem_value(ins->vkdev, ins->done_sem_vk, &cur);
     }
-
     /* 宿主要么从没取走这一帧（seq > 最近一次 pop），要么取走了却在 500 ms 里没确认
      * （它的 done 提交丢了或永远不来）：两种情况的 producer 对都不会推进，而 freeFrame
      * 会在 VSPlaneData 析构里按 UINT64_MAX 等这个对——不补一条 host signal 就是挂死
@@ -635,6 +630,11 @@ static const VSFrame *VS_CC vsxGetFrame(int n, int activationReason, void *insta
         vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter failed", frameCtx);
         return NULL;
     }
+    /* 诊断：VSX_PF_LOG 时每帧打印 take 帧指针。mpv 侧 pop 的 seq 与这里 n 的对应关系
+       只能靠指针身份核对（导出帧地址 = 导入/映射的那块池分配）。 */
+    if (vsx_env_on("VSX_PF_LOG"))
+        fprintf(stderr, "[vsx] take n=%d seq=%llu f=%p\n", n, (unsigned long long)(g_seq + 1),
+                (const void *)f);
 
     const VSVideoFormat *fmt = vsapi->getVideoFrameFormat(f);
     int nplanes = fmt ? fmt->numPlanes : 0;
@@ -759,12 +759,25 @@ static const VSFrame *VS_CC vsxGetFrame(int n, int activationReason, void *insta
     static int no_done = -1;
     if (no_done < 0) no_done = getenv("VSX_NO_DONE") != NULL;
     const struct VsxFlags *fl = vsx_flags();
+    /* VSX_HOST_DONE：按 VSVulkan4.h:626-643 的规则，producer 对必须是「信号已在路上」的
+     * 值；用 done_tl 的话信号要等主机线程另起一次 submit 才到，而等它的地方正握着 core
+     * 的锁，形成必须靠主机线程才能解开的等待。这里发布 NULL = 平面按 host ready 处理
+     * （同 time-0 图像布局），读完成改由消费者在 take 帧上 waitGPUFrame 落地。 */
     /* 诊断：VSX_FREE_NOW 不发布 producer 对（否则立刻 freeFrame 会等 done 而死锁）；
-     * VSX_NO_PRODUCER 也不发布。两者都让 core 从不等这一帧。 */
-    int publish = !no_done && !fl->no_producer && !fl->free_now;
+     * VSX_NO_PRODUCER / VSX_HOST_DONE 也不发布。都让 core 从不等这一帧。 */
+    int publish = !no_done && !fl->no_producer && !fl->free_now && !fl->host_done &&
+                  !getenv("VSX_DEFAULT_PRODUCER");
     if (publish) {
         for (int p = 0; p < nplanes && p < VSX_MAX_PLANES; p++)
             g_vk->setGPUPlaneProducer(f, p, ins->done_tl, rec.seq);
+    } else if (getenv("VSX_DEFAULT_PRODUCER")) {
+        /* 诊断：VSX_DEFAULT_PRODUCER=1 —— 完全不碰 producer 对，保持 core 自己发布的
+           默认 done 信号量（旧版本的行为），用来测「谁发布 producer 对」是否复位源。 */
+        DBG("getframe n=%d: leaving core-default producer pairs (VSX_DEFAULT_PRODUCER)", n);
+    } else if (fl->host_done) {
+        for (int p = 0; p < nplanes && p < VSX_MAX_PLANES; p++)
+            g_vk->setGPUPlaneProducer(f, p, NULL, 0);
+        DBG("getframe n=%d: publishing host-ready producer pairs (VSX_HOST_DONE)", n);
     } else if (no_done) {
         DBG("getframe n=%d: skipping setGPUPlaneProducer (VSX_NO_DONE)", n);
     } else if (fl->no_producer) {
@@ -784,26 +797,28 @@ static const VSFrame *VS_CC vsxGetFrame(int n, int activationReason, void *insta
     VSFrame *out = g_vk->newGPUVideoFrame(fmt, ins->vi.width, ins->vi.height,
                                           f, core);
     DBG("getframe n=%d: returning new frame %p", n, (void *)out);
-    // I3/D9：交出的这一帧登记到非阻塞 FIFO，下一次调用开头再按时间线判断能否还。
-    // VSX_NO_DONE 是诊断开关：没发布 done 时 core 不知道我们何时读完，释放会
-    // 读到被复用的内存，保持旧行为（不归还，仅调试用）。
-    if (fl->free_now) {
+    /* I3/D9：交出的这一帧登记到非阻塞 FIFO，下一次调用开头再按时间线判断能否还。
+     * VSX_NO_DONE 是诊断开关：没发布 done 时 core 不知道我们何时读完，释放会
+     * 读到被复用的内存，保持旧行为（不归还，仅调试用）。
+     * VSX_DEFAULT_PRODUCER 时不登记：core 用的是自己的 done 信号量，我们的时间线永远
+     * 不会推进，FIFO 会一路堆到上限再走溢出路径。 */
+    if (getenv("VSX_DEFAULT_PRODUCER")) {
+        DBG("getframe n=%d: take frame left to core (VSX_DEFAULT_PRODUCER)", n);
+    } else if (fl->free_now) {
         /* 诊断：VSX_FREE_NOW —— take 后立刻归还，不等 done。未发布 producer 对
          * 时 core 不会等这一帧，freeFrame 立即返回。不安全：宿主可能读到已回收
          * 的内存；只为观察崩溃是否消失。 */
         if (!fl->no_free)
             vsapi->freeFrame(f);
     } else if (!no_done && !fl->no_producer) {
-        // FIFO 满时（正常不会）必须立刻归还：此时这一帧刚发布 done 对，而消费者
-        // 还没拿到它（记录刚入环），freeFrame 会等宿主，所以改为「不登记」，
-        // 留给 core 销毁回收——宁可多钉一块，也不阻塞。
+        // host_done 时 core 不等这一帧（发布的是 host ready 对），可以立即归还；
+        // 正常路径仍按 done 时间线在 FIFO 里等宿主确认。
         if (!pf_push(ins, f, rec.seq, 1)) {
-            /* FIFO 满（正常不该发生）：时间线已确认这一帧就能安全立即归还，
-             * 否则只能留给 core teardown 并计数（每条都钉住一块池分配）。 */
             uint64_t cur = 0;
             if (pf_ensure_sem(ins) &&
                 ins->get_sem_value(ins->vkdev, ins->done_sem_vk, &cur) == VK_SUCCESS &&
                 cur >= rec.seq) {
+                g_imp_hit++;
                 vsapi->freeFrame(f);
                 DBG("getframe n=%d: pf FIFO full, frame already confirmed, freed", n);
             } else {

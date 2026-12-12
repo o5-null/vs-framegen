@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(r"E:\code\dlssg-vfi")
-BIN = ROOT / "vs-dlssg" / "bin"
+BIN = ROOT / "vs-fg" / "bin"
 VSPIPE = ROOT / ".venv" / "Scripts" / "vspipe.exe"
 BSDLL = ROOT / "测试环境" / "mpv-lazy-nv" / "vs-plugins" / "BestSource.dll"
 K7SRC = ROOT / "k7sfunc" / "src"

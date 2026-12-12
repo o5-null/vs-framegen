@@ -343,7 +343,7 @@ def cmd_dev(rest: list[str]) -> int:
     """本地测试构建：取工作区最新代码，装配结果直接覆盖 dev\\mpv 播放器目录。
 
     走 build_dev.py：普通组件照 lock 下载，k7sfunc 直接读磁盘工作区，所以改了
-    源码不用先 commit/push。mpv、vs-dlssg 插件 DLL、vsaji.dll 每次强制从本地
+    源码不用先 commit/push。mpv、vs-fg 插件 DLL、vsaji.dll 每次强制从本地
     源码重编（--no-mpv / --no-local-dlls 可跳过），编不过就中止，不拿旧产物凑数。
     产物：<工作区根>\\dev\\mpv（直接跑里面的 mpv.exe）、dev\\<包名>.zip（可分发）。
     """
@@ -358,7 +358,7 @@ def cmd_dev(rest: list[str]) -> int:
     parser.add_argument("--no-mpv", action="store_true",
                         help="不重编 mpv，直接用缓存")
     parser.add_argument("--no-local-dlls", action="store_true",
-                        help="不重编 vs-dlssg / vsaji 的本地 DLL（默认每次都编）")
+                        help="不重编 vs-fg / vsaji 的本地 DLL（默认每次都编）")
     parser.add_argument("--local", action="append", default=[], metavar="ID",
                         help="改从工作区取源码的组件（逗号分隔，可重复）；"
                              "默认 k7sfunc，all=全部可读工作区的组件，none=全走 lock")

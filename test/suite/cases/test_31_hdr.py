@@ -81,13 +81,13 @@ def _yavg(frame: vs.VideoFrame) -> float:
 def _run(engine: str):
     core = vs.core
     if engine == "vdlssg":
-        core.std.LoadPlugin(rf"{ROOT}\vs-dlssg\bin\vdlssg.dll")
+        core.std.LoadPlugin(rf"{ROOT}\vs-fg\bin\vdlssg.dll")
         call = lambda c: core.vdlssg.FrameGen(  # noqa: E731
-            c, proxy_dir=rf"{ROOT}\vs-dlssg\bin\dlss45", multi=3, scene_threshold=1.0, log=0)
+            c, proxy_dir=rf"{ROOT}\vs-fg\bin\dlss45", multi=3, scene_threshold=1.0, log=0)
     else:
-        core.std.LoadPlugin(rf"{ROOT}\vs-dlssg\bin\vvfg.dll")
+        core.std.LoadPlugin(rf"{ROOT}\vs-fg\bin\vvfg.dll")
         call = lambda c: core.vvfg.FrameGen(  # noqa: E731
-            c, proxy_dir=rf"{ROOT}\vs-dlssg\bin\vfg", multi=3, mode=1,
+            c, proxy_dir=rf"{ROOT}\vs-fg\bin\vfg", multi=3, mode=1,
             scene_threshold=1.0, log=0)
 
     blank = core.std.BlankClip(width=W, height=H, format=vs.YUV420P10, length=2)

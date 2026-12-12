@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(r"E:\code\dlssg-vfi")
-BIN = ROOT / "vs-dlssg" / "bin"
+BIN = ROOT / "vs-fg" / "bin"
 VSPIPE = ROOT / ".venv" / "Scripts" / "vspipe.exe"
 WORK = Path(r"C:\Users\benben\AppData\Local\Temp\opencode\realbench")
 

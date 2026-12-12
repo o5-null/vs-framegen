@@ -1,7 +1,7 @@
 import vapoursynth as vs
 
 core = vs.core
-core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-dlssg/bin/vsgpucopy.dll")
+core.std.LoadPlugin(path="E:/code/dlssg-vfi/vs-fg/bin/vsgpucopy.dll")
 W, H = 640, 360
 steps = [(16, 128, 128), (40, 120, 150), (80, 150, 100), (120, 100, 180),
          (160, 90, 90), (200, 110, 140), (235, 130, 128)]

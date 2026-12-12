@@ -23,7 +23,7 @@ CLIP = (r"E:/code/dlssg-vfi/测试数据/media/codec/"
         r"1080p_h264_yuv420p_8bit_sdr_6s_mtx_h264_1080p.mkv")
 TMP = os.path.join(os.environ.get("TEMP", "."))
 RAW = os.path.join(TMP, "vdlssg-real-1080p.yuv")
-PLUGIN = r"E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg.dll"
+PLUGIN = r"E:/code/dlssg-vfi/vs-fg/bin/vdlssg.dll"
 WIDTH, HEIGHT = 1920, 816
 STEP = 32  # grid pitch for the comparison, in pixels
 

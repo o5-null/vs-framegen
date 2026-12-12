@@ -46,7 +46,7 @@ print(f"cpu frames={n} time={dt*1000:.1f}ms avg={dt/n*1000:.2f}ms/frame")
 
 # 3) 尝试加载真实插件（R65 时代的 vdlssg.dll）看是否兼容
 try:
-    core.std.LoadPlugin("E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg.dll")
+    core.std.LoadPlugin("E:/code/dlssg-vfi/vs-fg/bin/vdlssg.dll")
     print("vdlssg loaded")
     print("vdlssg api:", core.vdlssg)
 except Exception as e:

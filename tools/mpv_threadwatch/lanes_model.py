@@ -8,8 +8,8 @@ GPU/显存/PCIe 走普通泳道（group="metric"），可以和别的组一起�
 分组只认 cat + name：
     cat "mpv"                        -> codec  （mpv 编解码，收成一条泳道）
     cat "vpy"/"vs"/"vapoursynth"     -> vpy    （VS 脚本侧耗时）
-    cat "vfg"                        -> vfg    （vs-dlssg 帧生成插件）
-    cat "sr"                         -> vsr    （vs-dlssg 超分插件）
+    cat "vfg"                        -> vfg    （vs-fg 帧生成插件）
+    cat "sr"                         -> vsr    （vs-fg 超分插件）
     cat "pk"                         -> native （mpv 原生滤镜 vf_playkit）
     cat "gpu"/"vram"/"pcie"          -> metric （外部采样，普通泳道）
     其它                              -> other

@@ -8,7 +8,7 @@ import sys
 import time
 import vapoursynth as vs
 
-PLUGIN = "E:/code/dlssg-vfi/vs-dlssg/bin/vvfg.dll"
+PLUGIN = "E:/code/dlssg-vfi/vs-fg/bin/vvfg.dll"
 W, H = 1920, 1080
 FRAMES = 16  # 源帧数；输出 32 帧
 

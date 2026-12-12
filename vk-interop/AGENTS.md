@@ -17,7 +17,7 @@
 | Vulkan API / 结构体 / 扩展 | `docs/vkspec.txt`（1.4.370 全文） | `grep -n -C2 '<符号>'`，以规范为准；特性需显式启用 |
 | Vulkan 文档与注释写法 | `docs/style/vulkan-docs/{styleguide,writing,naming,markup}.adoc` | 术语大小写、命名、`monospace` 代码格式 |
 | CUDA Driver / Runtime API | `docs/cuda-driver-api.txt`、`docs/cuda-runtime-api.txt` | interop 章节 = **External Resource Interoperability** |
-| CUDA / C++ 代码格式（vs-dlssg） | `docs/style/nvidia-cuda/.clang-format` | 4 空格、120 列、指针右对齐、include 分组 |
+| CUDA / C++ 代码格式（vs-fg） | `docs/style/nvidia-cuda/.clang-format` | 4 空格、120 列、指针右对齐、include 分组 |
 | C++ 语言级写法 | `docs/style/cpp-core-guidelines.html` | 仅语言层参考，冲突时以项目现状为准 |
 
 检索短例（规范不要整份读）：
@@ -190,7 +190,7 @@ grep 不到时改查 `docs/cuda-extres-interop.html`、`docs/vkspec.html`。
   （旧 `dev/mpv` 与 interop 都复现，12-03 旧 DLL 同样；`resident` 无关）。所有测试 vpy 用
   `test/_vfg_load.py`（`vfg.load("vdlssg")` / `vfg.engine()`）或 `core.std.LoadPlugin` 显式加载，
   插件目录用 `VDLSSG_PLUGIN_DIR` 传；该 helper 检测到 autoload 环境变量会直接报错。
-  证据见 `vs-dlssg/docs/vdlssg-gpu-resident.md` §16。
+  证据见 `vs-fg/docs/vdlssg-gpu-resident.md` §16。
 - 插件侧已自带拦截：`vdlssg.dll`/`vxessfg.dll`（挂 `version.dll` 代理的两个引擎）在
   `VapourSynthPluginInit2` 里比对 `VAPOURSYNTH_EXTRA_PLUGIN_PATH`，命中就不注册并打印显式
   `LoadPlugin` 的用法；要临时绕过设 `VDLSSG_ALLOW_AUTOLOAD=1`。

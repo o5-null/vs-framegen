@@ -2,7 +2,7 @@
 # 96-fg-matrix.sh —— 优先级③：FrameGen 真实负载 × gpu-in 矩阵验收（单格）
 # 用法: bash 96-fg-matrix.sh <clip> <engine> <cpu|gpu> [frames]
 #   clip    matrix/ 下的文件名（可省略扩展名），如 h264_720p / av1_1080p
-#   engine  dlssg（vs-dlssg/mpv/MEMC_DLSSG_NV.vpy）| vfg（MEMC_VFG_NV.vpy）
+#   engine  dlssg（vs-fg/mpv/MEMC_DLSSG_NV.vpy）| vfg（MEMC_VFG_NV.vpy）
 #   path    cpu（CPU 参考，无 gpu-in）| gpu（输入侧零拷贝）
 # 每条命令只跑一格、上限 110 s（本机会 MCE 硬复位，别堆长命令）
 set -u
@@ -21,8 +21,8 @@ export VDLSSG_LOG=1 VVFG_LOG=1
 
 clip="$1"; engine="$2"; path="$3"; frames="${4:-60}"
 case "$engine" in
-    dlssg) vpy="E:/code/dlssg-vfi/vs-dlssg/mpv/MEMC_DLSSG_NV.vpy" ;;
-    vfg)   vpy="E:/code/dlssg-vfi/vs-dlssg/mpv/MEMC_VFG_NV.vpy" ;;
+    dlssg) vpy="E:/code/dlssg-vfi/vs-fg/mpv/MEMC_DLSSG_NV.vpy" ;;
+    vfg)   vpy="E:/code/dlssg-vfi/vs-fg/mpv/MEMC_VFG_NV.vpy" ;;
     *) echo "unknown engine $engine"; exit 2 ;;
 esac
 file=$(ls "matrix/$clip.mkv" "matrix/$clip.webm" 2>/dev/null | head -1)

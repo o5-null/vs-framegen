@@ -47,7 +47,7 @@ cb = EXC(handler)
 k32.SetUnhandledExceptionFilter(ctypes.cast(cb, ctypes.c_void_p))
 
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vdlssg.dll")
 
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 1
 parts = [core.std.BlankClip(width=640, height=360, length=1, format=vs.YUV420P8,

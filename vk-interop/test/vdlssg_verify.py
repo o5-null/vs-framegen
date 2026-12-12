@@ -1,6 +1,6 @@
 import vapoursynth as vs
 core = vs.core
-core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-dlssg/bin/vdlssg_r82.dll")
+core.std.LoadPlugin(r"E:/code/dlssg-vfi/vs-fg/bin/vdlssg_r82.dll")
 parts = []
 for i in range(8):
     parts.append(core.std.BlankClip(width=320, height=180, length=1, format=vs.YUV420P8,
