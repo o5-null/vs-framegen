@@ -1,8 +1,10 @@
-﻿// Shared pixel IO for the frame generation sessions. See fg_io.h for the contract and layout; the
+// Shared pixel IO for the frame generation sessions. See fg_io.h for the contract and layout; the
 // bodies are the same code ngx_session.cpp has been running (needed by ANR, which drives the same
 // NGX feature surface through a different entry point).
 
 #include "fg_io.h"
+#include "color_pack.h"
+#include "mat4.h"
 
 #include "yuv.h"
 
@@ -40,75 +42,9 @@ DXGI_FORMAT colorFormatFor(fg::Engine engine) {
                                     : DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
-// Float [0,1] -> 10-bit UNORM, round to nearest.
-inline uint32_t to10(float value) {
-  if (!(value > 0.0f)) return 0;
-  if (value >= 1.0f) return 1023;
-  return uint32_t(value * 1023.0f + 0.5f);
-}
 
-// One packed R10G10B10A2 word: red in the low ten bits, then green, blue, alpha.
-inline uint32_t packRgb10(float r, float g, float b) {
-  return to10(r) | (to10(g) << 10) | (to10(b) << 20) | (3u << 30);
-}
 
-inline float from10(uint32_t value) { return float(value & 1023u) * (1.0f / 1023.0f); }
 
-// 4x4 row-major inverse by Gauss-Jordan elimination. Fails on a collapsed pivot instead of
-// returning garbage, so a bad camera matrix can fall back to the identity.
-bool invert4(const float in[16], float out[16]) {
-  double a[4][8] = {};
-  for (int r = 0; r < 4; ++r) {
-    for (int c = 0; c < 4; ++c) a[r][c] = double(in[r * 4 + c]);
-    a[r][4 + r] = 1.0;
-  }
-  for (int col = 0; col < 4; ++col) {
-    int pivot = col;
-    for (int r = col + 1; r < 4; ++r) {
-      if (std::fabs(a[r][col]) > std::fabs(a[pivot][col])) pivot = r;
-    }
-    if (std::fabs(a[pivot][col]) < 1e-12) return false;
-    if (pivot != col) {
-      for (int c = 0; c < 8; ++c) std::swap(a[col][c], a[pivot][c]);
-    }
-    const double inv = 1.0 / a[col][col];
-    for (int c = 0; c < 8; ++c) a[col][c] *= inv;
-    for (int r = 0; r < 4; ++r) {
-      if (r == col) continue;
-      const double f = a[r][col];
-      if (f == 0.0) continue;
-      for (int c = 0; c < 8; ++c) a[r][c] -= f * a[col][c];
-    }
-  }
-  for (int r = 0; r < 4; ++r) {
-    for (int c = 0; c < 4; ++c) out[r * 4 + c] = float(a[r][4 + c]);
-  }
-  return true;
-}
-
-void mul4(const float a[16], const float b[16], float out[16]) {
-  float t[16];
-  for (int r = 0; r < 4; ++r) {
-    for (int c = 0; c < 4; ++c) {
-      double sum = 0.0;
-      for (int k = 0; k < 4; ++k) sum += double(a[r * 4 + k]) * double(b[k * 4 + c]);
-      t[r * 4 + c] = float(sum);
-    }
-  }
-  std::memcpy(out, t, sizeof(t));
-}
-
-// Row-major, Direct3D convention (right-handed view space, depth mapped to [0,1]).
-void perspectiveRH(float fovY, float aspect, float nearZ, float farZ, float out[16]) {
-  std::memset(out, 0, 16 * sizeof(float));
-  const float y = 1.0f / std::tan(fovY * 0.5f);
-  const float x = y / aspect;
-  out[0] = x;
-  out[5] = y;
-  out[10] = farZ / (nearZ - farZ);
-  out[11] = -1.0f;
-  out[14] = nearZ * farZ / (nearZ - farZ);
-}
 
 // Solves the 3x3 system m * x = b with Cramer's rule.
 bool solve3(const double m[3][3], const double b[3], double out[3]) {
@@ -251,102 +187,12 @@ class RowPool {
   bool stop_ = false;
 };
 
-// Two RGBA half pixels (one 16-byte load) -> r0 g0 b0 a0 r1 g1 b1 a1. The half conversion is the
-// expensive part; doing two pixels at once halves it on the 4:2:0 path.
-inline void loadRgba2(const uint16_t* src, float out[8]) {
-#if defined(_M_AVX2) || defined(__AVX2__)
-  _mm256_storeu_ps(out, half8ToFloat8(src));
-#else
-  for (int i = 0; i < 8; ++i) out[i] = halfToFloatFast(src[i]);
-#endif
-}
 
-// Four RGBA half pixels (one 32-byte load) -> planar float. The stack array is L1-resident and lets
-// the compiler turn the channel picks into cheap moves.
-inline void unpackRgba4(const uint16_t* src, float* r, float* g, float* b) {
-  float t[16];
-#if defined(_M_AVX2) || defined(__AVX2__)
-  const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
-  _mm256_storeu_ps(t, _mm256_cvtph_ps(_mm256_castsi256_si128(h)));
-  _mm256_storeu_ps(t + 8, _mm256_cvtph_ps(_mm256_extracti128_si256(h, 1)));
-#else
-  for (int i = 0; i < 16; ++i) t[i] = halfToFloatFast(src[i]);
-#endif
-  for (int i = 0; i < 4; ++i) {
-    r[i] = t[i * 4 + 0];
-    g[i] = t[i * 4 + 1];
-    b[i] = t[i * 4 + 2];
-  }
-}
 
-// Planar float -> four RGBA half pixels (A = 1).
-inline void packRgba4(const float* r, const float* g, const float* b, uint16_t* dst) {
-  float t[16];
-  for (int i = 0; i < 4; ++i) {
-    t[i * 4 + 0] = r[i];
-    t[i * 4 + 1] = g[i];
-    t[i * 4 + 2] = b[i];
-    t[i * 4 + 3] = 1.0f;
-  }
-#if defined(_M_AVX2) || defined(__AVX2__)
-  const __m128i h0 = _mm256_cvtps_ph(_mm256_loadu_ps(t), _MM_FROUND_TO_NEAREST_INT);
-  const __m128i h1 = _mm256_cvtps_ph(_mm256_loadu_ps(t + 8), _MM_FROUND_TO_NEAREST_INT);
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), h0);
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), h1);
-#else
-  for (int i = 0; i < 16; ++i) dst[i] = floatToHalfFast(t[i]);
-#endif
-}
 
 // 8-bit packed values are stored at full 8-bit precision; the output frame may still be 10-bit or
-// wider. Replicate the high bits (255 -> 1023/4095/65535) so a forced-8-bit transfer does not also
-// darken the image by leaving the low bits at zero.
-inline uint16_t expand8To(uint32_t v, int bits) {
-  switch (bits) {
-    case 8: return uint16_t(v);
-    case 10: return uint16_t((v << 2) | (v >> 6));
-    case 12: return uint16_t((v << 4) | (v >> 4));
-    case 16: return uint16_t((v << 8) | v);
-    default: return uint16_t((v * 65535u + 127u) / 255u);
-  }
-}
 
-// Expand a row of packed 8-bit luma samples to 16-bit lanes. The row is contiguous bytes, so
-// SSE2 can widen eight samples per step; the scalar tail handles the last <8 pixels.
-inline void expand8RowTo16(const uint8_t* src, uint16_t* dst, uint32_t count, int bits) {
-  const __m128i zero = _mm_setzero_si128();
-  uint32_t x = 0;
-  if (bits == 16) {
-    for (; x + 8 <= count; x += 8) {
-      __m128i v = _mm_unpacklo_epi8(
-          _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + x)), zero);
-      v = _mm_or_si128(v, _mm_slli_epi16(v, 8));
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), v);
-    }
-  } else if (bits != 8) {
-    const int left = bits - 8;   // 10 -> 2, 12 -> 4
-    const int right = 8 - left;  // replicate the high bits into the new low bits
-    for (; x + 8 <= count; x += 8) {
-      __m128i v = _mm_unpacklo_epi8(
-          _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + x)), zero);
-      v = _mm_or_si128(_mm_slli_epi16(v, left), _mm_srli_epi16(v, right));
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), v);
-    }
-  }
-  for (; x < count; ++x) dst[x] = expand8To(src[x], bits);
-}
 
-// 10-bit packed values need the same expansion when the output is 12/16-bit.
-inline uint16_t expand10To(uint32_t v, int bits) {
-  v &= 0x3ffu;
-  switch (bits) {
-    case 8: return uint16_t((v * 255u + 511u) / 1023u);
-    case 10: return uint16_t(v);
-    case 12: return uint16_t((v << 2) | (v >> 8));
-    case 16: return uint16_t((v << 6) | (v >> 4));
-    default: return uint16_t((v * 65535u + 511u) / 1023u);
-  }
-}
 
 // Unpack one colour readback plane (RGBA16F or R10G10B10A2) into three float planes.
 // Factored out of fgReadbackColor so the official multi-frame batch readback decodes with identical

@@ -1,0 +1,125 @@
+// Row pack/unpack for the colour upload and readback buffers: RGBA half in and out, and the
+// 8/10-bit expansion used when the frame is narrower than the buffer.
+// Lives in a header because both transfer paths need it -- fg_io.cpp (the filter's own readback)
+// and ngx_session.cpp (the DLSS-G/XeSS-FG readback) carried byte-identical copies that would
+// drift apart the first time one of them was tuned.
+#pragma once
+
+#include <immintrin.h>
+
+#include <cstdint>
+
+#include "d3d12_ctx.h"  // floatToHalfFast
+
+namespace vdlssg {
+// Two RGBA half pixels (one 16-byte load) -> r0 g0 b0 a0 r1 g1 b1 a1. The half conversion is the
+// expensive part; doing two pixels at once halves it on the 4:2:0 path.
+inline void loadRgba2(const uint16_t* src, float out[8]) {
+#if defined(_M_AVX2) || defined(__AVX2__)
+  _mm256_storeu_ps(out, half8ToFloat8(src));
+#else
+  for (int i = 0; i < 8; ++i) out[i] = halfToFloatFast(src[i]);
+#endif
+}
+
+// Four RGBA half pixels (one 32-byte load) -> planar float. The stack array is L1-resident and lets
+// the compiler turn the channel picks into cheap moves.
+inline void unpackRgba4(const uint16_t* src, float* r, float* g, float* b) {
+  float t[16];
+#if defined(_M_AVX2) || defined(__AVX2__)
+  const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+  _mm256_storeu_ps(t, _mm256_cvtph_ps(_mm256_castsi256_si128(h)));
+  _mm256_storeu_ps(t + 8, _mm256_cvtph_ps(_mm256_extracti128_si256(h, 1)));
+#else
+  for (int i = 0; i < 16; ++i) t[i] = halfToFloatFast(src[i]);
+#endif
+  for (int i = 0; i < 4; ++i) {
+    r[i] = t[i * 4 + 0];
+    g[i] = t[i * 4 + 1];
+    b[i] = t[i * 4 + 2];
+  }
+}
+
+// Planar float -> four RGBA half pixels (A = 1).
+inline void packRgba4(const float* r, const float* g, const float* b, uint16_t* dst) {
+  float t[16];
+  for (int i = 0; i < 4; ++i) {
+    t[i * 4 + 0] = r[i];
+    t[i * 4 + 1] = g[i];
+    t[i * 4 + 2] = b[i];
+    t[i * 4 + 3] = 1.0f;
+  }
+#if defined(_M_AVX2) || defined(__AVX2__)
+  const __m128i h0 =
+      _mm256_cvtps_ph(_mm256_loadu_ps(t), _MM_FROUND_TO_NEAREST_INT);
+  const __m128i h1 =
+      _mm256_cvtps_ph(_mm256_loadu_ps(t + 8), _MM_FROUND_TO_NEAREST_INT);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), h0);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), h1);
+#else
+  for (int i = 0; i < 16; ++i) dst[i] = floatToHalfFast(t[i]);
+#endif
+}
+
+// wider. Replicate the high bits (255 -> 1023/4095/65535) so a forced-8-bit transfer does not also
+// darken the image by leaving the low bits at zero.
+inline uint16_t expand8To(uint32_t v, int bits) {
+  switch (bits) {
+    case 8: return uint16_t(v);
+    case 10: return uint16_t((v << 2) | (v >> 6));
+    case 12: return uint16_t((v << 4) | (v >> 4));
+    case 16: return uint16_t((v << 8) | v);
+    default: return uint16_t((v * 65535u + 127u) / 255u);
+  }
+}
+
+// Expand a row of packed 8-bit luma samples to 16-bit lanes. The row is contiguous bytes, so
+// SSE2 can widen eight samples per step; the scalar tail handles the last <8 pixels.
+inline void expand8RowTo16(const uint8_t* src, uint16_t* dst, uint32_t count, int bits) {
+  const __m128i zero = _mm_setzero_si128();
+  uint32_t x = 0;
+  if (bits == 16) {
+    for (; x + 8 <= count; x += 8) {
+      __m128i v = _mm_unpacklo_epi8(
+          _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + x)), zero);
+      v = _mm_or_si128(v, _mm_slli_epi16(v, 8));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), v);
+    }
+  } else if (bits != 8) {
+    const int left = bits - 8;   // 10 -> 2, 12 -> 4
+    const int right = 8 - left;  // replicate the high bits into the new low bits
+    for (; x + 8 <= count; x += 8) {
+      __m128i v = _mm_unpacklo_epi8(
+          _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + x)), zero);
+      v = _mm_or_si128(_mm_slli_epi16(v, left), _mm_srli_epi16(v, right));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), v);
+    }
+  }
+  for (; x < count; ++x) dst[x] = expand8To(src[x], bits);
+}
+
+// 10-bit packed values need the same expansion when the output is 12/16-bit.
+inline uint16_t expand10To(uint32_t v, int bits) {
+  v &= 0x3ffu;
+  switch (bits) {
+    case 8: return uint16_t((v * 255u + 511u) / 1023u);
+    case 10: return uint16_t(v);
+    case 12: return uint16_t((v << 2) | (v >> 8));
+    case 16: return uint16_t((v << 6) | (v >> 4));
+    default: return uint16_t((v * 65535u + 511u) / 1023u);
+  }
+}
+// Float [0,1] -> 10-bit UNORM, round to nearest.
+inline uint32_t to10(float value) {
+  if (!(value > 0.0f)) return 0;
+  if (value >= 1.0f) return 1023;
+  return uint32_t(value * 1023.0f + 0.5f);
+}
+
+// One packed R10G10B10A2 word: red in the low ten bits, then green, blue, alpha.
+inline uint32_t packRgb10(float r, float g, float b) {
+  return to10(r) | (to10(g) << 10) | (to10(b) << 20) | (3u << 30);
+}
+
+inline float from10(uint32_t value) { return float(value & 1023u) * (1.0f / 1023.0f); }
+}  // namespace vdlssg
