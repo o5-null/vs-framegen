@@ -1,0 +1,104 @@
+# vs-fg 目录改名、源文件拆分与 R82 加载验证（2026-12-12 晚）
+
+本轮完成三件事：包目录改名、超长源文件按职责拆分、架构与日志规范落地；随后在 VapourSynth
+**R82** 的 mpv playkit 环境里做了两条链的加载与运行验证。
+
+## 1. 目录改名 `vs-dlssg` → `vs-fg`
+
+- `git mv` 保留历史（171 个文件记为 rename）。
+- 路径引用更新 125 个文件：所有 `.bat/.ps1/.sh/.py/.vpy/.lua/.c/.cpp/.h/.conf/.json`、`.gitignore`、
+  `AGENT.md`/`README.md`/`THIRD_PARTY_NOTICES.md`、`bench/`、`test/`、`tools/`、`vk-interop/`，
+  以及包内 `vs-fg/docs/` 与 `vs-fg/README.md`。
+- **未改**根 `docs/` 与 `archive/` 下的日期化实验记录（146 个文件）：它们是历史日志，改路径会失真。
+- 验证：改名后 `build.bat` 全量 7 目标 exit 0，`bin/` 全部重链。
+- 提交：`54c4357 refactor: vs-dlssg 目录改名为 vs-fg，同步代码/脚本/构建路径`
+- 前置：工作区原有三份半成品（`fg_filter.cpp` kFeedAhead、`fg_props.cpp` HDR 色彩键、
+  `vsgpu_pilot.cpp` 244 行试验）先单独提交为 `d760483`，避免混进改名提交。
+
+## 2. 超长源文件拆分
+
+拆分前 500 行以上的源文件共 17 个；本轮处理 5 个，全部机械搬运、零行为变化。
+
+| 原文件 | 改前 | 改后 | 拆出 | 提交 |
+|---|---|---|---|---|
+| `ngx_session.cpp` | 2904 | 529 | `ngx_engine` 494 / `ngx_math` 335 / `ngx_color_io` 529 / `ngx_generate` 840 + 3 个私有头 | `9ec4efe` |
+| `d3d12_ctx.cpp` | 2990 | 768 | `d3d12_ctx_yuv` 574 / `_sr` 641 / `_shared` 333 / `_resident` 383 / `d3d12_shaders` 453 | `37a9211` |
+| `sr_session.cpp` | 772 | 678 | `sr_ini` 109 | `8345979` |
+| `vfg_session.cpp` | 1354 | 1088 | `vfg_plugin_pin` 174（镜像 pin + IAT 补丁）/ `vfg_row_pack` 78 / `vfg_internal.h` | `76ee9c1` |
+| `anr_vk_session.cpp` | 1331 | 1157 | `vk_device` 164（Vulkan 资源 + 半精度）/ `anr_vk_internal.h` | `749b319` |
+| `ngx_generate.cpp` | 840 | 633 | `ngx_sr_bridge` 104 / `ngx_resident` 129 | `82d7585` |
+
+去重：`expand10To`、`expand8RowTo16`、`unpackRgba4`、`loadRgba2`、`invert4`、`perspectiveRH`、`mul4`
+七个函数此前在 `ngx_session.cpp` 与 `fg_io.cpp` 各一份且逐字节相同，现统一到 `color_pack.h` /
+`mat4.h`；`fg_io.cpp` 929 → 775 行。顺带补了 `fgZeroMotion` 的漏提交实现（`7f7c475`，HEAD 实际链接不过）。
+
+未拆并说明原因：
+
+- `vfg_bridge_gpu.cpp` 1021：`initMeasure`/`measurePair` 直接读写文件内私有 `Gpu`（9 个成员）与
+  `CuApi`、`Memcpy2D`、内嵌 HLSL，拆要先把 220 行私有类型整体上提，属改结构而非搬运，收益不抵风险。
+- `vsgpu_pilot.cpp` 1353：Vulkan 分支的实验性 pilot，只由 `build_pilot.bat` 构建，按用户意见先不动。
+
+等效性校验方式：拆分前备份与「所有新 TU + 新头」做去空行行多重集比对，只允许 `inline` 前缀、
+默认参数从定义移到声明、以及确实改写过的注释三类差异；成员定义数不重不漏。三次校验的
+剩余差异分别为 0 / 2 / 0 行（anrvk 的两行是 `VkMemoryPropertyFlags prefer = 0) {` 的默认参数迁移）。
+
+## 3. 架构与日志规范
+
+新增 `vs-fg/docs/architecture.md`：交付目标表、五层分层（宿主边界 / 会话 / GPU 阶段 / 运行时资源 /
+基础）、会话统一接口、NGX 进程级租约、导入借用纪律、线程模型、一帧数据流、文件地图、修改守则。
+
+新增 `vs-fg/docs/logging.md` + `vs-fg/src/fg_log.h`：插件唯一日志出口，实现 `AGENT.md`
+「Logging (global)」的既有契约（`[tag] subject: key=value`、`error:` 只进 stderr、debug 走
+`fg_debug_log.h` 的 `debug_stream()`）。本轮同时：
+
+- 旧标签 `[dlssg]` / `[fg]` / `[free]` 全部改成注册标签 + `key=value` 形式；
+- `anr_session.cpp` 的 `logLine()`、`fg_filter.cpp` 的逐帧计时行改走 `fglog`；
+- `AGENT.md` 注册 `[vxessfg]`（此前 XeSS-FG 没有标签）并指向 `fg_log.h`；
+- 剩余 `fprintf(stderr, ...)` 158 处列为债务，按文件逐个迁移（`spike_nvof.cpp` 19 处最多）。
+
+提交：`697ad6b docs+log(vs-fg): 架构文档与统一日志出口`
+
+## 4. R82 加载与运行验证
+
+环境：`vk-interop/dev/mpv-playkit-resident`（mpv + Python 3.15 + VapourSynth **R82 / API R4.3**）。
+部署：`vs-fg/bin` 的 `vdlssg/vxessfg/vvfg/vfsr4` 覆盖到该包的 `vs-plugins/`（20:15）。
+
+### 4.1 Python 侧加载（四插件）
+
+R82 的 python 绑定下逐个 `LoadPlugin` 并建节点：
+
+| 插件 | 加载 | FrameGen 节点 |
+|---|---|---|
+| `vdlssg` | OK | OK（6 帧源 → 12 帧输出） |
+| `vvfg` | OK | OK（6 → 12） |
+| `vxessfg` | OK | 未建节点（同批加载通过） |
+| `vfsr4` | OK | 未建节点（同批加载通过） |
+
+### 4.2 mpv 播放（`vfg-longplay.ps1`，60 秒窗口）
+
+| 链 | 存活 | 崩溃签名 | 输出帧率 |
+|---|---|---|---|
+| `MEMC_DLSSG_NV.vpy`（DLSS-G） | 是 | 无 | 源 FPS 90.5 / display 90.7 |
+| `MEMC_VFG_NV.vpy`（VFG） | 是 | 无 | 源 FPS 89.6 / display 91.4 |
+
+两条链都出现了 `vapoursynth GPU path: chroma interleave ready (NV12 8 bit, 460800 bytes per frame)`
+与 `export plane/imports live=` 行，说明走的是常驻 GPU 路径而不是回退路径。按 30fps 源计，
+显示帧率约 90fps，即 3× 生成在工作。
+
+日志与摘要：`vk-interop/results/r82-dlssg.log`、`r82-vfg.log` 与同名 `.summary.txt`。
+
+### 4.3 新发现：优雅退出时 0xC0000005
+
+同一份 DLL 在 python 里加载后创建 `FrameGen` 节点、跑 6 秒再退出，**进程退出码固定为
+`0xC0000005`**；只 `LoadPlugin` 不建节点时退出码为 0。打印全部完成（`tick 0..5`）才崩，
+说明崩在 `ExitProcess` 的 DLL detach 阶段（静态对象/线程析构），不是执行期出错。
+
+mpv 侧没有暴露，是因为长播脚本用 `taskkill /F` 强杀进程，从未走优雅退出。这一项需要单独抓
+dump 定位（怀疑 NGX 租约与 CUDA context 的销毁顺序），记为待办，不与本轮验收混在一起。
+
+## 5. 待办
+
+1. 优雅退出 AV（见 4.3）：抓 dump，确认销毁顺序。
+2. `fprintf(stderr, ...)` 158 处按文件迁到 `fglog`。
+3. 5–10 分钟长播回归（本轮只跑了 60 秒窗口）。
+4. `vfg_bridge_gpu.cpp` 若要拆，先抽出 `vfg_bridge_internal.h`（私有 `Gpu`/`CuApi` 上提）。
