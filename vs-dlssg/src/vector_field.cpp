@@ -211,9 +211,11 @@ bool VectorField::init(ID3D12Device* device, uint32_t width, uint32_t height, ui
   std::string nvofError = "not requested";
   if (method == VectorMethod::Auto || method == VectorMethod::NvOf) {
     auto nvof = std::make_unique<NvOfMotion>();
-    if (nvof->init(device, width, height, impl_->grid, nvofError)) {
-      impl_->nvof = std::move(nvof);
+    // 与已有的 NVOF 引擎共用 luma 纹理：两帧历史由那张引擎保存，这里只读它的 luma(0)/luma(1)，
+    // 不占第二份 R8 显存，也不在设备上再建一套光流资源。
+    if (nvof->init(device, width, height, impl_->grid, impl_->nvof.get(), nvofError)) {
       method_ = VectorMethod::NvOf;
+      impl_->nvof = std::move(nvof);
     } else {
       nvofError = "failed: " + nvofError;
     }
@@ -263,7 +265,10 @@ bool VectorField::execute(Gpu& gpu, std::string& error) {
 void VectorField::reset() {
   if (!impl_) return;
   if (impl_->nvof) impl_->nvof->reset();
+  // CUDA 路径的参考帧在 lumaPrev 里，不是向量场里的标记：不跨流带走，否则新的一段大位移会被
+  // 当成相对上一个镜头的运动。
   impl_->havePrev = false;
+  impl_->lumaReady = false;
 }
 
 void VectorField::shutdown() {
@@ -377,12 +382,32 @@ bool VectorField::buildLuma(Gpu& gpu, std::string& error) {
   }
   const uint8_t* colour = gpu.mapColor(error);
   if (!colour) return false;
+  // R16G16B16A16_FLOAT 的 R 不在第 0 字节，取首字节得到的是半个指数位。按真实位深换算。
+  const uint32_t bits = gpu.colorBits();
   const uint32_t pitch = gpu.colorRowPitch();
   const uint32_t w = s.width, h = s.height;
   for (uint32_t y = 0; y < h; ++y) {
     const uint8_t* src = colour + size_t(y) * pitch;
     uint8_t* dst = s.lumaCpu.data() + size_t(y) * w;
-    for (uint32_t x = 0; x < w; ++x) dst[x] = src[x * 4];
+    if (bits == 8) {
+      // RGBA8：第 0 字节就是 R。
+      for (uint32_t x = 0; x < w; ++x) dst[x] = src[x * 4];
+    } else if (bits == 10) {
+      // R10G10B10A2：低位 10 位是 R，不是 10 位归一化值；块匹配只在乎相对亮度，取全值即可。
+      const uint32_t* px = reinterpret_cast<const uint32_t*>(src);
+      for (uint32_t x = 0; x < w; ++x) dst[x] = uint8_t((px[x] & 0x3ffu) >> 2);
+    } else if (bits == 16) {
+      // R16G16B16A16_FLOAT：R 是半个 float（IEEE 754 半精度）。截尾数最高 8 位做近似亮度，
+      // 亮度跨度足够，顺序与 float 单调一致；取首字节会把指数位当成亮度。
+      const uint16_t* px = reinterpret_cast<const uint16_t*>(src);
+      for (uint32_t x = 0; x < w; ++x) {
+        const uint16_t v = px[x * 4];
+        dst[x] = uint8_t(((v & 0x7fffu) >> 5) | ((v >> 15) << 7));
+      }
+    } else {
+      // 其他位深：回落到首字节（近似），仍然只看相对亮度。
+      for (uint32_t x = 0; x < w; ++x) dst[x] = src[x * 4];
+    }
   }
   gpu.unmapColor();
   s.lumaReady = true;

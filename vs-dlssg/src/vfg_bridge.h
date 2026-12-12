@@ -47,6 +47,10 @@ bool configure(Gpu* gpu, const vdlssg_bridge_format& in, const vdlssg_bridge_for
 // Opens one output handle on the bridge device and checks format/size (submit-time validation).
 bool check_output(Gpu* gpu, void* handle, const vdlssg_bridge_format& out, std::string& error);
 
+// Drops the caches keyed by mpv's shared handles (textures, fences). Only after a drain: an execution
+// in flight may still hold one. A seek replaces every handle, so without this they accumulate.
+void reset_caches(Gpu* gpu);
+
 // The dispatch-thread body: fence wait, VP in, CUDA copies, session interpolation, CUDA out, VP out.
 void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& result);
 

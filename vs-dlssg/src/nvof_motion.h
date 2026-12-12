@@ -24,8 +24,10 @@ class NvOfMotion {
   ~NvOfMotion();
 
   // width/height are the full frame size; grid is NVOF's output vector grid (1, 2 or 4).
+  // `lumaSource` (optional) supplies the two R8 luma textures instead of new ones: the field then
+  // reads a frame that something else already produced on the same device, without a copy.
   bool init(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t grid,
-            std::string& error);
+            NvOfMotion* lumaSource, std::string& error);
   bool ready() const { return of_ != nullptr; }
   uint32_t grid() const { return grid_; }
 
@@ -39,6 +41,11 @@ class NvOfMotion {
   // 直接占用引擎：luma(0)=参考帧、luma(1)=当前帧必须已经就位（由调用方在别的 list 里写好）。
   // `field`/`pitch` 指向读回缓冲，在下一次 executeRaw() 或 shutdown() 前有效。
   bool executeRaw(Gpu& gpu, const uint8_t** field, uint32_t* pitch);
+
+  // 与 executeRaw 相同，但 `inputFence` 是写 luma 的队列已经 signal 的值：引擎等它，而不是假定
+  // luma 已经就位（SR 的 luma 由调用方的 list 写、由 SR 的队列 fence 收尾）。
+  bool executeRawFenced(Gpu& gpu, ID3D12Fence* inputFence, uint64_t inputFenceValue,
+                        const uint8_t** field, uint32_t* pitch);
 
   // 兼容旧调用点（ANR）：读回后直接写进 Gpu 的 motion 缓冲。
   bool execute(Gpu& gpu, std::string& error);

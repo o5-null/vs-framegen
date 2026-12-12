@@ -597,6 +597,10 @@ struct VfgSession::Impl {
         cuda.eventDestroy(ev);
     if (l.effect && nvf.destroy)
       nvf.destroy(l.effect);
+    // cuMemFree wants no access in flight and cuStreamDestroy silently drops pending work, so the
+    // stream is drained first: a batched pair can still have its last runs queued here.
+    if (l.stream)
+      cuda.streamSynchronize(l.stream);
     if (l.stream)
       cuda.streamDestroy(l.stream);
     for (auto d : l.dst)
@@ -678,15 +682,20 @@ struct VfgSession::Impl {
     }
     lap("context");
     // ctxCreate leaves the new context current, so everything below lands in it.
-    if (cuda.streamCreate(&l.stream, 0) != 0) {
-      error = "NVIDIA Video Frame Generation: a CUDA stream could not be created";
+    // failPop puts the thread's current context back when something below fails: acquire() only sees
+    // false and destroys the Impl, which would otherwise leave this thread pointing at a context it
+    // no longer owns (harmless on the plain CUDA path, a dangling push in the bridge one).
+    const auto failPop = [&](const char* why) {
+      error = why;
+      CUcontext popped = nullptr;
+      cuda.ctxPopCurrent(&popped);
       return false;
-    }
+    };
+    if (cuda.streamCreate(&l.stream, 0) != 0)
+      return failPop("NVIDIA Video Frame Generation: a CUDA stream could not be created");
     if (cuda.memAllocHost(reinterpret_cast<void**>(&packed), frameBytes * 2) != 0 ||
-        cuda.memAllocHost(reinterpret_cast<void**>(&hostOut), frameBytes) != 0) {
-      error = "NVIDIA Video Frame Generation: could not pin host memory";
-      return false;
-    }
+        cuda.memAllocHost(reinterpret_cast<void**>(&hostOut), frameBytes) != 0)
+      return failPop("NVIDIA Video Frame Generation: could not pin host memory");
     lap("pinned");
     Effect eff{nvf};
     if (!eff.step(nvf.create("VideoFrameGeneration", &l.effect), "the effect's create", error)) {

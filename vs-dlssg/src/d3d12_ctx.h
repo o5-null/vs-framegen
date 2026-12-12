@@ -142,6 +142,15 @@ class Gpu {
                   D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT);
 
   DXGI_FORMAT colorFormat() const { return colorFormat_; }
+  // Colour texture bits per sample (8, 10 or 16), which decides how many bytes of a pixel carry R.
+  uint32_t colorBits() const {
+    switch (colorFormat_) {
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 8;
+      case DXGI_FORMAT_R10G10B10A2_UNORM: return 10;
+      default: return 16;
+    }
+  }
   // ABI 5 quiet: drop the per-open shared-texture diagnostics.
   void setQuiet(bool q) { quiet = q; }
   ID3D12Device* device() const { return device_.Get(); }
@@ -250,6 +259,8 @@ class Gpu {
   };
   bool enableResident(std::string& error);
   bool residentReady() const { return residentReady_; }
+  // 拆掉常驻槽位（enableResident 失败回滚与析构共用）。
+  void releaseResident(bool cudaImports);
   const ResidentBuffer& resident(int slot) const { return resident_[slot]; }
   // The fence the CUDA side waits on and signals: exported once as an NT handle, so the plugin's
   // kernels and this queue order against each other without either API touching the other's
@@ -294,6 +305,15 @@ class Gpu {
   void recordConvertOutput();
   // P010/NV12 luma -> R8_UNORM for NVOF. dst is left in COMMON, which is what NVOF expects.
   void recordLuma(int slot, ID3D12Resource* dst);
+  // 光流前端的第二种亮度来源：引擎只拿到 RGB（ANR 从 mpv/VapourSynth 拿的就是 RGBS），没有可读的 YUV
+  // 平面，所以这里把帧纹理自己转成 R8_UNORM 亮度写进 NVOF 的输入纹理。纹理与 PSO 按会话惰性创建，
+  // 只有确实要估算运动（ANR 且宿主没给 mv）的会话才付出这份资源。
+  bool enableLumaFromColor(std::string& error);
+  bool lumaFromColorEnabled() const { return lumaFromColorPso_ != nullptr; }
+  // 记录一次 colour -> dst 的亮度转换，dst 留在 COMMON（NVOF 的输入状态）。
+  void recordLumaFromColor(ID3D12Resource* dst);
+  // COMMON -> COMMON 的整资源拷贝，用于把这一帧的亮度滚进下一帧的历史槽。
+  void recordCopyCommon(ID3D12Resource* dst, ID3D12Resource* src);
   // Mean |luma difference| between the two shared inputs, reduced into a 16x16 tile texture.
   // Must be recorded before the passes and read with readCut() after endAndWait().
   void recordLumaDiff();
@@ -476,6 +496,10 @@ class Gpu {
   ComPtr<ID3D12DescriptorHeap> shareHeap_;
   ComPtr<ID3D12RootSignature> shareRoot_;
   ComPtr<ID3D12PipelineState> shareInPso_, shareOutPso_, shareLumaPso_;
+  // RGB -> R8 亮度（见 enableLumaFromColor）。独立于共享纹理桥，ANR 的普通 RGB 会话也会建这一套。
+  ComPtr<ID3D12DescriptorHeap> lumaFromColorHeap_;
+  ComPtr<ID3D12RootSignature> lumaFromColorRoot_;
+  ComPtr<ID3D12PipelineState> lumaFromColorPso_;
   // 直出 YCbCr：共享输出是 NV12/P010 时，compute 自己写两个平面。GPU 的视频处理器
   // 在这台机器上不会把 BT.2020 的 YCbCr 正确编码（忽略 studio 范围、中性色度偏移），
   // 所以引擎直接产出成品平面，mpv 侧只做一次 CopySubresourceRegion。
@@ -562,6 +586,8 @@ class Gpu {
   ComPtr<ID3D12Fence> residentFence_;
   void* residentFenceHandle_ = nullptr;
   bool residentFenceExported_ = false;
+  // Fence value used only for the release drain; stays above anything the encoding signalled.
+  uint64_t residentFenceValue_ = 1ull << 62;
   GpuTimings timings_{};
   DXGI_FORMAT colorFormat_ = DXGI_FORMAT_R16G16B16A16_FLOAT;
   uint32_t width_ = 0, height_ = 0;

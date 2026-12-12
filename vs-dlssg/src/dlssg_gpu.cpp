@@ -467,7 +467,9 @@ bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
     if (!stage.imports.get(stage.cu, e, imported, error)) return false;
     addBorrow(out, e);
     const int height = stage.vsapi->getFrameHeight(frame, p);
-    out.plane[p].base = imported.ptr;
+    // 平面基址 = 分配起点 + 平面在分配内的偏移：get 映射的是整块分配（bd.offset=0），
+    // 同一块分配里的 y/u/v 各有自己的 offset（见 vsgpu_cu.h 的 Imports 说明）。
+    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
     out.plane[p].height = height;
     out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
     out.planes = p + 1;
@@ -501,7 +503,7 @@ bool importField(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
     if (!stage.imports.get(stage.cu, e, imported, error)) return false;
     addBorrow(out, e);
     const int height = stage.vsapi->getFrameHeight(frame, p);
-    out.plane[p].base = imported.ptr;
+    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
     out.plane[p].height = height;
     out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
     out.planes = p + 1;
@@ -534,7 +536,7 @@ bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string
     if (!stage.imports.get(stage.cu, e, imported, error)) return false;
     addBorrow(planes, e);
     const int height = stage.vsapi->getFrameHeight(out, p);
-    planes.plane[p].base = imported.ptr;
+    planes.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
     planes.plane[p].height = height;
     planes.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
     planes.planes = p + 1;
@@ -728,8 +730,13 @@ bool fromOutputBuffer(Stage& stage, VSFrame* out, const fg::ColorFormat& format,
                                             stage.stream, args, nullptr);
   if (rc != CUDA_SUCCESS) {
     error = "cuLaunchKernel(rgb10_to_yuv): " + cudaError(stage.cu, rc);
+    finishImports(stage, planes);
     return false;
   }
+  // 读回内核在这条流上，finishImports 的 streamSynchronize 会把它一起排空，
+  // 因此归还映射时内核已经写完输出帧。2026-12-12 之前这里从不归还，借用计数只增不减，
+  // 导入表到 kMaxImports 后整批 cuMemFree，上一帧 devPtr 被 VS 池复用 → DOUBLE FREE 家族。
+  finishImports(stage, planes);
   return true;
 }
 
@@ -739,6 +746,7 @@ bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::stri
   if (!importOutput(stage, out, planes, error)) return false;
   if (planes.planes != frame.planes) {
     error = "the source and output plane counts differ";
+    finishImports(stage, planes);
     return false;
   }
   for (int p = 0; p < frame.planes; ++p) {
@@ -756,9 +764,12 @@ bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::stri
                            : planes.plane[p].height);
     if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
       error = "cuMemcpy2DAsync(plane copy) failed";
+      finishImports(stage, planes);
       return false;
     }
   }
+  // 输出帧的导入从这里起就是借用的终点：排空流后归还，映射不跨帧存活。
+  finishImports(stage, planes);
   return true;
 }
 

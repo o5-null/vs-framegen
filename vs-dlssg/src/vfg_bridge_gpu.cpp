@@ -461,8 +461,12 @@ bool blit(Gpu& g, ID3D11Texture2D* src, ID3D11Texture2D* dst, bool srcIsYuv, std
 
 bool mapCopy(Gpu& g, int slot, CUdeviceptr linear, bool toLinear, std::string& error) {
   CUarray arr = nullptr;
-  int rc = g.cu.graphicsMap(1, &g.registered[slot], static_cast<CUstream>(g.session->cudaStream()));
-  if (rc == 0)
+  CUstream stream = static_cast<CUstream>(g.session->cudaStream());
+  int rc = g.cu.graphicsMap(1, &g.registered[slot], stream);
+  // Only a resource that was actually mapped may be unmapped; calling cuGraphicsUnmapResources on a
+  // failed map leaves the interop state undefined.
+  const bool mapped = rc == 0;
+  if (mapped)
     rc = g.cu.subResourceArray(&arr, g.registered[slot], 0, 0);
   if (rc == 0) {
     Memcpy2D m{};
@@ -481,17 +485,17 @@ bool mapCopy(Gpu& g, int slot, CUdeviceptr linear, bool toLinear, std::string& e
     }
     m.WidthInBytes = static_cast<size_t>(g.width) * 4;
     m.Height = static_cast<size_t>(g.height);
-    rc = g.cu.memcpy2DAsync(&m, static_cast<CUstream>(g.session->cudaStream()));
+    rc = g.cu.memcpy2DAsync(&m, stream);
   }
-  if (rc == 0)
-    rc = g.cu.streamSynchronize(static_cast<CUstream>(g.session->cudaStream()));
+  // The unmap below drains the stream itself, so a separate streamSynchronize would only add a wait.
   if (rc != 0) {
     char buf[192];
     std::snprintf(buf, sizeof buf, "CUDA %s copy failed: %d (%s)", toLinear ? "texture->linear" : "linear->texture",
                   rc, g.cu.err(rc));
     error = buf;
   }
-  g.cu.graphicsUnmap(1, &g.registered[slot], static_cast<CUstream>(g.session->cudaStream()));
+  if (mapped)
+    g.cu.graphicsUnmap(1, &g.registered[slot], stream);
   return rc == 0;
 }
 
@@ -777,9 +781,22 @@ bool configure(Gpu* gpu, const vdlssg_bridge_format& in, const vdlssg_bridge_for
   }
   // The opened shared textures belong to the previous stream; a reconfigure means new ones.
   g.opened.clear();
+  g.fences.clear();
+  g.fenceMax.clear();
   g.in = in;
   g.out = out;
   return true;
+}
+
+// A seek: the pair history is meaningless and mpv's frame pool hands out fresh shared handles next, so
+// the caches keyed by the old handles go. Only called after the dispatcher drained, so no execution can
+// still be holding one of them.
+void reset_caches(Gpu* gpu) {
+  if (!gpu)
+    return;
+  gpu->opened.clear();
+  gpu->fences.clear();
+  gpu->fenceMax.clear();
 }
 
 bool check_output(Gpu* gpu, void* handle, const vdlssg_bridge_format& out, std::string& error) {

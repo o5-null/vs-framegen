@@ -289,7 +289,6 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (haveFields && (!importField(*s, pair.mvA, prevField, error) ||
                      !importField(*s, pair.mvB, curField, error))) {
     releaseImports();
-    releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
@@ -431,7 +430,6 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   VSFrame* out =
       s->vk->newGPUVideoFrame(&data->vi.format, data->vi.width, data->vi.height, pair.a, core);
   if (!out) {
-    releaseImports();
     releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the output frame");

@@ -1,4 +1,4 @@
-﻿// Apex Neural Rendering (ANR) frame generation session.
+// Apex Neural Rendering (ANR) frame generation session.
 //
 // ANR ships as a replacement nvngx_dlssg.dll: an OptiScaler "custom provider" that exports the
 // NGX D3D12 provider surface (Init/Init_Ext, CreateFeature, EvaluateFeature, ReleaseFeature,
@@ -29,6 +29,7 @@
 
 #include "d3d12_ctx.h"
 #include "fg_io.h"
+#include "nvof_motion.h"
 
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_defs_dlssg.h>
@@ -640,11 +641,25 @@ struct AnrSession::Impl {
   AnrProvider provider;
   std::unique_ptr<AnrParameter> params;
   NVSDK_NGX_Handle* feature = nullptr;
+  // 光流前端（见 estimateMotion）。宿主不传 mv 时，ANR 没有任何运动输入，插出来的中点就是两帧的
+  // 交叉淡化；这份驱动端的 dense flow 是唯一能让 pack 做运动补偿、而不用拖进一个 RIFE 级网络的
+  // 办法。声明在 gpu 之后，析构先于它，NVOF 注册的资源不会活过设备。
+  std::unique_ptr<vdlssg::NvOfMotion> nvof;
+  bool nvofPrevValid = false;   // nvof->luma(0) holds the previously pushed frame
+  bool nvofLumaPending = false; // nvof->luma(1) holds a frame not yet rolled into luma(0)
+  bool nvofDisabled = false;    // a driver call failed; stay on the zero field for this session
+  // 零场连续出现的组数；超过阈值后强制重试一次测流（首帧、跳组之后的恢复）。
+  uint32_t nvofFails = 0;
+  bool nvofArmed = false;
+  // [diag] 记录 estimateMotion 成功播种时的 stream 编号（临时）。
 
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t motionWidth = 0;
   uint32_t motionHeight = 0;
+  // 宿主 mv 裁剪里没给 t+1 那一帧的场时，估算器无法用两帧真值测流，改用全零场：引擎会把整段
+  // 运动归为静止，比拿一张错误的场去推要好。
+  bool zeroMotion = false;
   fg::ColorFormat format;
   unsigned long long frameId = 0;
   // BackbufferFrameID of the real frame currently in the colour texture. It stays put across the
@@ -689,6 +704,12 @@ struct AnrSession::Impl {
 
   bool init(const Config& config, std::string& error);
   void shutdown();
+  bool nvofReady() const { return nvof != nullptr && !nvofDisabled; }
+  // 把当前帧的亮度写进 NVOF 的输入槽，并与上一帧测一次 flow；结果直接落在 motion 上传缓冲里，
+  // 下一次 recordPreEvaluate(copyMotion=true) 会把它复制进引擎的 motion 纹理。首帧/失败时写零场。
+  // 打开的命令列表由这里自己 begin/end，调用方只需在 fgUploadColor 之后调用。
+  // fresh 非空时写“本组真的量出了一份流”；首帧、跳组、失败都会写 false。
+  bool estimateMotion(std::string& error, bool manualField = false, bool* fresh = nullptr);
   bool runPass(bool reset, bool copyColor, bool copyMotion, uint32_t multiFrameCount,
                uint32_t multiFrameIndex, const float* cameraAffine, std::string& error);
   // Official multi-frame shape: `count` evaluates in one command list, each into its own output UAV,
@@ -742,6 +763,31 @@ bool AnrSession::Impl::init(const Config& config, std::string& error) {
     return false;
   }
   gpu->setProfiling(true);
+
+  // 光流前端默认打开：宿主不传 mv 时这是 ANR 唯一的运动来源（VDLSSG_ANR_NVOF=0 可关掉，
+  // VDLSSG_ANR_NVOF_GRID 可选 1/2/4，默认 4——本机 1600x900 平移实测 grid 4/2/1 的中点
+  // PSNR 为 53.1 / 52.1 / 51.6 dB，4x4 块最干净也最便宜）。
+  const char* nvofEnv = std::getenv("VDLSSG_ANR_NVOF");
+  const bool wantNvof = !(nvofEnv != nullptr && std::string(nvofEnv) == "0");
+  if (wantNvof) {
+    std::string nvError;
+    if (!gpu->enableLumaFromColor(nvError)) {
+      logLine("NVOF disabled: %s", nvError.c_str());
+    } else {
+      uint32_t grid = 4;
+      if (const char* gridEnv = std::getenv("VDLSSG_ANR_NVOF_GRID")) {
+        const int parsed = std::atoi(gridEnv);
+        if (parsed == 1 || parsed == 2 || parsed == 4) grid = static_cast<uint32_t>(parsed);
+      }
+      auto nv = std::make_unique<vdlssg::NvOfMotion>();
+      if (!nv->init(gpu->device(), width, height, grid, nullptr, nvError)) {
+        logLine("NVOF disabled: %s", nvError.c_str());
+      } else {
+        nvof = std::move(nv);
+        logLine("NVOF enabled (grid %u)", grid);
+      }
+    }
+  }
 
   if (format.isYuv()) {
     fg::ColorFormat packed = format;
@@ -825,10 +871,75 @@ void AnrSession::Impl::shutdown() {
     }
   }
   params.reset();
+  nvof.reset();
   gpu.reset();
   initialized = false;
   // The provider module stays loaded on purpose, exactly like the DLSS-G proxy: unloading it while
   // another D3D12 device exists in the process has no upside.
+}
+
+bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool* fresh) {
+  std::fprintf(stderr, "diag_estimate_enter ready=%d\n", (int)nvofReady());
+  std::fflush(stderr);
+  if (!nvofReady()) return true;
+  // manualField：这一帧的运动来自宿主，估算器只负责亮度历史，不覆盖 motion 缓冲。
+  const bool manual = manualField;
+  // 0. 把 CPU 侧的当前帧拷进 colour 纹理：estimateMotion 由调用方在 fgUploadColor 之后调用，
+  //    但真正把上传缓冲复制到纹理的是 recordUploadColor，而 runPass 里的那一次还没轮到。
+  if (!gpu->begin(error)) return false;
+  gpu->recordUploadColor();
+  // 上一次的 current 槽现在成了这一帧的 reference 槽：合并进同一个 command list，省一次 submit。
+  if (nvofLumaPending) gpu->recordCopyCommon(nvof->luma(0), nvof->luma(1));
+  // 1. 当前帧 colour -> NVOF 的 current luma 槽。NVOF 的输入纹理由它自己保持 COMMON。
+  gpu->recordLumaFromColor(nvof->luma(1));
+  if (!gpu->endAndWait(error)) return false;
+
+  // 2. 有上一帧才测流；流的方向是 current -> previous，正好是引擎对“这一帧”的约定。
+  std::fprintf(stderr, "[diag] session about to call nvof->execute (prevValid=%d)\n",
+               (int)nvofPrevValid);
+  std::fflush(stderr);
+  bool measured = false;
+  std::fprintf(stderr, "diag_if_test prev=%d manual=%d\n", (int)nvofPrevValid, (int)manual);
+  std::fflush(stderr);
+  if (nvofPrevValid && !manual) {
+    std::string nvError;
+    std::fprintf(stderr, "diag_reached_branch\n");
+    std::fflush(stderr);
+    if (nvof->execute(*gpu, nvError)) {
+      measured = true;
+    } else {
+      std::fprintf(stderr, "[diag] nvof->execute failed: %s\n", nvError.c_str());
+      std::fflush(stderr);
+      // 驱动不可用不该让整条播放线失败：退回零场（等价于改动前的交叉淡化），并记住这个会话别再试。
+      logLine("NVOF disabled after a failed estimate: %s", nvError.c_str());
+      nvofDisabled = true;
+    }
+  }
+  // manual 时宿主刚传上来的场已经在缓冲里，别用零覆盖；其余情况（首帧、跳组、测流失败）要清空。
+  if (!measured && !manual) {
+    if (!vdlssg::fgZeroMotion(*gpu, error)) return false;
+  }
+  if (fresh != nullptr) *fresh = measured;
+  if (!measured) {
+    // 失败：历史被打断，下一组从零场重新播种，而不是拿一段不连续的亮度继续差。
+    nvofPrevValid = false;
+    nvofLumaPending = false;
+    return true;
+  }
+
+  // luma(1) 现在就是这一帧，下一次会通过上面的 roll 交给 reference 槽。
+  std::fprintf(stderr, "diag_before_seed prev=%d\n", (int)nvofPrevValid);
+  std::fflush(stderr);
+  nvofPrevValid = true;  // resetHistory 之外唯一的置真点
+  std::fprintf(stderr, "diag_seed_member at %p\n", (void*)&nvofPrevValid);
+  std::fprintf(stderr, "diag_seed_value=%d\n", (int)nvofPrevValid);
+  std::fflush(stderr);
+  std::fprintf(stderr, "diag_wrote_prev\n");
+  std::fflush(stderr);
+  nvofLumaPending = true;
+  std::fprintf(stderr, "diag_seeded_prevValid_1\n");
+  std::fflush(stderr);
+  return true;
 }
 
 bool AnrSession::Impl::runPass(bool reset, bool copyColor, bool copyMotion,
@@ -1028,12 +1139,16 @@ uint64_t AnrSession::newStream() {
 }
 
 void AnrSession::resetHistory() {
+  std::fprintf(stderr, "[diag] resetHistory called\n");
+  std::fflush(stderr);
   std::lock_guard<std::mutex> guard(g_lock);
   impl_->lastPairIndex = -1;
   impl_->lastPairValid = false;
   impl_->seededPairIndex = -1;
   impl_->pairSeeded = false;
   impl_->pushedFrames = 0;
+  impl_->nvofPrevValid = false;
+  impl_->nvofLumaPending = false;
 }
 
 ID3D12Device* AnrSession::device() const { return impl_->gpu != nullptr ? impl_->gpu->device() : nullptr; }
@@ -1076,11 +1191,15 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
 
   if (streamId != impl.cacheStreamId) {
     impl.cacheStreamId = streamId;
+    std::fprintf(stderr, "[diag] stream change -> %llu\n", (unsigned long long)streamId);
+    std::fflush(stderr);
     impl.lastPairIndex = -1;
     impl.lastPairValid = false;
     impl.seededPairIndex = -1;
     impl.pairSeeded = false;
     impl.pushedFrames = 0;
+    impl.nvofPrevValid = false;
+    impl.nvofLumaPending = false;
   }
 
   const bool samePair = impl.pairSeeded && pairIndex == impl.seededPairIndex;
@@ -1129,6 +1248,7 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // 2x (count==1) keeps the proven single-evaluate path, and YUV keeps the fused readback path.
   const bool useBatch = multiFrameCount > 1 && !yuv420;
 
+  bool nvofMotion = false;
   if (newFrame) {
     const double begin = nowMs();
     if (!vdlssg::fgUploadColor(*impl.gpu, cur, impl.width, impl.height, format, error)) {
@@ -1142,22 +1262,82 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     // history raced to the end of the clip and every slot returned the last pair's midpoint.
     impl.pushFrameId = impl.frameId++;
     ++impl.pushedFrames;
+    // 运动来源，按优先级：宿主给了这一帧的 mv；否则 NVOF 自己量；否则宿主没给全（mv 裁剪里缺
+    // 这一帧的场）就用零场，而不是沿用上一帧留下的缓冲。
+    // 自测量的是“这一帧 -> 上一次 push 的帧”，与引擎存下来的历史顺序一致；跳组（seek、滤镜重启）
+    // 会让两帧不再相邻，这时按首帧处理，先落一个零场再重新播种。
+    // 选运动来源：
+    //  * 宿主 mv 有这一帧的真值 -> 直接上传，估算器不参与；
+    //  * 估算器可用 -> 自己测（自己的亮度历史，与引擎存下的帧顺序一致）；
+    //  * 什么都没有 -> 零场。
+    // 测不出来时零场先跑几组再重试，而不是逐帧重试。宿主 mv 不做“真值”判断：剪辑/SVP 的场本来就
+    // 常是同一帧摊出来的恒零场或近似值，替它猜只会更糟。
+    const bool nv = impl.nvofReady();
+    impl.zeroMotion = false;
+    nvofMotion = false;
+    if (curMv != nullptr) {
+      const double begin = nowMs();
+      if (!vdlssg::fgUploadMotion(*impl.gpu, *curMv, error)) {
+        return false;
+      }
+      uploadMs += nowMs() - begin;
+      if (impl.nvofPrevValid || impl.nvofLumaPending) {
+        // 这个组的亮度历史不再跟随，回到自测时重新播种。
+        impl.nvofPrevValid = false;
+        impl.nvofLumaPending = false;
+      }
+    } else if (nv) {
+      if (impl.nvofPrevValid && impl.lastPairValid && pairIndex != impl.lastPairIndex + 1) {
+        impl.nvofPrevValid = false;
+        impl.nvofLumaPending = false;
+        impl.nvofArmed = true;
+      }
+      const double t0 = nowMs();
+      bool fresh = false;
+      // [diag] 进入估算前的历史状态：prevValid 一直是 0 说明上一组没有被标成“已播种”。
+      std::fprintf(stderr, "[diag] preEstimate mem=%p\n", (void*)&impl.nvofPrevValid);
+    std::fprintf(stderr, "[diag] preEstimate val=%d\n", (int)impl.nvofPrevValid);
+    if (std::getenv("VDLSSG_ANR_RESET_TRACE")) {
+      static int last = -1;
+      if (last != (int)impl.nvofPrevValid) {
+        std::fprintf(stderr, "[diag] prevValid changed %d -> %d\n", last,
+                     (int)impl.nvofPrevValid);
+        std::fflush(stderr);
+      }
+      last = (int)impl.nvofPrevValid;
+    }
+      std::fflush(stderr);
+      if (!impl.estimateMotion(error, false, &fresh)) {
+        return false;
+      }
+      uploadMs += nowMs() - t0;
+      if (fresh) {
+        impl.nvofFails = 0;
+      } else if (!impl.nvofArmed && impl.zeroMotion && impl.nvofFails < 8) {
+        // 最近几组都是零场：这一组也零着跑，等零场显示出来再悄悄重试一次。
+        ++impl.nvofFails;
+      } else {
+        impl.zeroMotion = false;
+        impl.nvofFails = 0;
+      }
+      nvofMotion = !impl.zeroMotion;
+      if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
+        std::fprintf(stderr, "[vanr] NVOF frame=%llu estimate=%.2f ms zero=%d\n",
+                     impl.pushFrameId, nowMs() - t0, (int)impl.zeroMotion);
+      }
+    } else {
+      impl.zeroMotion = true;
+    }
   }
 
-  const bool uploadCurMv = curMv != nullptr && !samePair;
-  if (uploadCurMv) {
-    const double begin = nowMs();
-    if (!vdlssg::fgUploadMotion(*impl.gpu, *curMv, error)) {
-      return false;
-    }
-    uploadMs += nowMs() - begin;
-  }
+  // 这一组的运动缓冲是否刚被写过：宿主场、自测场，或显式清零。
+  const bool copyMotion = !samePair && (curMv != nullptr || nvofMotion || impl.zeroMotion);
 
   bool batchBuilt = false;
   if (useBatch) {
     if (newFrame || !impl.batch.valid || impl.batch.pairIndex != pairIndex ||
         impl.batch.count != multiFrameCount || impl.batch.streamId != streamId) {
-      if (!impl.runPassBatch(firstPush, !samePair, uploadCurMv, multiFrameCount, impl.affineCur,
+      if (!impl.runPassBatch(firstPush, !samePair, copyMotion, multiFrameCount, impl.affineCur,
                              error)) {
         return false;
       }
@@ -1172,7 +1352,7 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     impl.passCopyMs = impl.batch.copyMs;
     (void)batchBuilt;
   } else {
-    if (!impl.runPass(firstPush, !samePair, uploadCurMv, multiFrameCount, multiFrameIndex,
+    if (!impl.runPass(firstPush, !samePair, copyMotion, multiFrameCount, multiFrameIndex,
                       impl.affineCur, error)) {
       return false;
     }

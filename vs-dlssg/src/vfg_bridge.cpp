@@ -43,7 +43,6 @@ struct Bridge {
   vfg::VfgSession* session = nullptr;
   std::unique_ptr<vdlssg::Dispatcher> dispatch;
   std::atomic<uint64_t> stream{1};
-  int64_t pair = 0;
   vdlssg_bridge_format in{};
   vdlssg_bridge_format out{};
   uint32_t max_multi = kMaxMulti;
@@ -214,7 +213,6 @@ int validate_inputs(Bridge* bridge, const vdlssg_bridge_input* in, vdlssg::WorkI
 
 void exec_ticket(void* owner, const vdlssg::WorkItem& work, vdlssg::TicketResult& out) {
   auto* bridge = static_cast<Bridge*>(owner);
-  bridge->pair = work.pair_index;
   vfgb::execute(bridge->gpu, work, out);
 }
 
@@ -292,8 +290,10 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
     return nullptr;
   }
   if (!session->prepare(err) || !vfgb::attach(gpu, session, err)) {
-    vfg::VfgSession::release(session, /*keep=*/false);
+    // The GPU stage unregisters its textures from the session's CUDA context, so it goes first;
+    // releasing the session first would destroy that context under it (close() has the same order).
     vfgb::destroy(gpu);
+    vfg::VfgSession::release(session, /*keep=*/false);
     set_error(error, error_cap, err);
     return nullptr;
   }
@@ -308,8 +308,9 @@ __declspec(dllexport) void* vdlssg_bridge_open(const vdlssg_bridge_desc* desc,
   bridge->dispatch = std::make_unique<vdlssg::Dispatcher>(kMaxOutstanding, &exec_ticket, bridge);
   if (!bridge->dispatch->valid()) {
     bridge->dispatch.reset();
-    vfg::VfgSession::release(session, /*keep=*/false);
+    // Same order as close(): the GPU stage unregisters against the session's live context.
     vfgb::destroy(gpu);
+    vfg::VfgSession::release(session, /*keep=*/false);
     delete bridge;
     set_error(error, error_cap, "the dispatch thread could not be started");
     return nullptr;
@@ -459,9 +460,10 @@ __declspec(dllexport) int vdlssg_bridge_reset(void* handle, char* error, uint32_
     set_last_error(bridge, err);
     return drained;
   }
-  // A seek makes the old pair history meaningless; the next submit starts a fresh stream.
+  // A seek makes the old pair history meaningless; the next submit starts a fresh stream. The shared
+  // handles mpv handed out for the old position die with it, so the caches keyed by them go too.
   bridge->stream.store(bridge->session->newStream());
-  bridge->pair = 0;
+  vfgb::reset_caches(bridge->gpu);
   bridge->dispatch->resume();
   return VDLSSG_OK;
 }

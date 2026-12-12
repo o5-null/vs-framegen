@@ -516,6 +516,13 @@ void SrSession::Impl::shutdown() {
     ownsNgx = false;
   }
   gpu.reset();
+  // 引擎包的 ini 还停在 srRaiseIniMode 写的 INT8 上（要等首次评估成功才恢复）。
+  // 会话在评估前就被关（SR 建链失败、或用户不再跑 SR）时在这里补恢复，否则文件被永久改写。
+  if (!g_srIniPendingPath.empty()) {
+    srRestoreIniMode(g_srIniPendingPath, g_srIniPendingPrevious);
+    g_srIniPendingPath.clear();
+    g_srIniPendingPrevious.clear();
+  }
 }
 
 bool SrSession::Impl::evaluateUploaded(bool reset, GenerateResult& result, std::string& error) {

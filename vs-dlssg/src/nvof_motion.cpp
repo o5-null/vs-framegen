@@ -160,7 +160,7 @@ bool NvOfMotion::registerResource(ID3D12Resource* resource, NvOFGPUBufferHandle*
 }
 
 bool NvOfMotion::init(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t grid,
-                      std::string& error) {
+                      NvOfMotion* lumaSource, std::string& error) {
   device_ = device;
   width_ = width;
   height_ = height;
@@ -231,7 +231,12 @@ bool NvOfMotion::init(ID3D12Device* device, uint32_t width, uint32_t height, uin
   }
 
   for (int i = 0; i < 2; ++i) {
-    if (!createTexture(width, height, DXGI_FORMAT_R8_UNORM, true, luma_[i], error)) return false;
+    if (lumaSource && lumaSource->luma(i)) {
+      // 借用别人的 luma：同一张 R8 纹理、同一个设备的 GPU 句柄，不占第二份显存。
+      luma_[i] = lumaSource->luma(i);
+    } else if (!createTexture(width, height, DXGI_FORMAT_R8_UNORM, true, luma_[i], error)) {
+      return false;
+    }
     if (!registerResource(luma_[i].Get(), &lumaHandle_[i], error)) return false;
   }
   if (!createTexture(outWidth_, outHeight_, DXGI_FORMAT_R16G16_SINT, false, flow_, error)) {
@@ -263,26 +268,25 @@ bool NvOfMotion::init(ID3D12Device* device, uint32_t width, uint32_t height, uin
 
 bool NvOfMotion::executeRaw(Gpu& gpu, const uint8_t** field, uint32_t* pitch) {
   // luma 由调用方在别的 list 里写好；这里的输入栅栏值是 0，等于"已经完成"。
+  return executeRawFenced(gpu, fence_.Get(), 0, field, pitch);
+}
+
+bool NvOfMotion::executeRawFenced(Gpu& gpu, ID3D12Fence* inputFence, uint64_t inputFenceValue,
+                                  const uint8_t** field, uint32_t* pitch) {
   (void)gpu;
-  // [diag] execute 一旦进入就打印，用于区分“路径没走到”和“走到了但写零”。
-  std::fprintf(stderr, "[diag] execute entered\n");
-  std::fflush(stderr);
-  std::fprintf(stderr, "[diag] sizes w=%u h=%u out=%ux%u\n", width_, height_, outWidth_,
-               outHeight_);
   if (!of_ || !lumaHandle_[0] || !lumaHandle_[1] || !flowHandle_) {
     return false;
   }
-  // [diag] 逐个检查，定位哪一个句柄为空。
-  std::fprintf(stderr, "[diag] handles of=%p l0=%p l1=%p flow=%p\n", (void*)of_,
-               (void*)lumaHandle_[0], (void*)lumaHandle_[1], (void*)flowHandle_);
+  // 上一次调用把读回缓冲 Map 着留给调用方的放大，这里要先解映射再复写。
+  readback_->Unmap(0, nullptr);
 
-  NV_OF_FENCE_POINT inputFence{fence_.Get(), 0};
+  NV_OF_FENCE_POINT inputFencePoint{inputFence, inputFenceValue};
   NV_OF_EXECUTE_INPUT_PARAMS_D3D12 in{};
   in.inputFrame = lumaHandle_[1];       // current frame
   in.referenceFrame = lumaHandle_[0];   // previous frame
   in.disableTemporalHints = NV_OF_TRUE;  // independent frame pairs from a player
   in.numFencePoints = 1;
-  in.fencePoint = &inputFence;
+  in.fencePoint = &inputFencePoint;
 
   const uint64_t outputValue = ++fenceValue_;
   NV_OF_FENCE_POINT outputFence{fence_.Get(), outputValue};

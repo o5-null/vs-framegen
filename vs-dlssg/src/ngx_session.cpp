@@ -1840,7 +1840,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   if (engine == Engine::Dlss && motion != MotionMode::Off) {
     std::unique_ptr<NvOfMotion> nv(new NvOfMotion());
     std::string nvError;
-    if (!nv->init(gpu->device(), width, height, 4, nvError)) {
+    if (!nv->init(gpu->device(), width, height, 4, nullptr, nvError)) {
       if (motion == MotionMode::Nvof) {
         error = "NVOF: " + nvError;
         return false;

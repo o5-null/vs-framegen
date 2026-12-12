@@ -437,6 +437,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+// RGB -> 8-bit luma for the optical-flow front end. Unlike kLumaShader above (which copies a YUV luma
+// plane the shared bridge already has), this one reads the engine's colour texture directly, so it
+// serves sessions whose only input is RGB. NVOF wants an R8_UNORM grayscale plane, which is what the
+// UAV write of a [0,1] value stores.
+const char* kRgbToLumaShader = R"(
+Texture2D<float4> Src : register(t0);
+RWTexture2D<float> Dst : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  const float3 rgb = Src.Load(int3(id.xy, 0)).rgb;
+  // Rec. 709 weights: the field only needs stable structure, not colorimetric exactness.
+  Dst[id.xy] = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+)";
+
 // Scene-cut probe: average |luma delta| over a 16x16 grid of tiles. Each thread owns one tile and
 // walks it with a stride of two, so 640x360 costs a few thousand samples per pair.
 const char* kCutDiffShader = R"(
@@ -2050,6 +2066,124 @@ void Gpu::recordLuma(int slot, ID3D12Resource* dst) {
   transition(shareIn_[slot].Get(), shareInState_[slot], D3D12_RESOURCE_STATE_COMMON);
 }
 
+bool Gpu::enableLumaFromColor(std::string& error) {
+  if (lumaFromColorPso_) return true;
+  // Two descriptor tables: one SRV (the colour texture) and one UAV (NVOF's grayscale input).
+  D3D12_DESCRIPTOR_RANGE srv{};
+  srv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  srv.NumDescriptors = 1;
+  srv.BaseShaderRegister = 0;
+  D3D12_DESCRIPTOR_RANGE uav{};
+  uav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+  uav.NumDescriptors = 1;
+  uav.BaseShaderRegister = 0;
+
+  D3D12_ROOT_PARAMETER params[2]{};
+  params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  params[0].DescriptorTable.NumDescriptorRanges = 1;
+  params[0].DescriptorTable.pDescriptorRanges = &srv;
+  params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  params[1].DescriptorTable.NumDescriptorRanges = 1;
+  params[1].DescriptorTable.pDescriptorRanges = &uav;
+
+  D3D12_ROOT_SIGNATURE_DESC rd{};
+  rd.NumParameters = 2;
+  rd.pParameters = params;
+  ComPtr<ID3DBlob> sig, sigError;
+  HRESULT r = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigError);
+  if (FAILED(r)) {
+    error = hr("D3D12SerializeRootSignature (luma)", r);
+    return false;
+  }
+  r = device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                   IID_PPV_ARGS(&lumaFromColorRoot_));
+  if (FAILED(r)) {
+    error = hr("CreateRootSignature (luma)", r);
+    return false;
+  }
+
+  ComPtr<ID3DBlob> code, compileError;
+  const HRESULT cr = D3DCompile(kRgbToLumaShader, strlen(kRgbToLumaShader), "kRgbToLumaShader",
+                                nullptr, nullptr, "main", "cs_5_0",
+                                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &compileError);
+  if (FAILED(cr)) {
+    error = std::string("kRgbToLumaShader: ") +
+            (compileError ? static_cast<const char*>(compileError->GetBufferPointer())
+                          : "compile failed");
+    return false;
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+  pd.pRootSignature = lumaFromColorRoot_.Get();
+  pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+  if (FAILED(device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&lumaFromColorPso_)))) {
+    error = "CreateComputePipelineState (luma) failed";
+    return false;
+  }
+
+  D3D12_DESCRIPTOR_HEAP_DESC hd{};
+  hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  hd.NumDescriptors = 2;
+  hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+  if (FAILED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&lumaFromColorHeap_)))) {
+    error = "CreateDescriptorHeap (luma) failed";
+    return false;
+  }
+  return true;
+}
+
+void Gpu::recordLumaFromColor(ID3D12Resource* dst) {
+  if (!lumaFromColorPso_ || !dst) return;
+  // NVOF owns its input texture and expects it in COMMON before and after the dispatch.
+  D3D12_RESOURCE_STATES dstState = D3D12_RESOURCE_STATE_COMMON;
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  transition(dst, dstState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+  ID3D12DescriptorHeap* heaps[] = {lumaFromColorHeap_.Get()};
+  list_->SetDescriptorHeaps(1, heaps);
+  list_->SetComputeRootSignature(lumaFromColorRoot_.Get());
+  list_->SetPipelineState(lumaFromColorPso_.Get());
+
+  const UINT inc =
+      device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_CPU_DESCRIPTOR_HANDLE h = lumaFromColorHeap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+  sd.Format = colorFormat_;
+  sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.Texture2D.MipLevels = 1;
+  device_->CreateShaderResourceView(color_.Get(), &sd, h);
+  h.ptr += inc;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+  ud.Format = DXGI_FORMAT_R8_UNORM;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device_->CreateUnorderedAccessView(dst, nullptr, &ud, h);
+
+  D3D12_GPU_DESCRIPTOR_HANDLE g = lumaFromColorHeap_->GetGPUDescriptorHandleForHeapStart();
+  list_->SetComputeRootDescriptorTable(0, g);
+  g.ptr += inc;
+  list_->SetComputeRootDescriptorTable(1, g);
+  list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  barrier.UAV.pResource = dst;
+  list_->ResourceBarrier(1, &barrier);
+  transition(dst, dstState, D3D12_RESOURCE_STATE_COMMON);
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COMMON);
+}
+
+void Gpu::recordCopyCommon(ID3D12Resource* dst, ID3D12Resource* src) {
+  if (!dst || !src) return;
+  // Both handles belong to the caller (NVOF's luma slots), which keep them in COMMON.
+  D3D12_RESOURCE_STATES dstState = D3D12_RESOURCE_STATE_COMMON;
+  D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_COMMON;
+  transition(src, srcState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  transition(dst, dstState, D3D12_RESOURCE_STATE_COPY_DEST);
+  list_->CopyResource(dst, src);
+  transition(src, srcState, D3D12_RESOURCE_STATE_COMMON);
+  transition(dst, dstState, D3D12_RESOURCE_STATE_COMMON);
+}
+
 void Gpu::recordLumaDiff() {
   if (!shareCutPso_ || !shareIn_[0] || !shareIn_[1] || !diffTex_ || !diffReadback_) return;
   transition(shareIn_[0].Get(), shareInState_[0],
@@ -2361,6 +2495,29 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
   } else if (copyMotion) {
     copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
   }
+  if (std::getenv("VDLSSG_ANR_MV_DIAG") != nullptr) {
+    void* p = nullptr;
+    D3D12_RANGE none{0, 0};
+    if (SUCCEEDED(motionUpload_->Map(0, &none, &p)) && p != nullptr) {
+      const uint16_t* h = static_cast<const uint16_t*>(p);
+      const size_t rowU16 = motionFootprint_.Footprint.RowPitch / 2;
+      double su = 0.0, sv = 0.0;
+      uint32_t n = 0, nz = 0;
+      for (uint32_t y = 0; y < motionHeight_; y += 16) {
+        for (uint32_t x = 0; x < motionWidth_; x += 16) {
+          const uint16_t* q = h + size_t(y) * rowU16 + size_t(x) * 2;
+          su += vdlssg::halfToFloat(q[0]);
+          sv += vdlssg::halfToFloat(q[1]);
+          if (q[0] || q[1]) ++nz;
+          ++n;
+        }
+      }
+      motionUpload_->Unmap(0, nullptr);
+      std::fprintf(stderr, "[diag] single copyMotion=%d mean uv=(%.3f,%.3f) nonzero=%.1f%%\n",
+                   (int)copyMotion, n ? su / n : 0.0, n ? sv / n : 0.0,
+                   n ? 100.0 * nz / n : 0.0);
+    }
+  }
   // Every evaluation wants both targets in UNORDERED_ACCESS; the tracked state makes this the first
   // one a no-op, so the depth/motion planes above only land before the first evaluate of the pass.
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2421,6 +2578,14 @@ bool Gpu::enableResident(std::string& error) {
     error = "the engine textures were not created";
     return false;
   }
+  // 失败回滚：半建成的槽位既不 export 也不 Reset 的话，下一次 enableResident 会在已占用的
+  // 句柄值上再 CreateSharedHandle（覆盖 NT 句柄 → 泄漏），资源也一直占着显存。
+  struct Rollback {
+    Gpu* gpu;
+    ~Rollback() {
+      if (!gpu->residentReady_) gpu->releaseResident(true);
+    }
+  } rollback{this};
   // Colour and output share the back-buffer format; the motion field is the runtime's R16G16_FLOAT.
   const DXGI_FORMAT colorFmt = colorFormat_;
   const struct {
@@ -2560,7 +2725,21 @@ void Gpu::recordResidentCopyOut(uint64_t cudaValue) {
   if (residentFence_ && cudaValue) queue_->Signal(residentFence_.Get(), cudaValue);
 }
 
-Gpu::~Gpu() {
+Gpu::~Gpu() { releaseResident(false); }
+
+/* 释放常驻槽位的 NT 句柄与资源。/cudaImports==true 时槽位可能已被 CUDA 通过 importExternalMemory
+ * 持有，拆句柄前先排空本队列并等 GPU 空闲，避免在飞拷贝读已拆映射。 */
+void Gpu::releaseResident(bool cudaImports) {
+  if (cudaImports && queue_ && residentFence_) {
+    // Signal + SetEventOnCompletion 走 fence，不依赖队列接口版本（ID3D12CommandQueue 没有 SetEvent）。
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (done) {
+      if (SUCCEEDED(queue_->Signal(residentFence_.Get(), ++residentFenceValue_)) &&
+          SUCCEEDED(residentFence_->SetEventOnCompletion(residentFenceValue_, done)))
+        WaitForSingleObject(done, 2000);
+      CloseHandle(done);
+    }
+  }
   // The NT handles are plain kernel objects; the resources release their share entries themselves.
   for (ResidentBuffer& b : resident_) {
     if (b.handle) CloseHandle(b.handle);
@@ -2569,6 +2748,8 @@ Gpu::~Gpu() {
   }
   if (residentFenceHandle_) CloseHandle(residentFenceHandle_);
   residentFenceHandle_ = nullptr;
+  residentFenceExported_ = false;
+  residentReady_ = false;
 }
 
 void Gpu::recordPostEvaluate() {
