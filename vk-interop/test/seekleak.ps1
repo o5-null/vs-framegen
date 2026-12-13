@@ -19,11 +19,12 @@ param(
     [string]$EnvList = "",
     [string]$MsgLevel = "all=info",
 [switch]$NoConfig,
-    [int]$SampleMs = 400
+    [int]$SampleMs = 400,
+    [string]$Pack = "E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident"
 )
 
 $ErrorActionPreference = "Stop"
-$pack = "E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident"
+$pack = $Pack
 $lua = "E:\code\dlssg-vfi\vk-interop\test\seekleak.lua"
 $outDir = "E:\code\dlssg-vfi\vk-interop\results\seekleak"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null

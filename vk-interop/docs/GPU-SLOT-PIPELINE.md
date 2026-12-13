@@ -1,4 +1,7 @@
 # GPU 帧槽与流水线设计（vf_vsgpu / vf_vapoursynth_gpu）
+  `hwdec_vulkan.c:43` 装的是 `ra_vulkan` 的锁，libplacebo 不经过它。需在 VO 侧统一。
+| D22 | `vs-src/src/core/vscore.cpp` `VSCore::freeCore()` 不复检存活节点：Python 侧脚本 globals 已销毁、但仍有节点停在 `refs==1 && consumers==0`（实测 `vsgpucopy.Cadence` 与 `vsgpucopy.Scene` 每代各 1 个），无人再释放 → `Input` 实例永不 `freeFilter` → core 永不析构 → VkDevice + 分配器每 seek 多留一代 | I1/I3 | **已修（2026-12-14）**：vscode.h 加 `allNodes` 注册表 + `reapOrphans()`，`freeCore()` 在 `threadPool->waitForDone()` 后回收「refs==1 且无消费者」的节点（触发点是 pyx 退休表在下一个 freeScript 开头调 `freeCore`，此刻脚本环境已销毁，不会误杀 Python 仍持有的节点；`clearCoreCaches` 阶段做同样的事会早一步误杀）。修后 20 seek：`unload done: in_node_active=0` ×21、`[vsreap] freed 2` ×21、device created/deleted 21/21、`still alive after freeScript` 0、nvidia-smi 驻留 1962→3591 MiB 无逐 seek 台阶 |
+# GPU 帧槽与流水线设计（vf_vsgpu / vf_vapoursynth_gpu）
 
 > 本文记录「槽 + 时间线信号量」这套帧路径的**设计意图与不变量**。改这两个滤镜前先读本文和
 > `AGENTS.md` §3；代码与本文冲突时，先判断是哪一边错了，不要直接改代码去迁就现状。
