@@ -58,7 +58,10 @@ Resident = _Gpu_Chain.resident if _Gpu_Chain else Resident
 # 色彩标识：在链最前面（CPU 帧、属性可写）把 primaries/transfer/matrix/range
 # 钉到每一帧上，GPU 链与 vsxexport 导出会一路带到 VO；否则 VO 按 SDR 猜，
 # 插帧开了画面却发灰/像没插。
-video_in = k7f.color_carrier(video_in)
+# 色彩取值在构图期只取一次（源帧还在 CPU 上、属性可写），后面的 color_carrier 与
+# FRAMEGEN_VPY 共用同一份：否则 RGB 转换那一步连取两回首帧，属性与 init 假帧撞车
+_SrcColor = k7f.VPY_CLIP_COLOR(video_in) if hasattr(k7f, 'VPY_CLIP_COLOR') else None
+video_in = k7f.color_carrier(video_in, values = _SrcColor) if _SrcColor else k7f.color_carrier(video_in)
 
 clip = _Gpu_Chain.head(video_in, "vdlssg") if _Gpu_Chain else video_in
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
@@ -73,6 +76,7 @@ out = k7f.FRAMEGEN_VPY(
 	preset=Preset, pre_h=Pre_H, gpu=Gpu, log=Log,
 	sr=Sr, sr_order=Sr_Order, stats=Stats,
 	stack=bool(Resident),
+	color=_SrcColor,
 )
 out = core.std.GPUDownload(out) if Resident == 1 else out
 # 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
