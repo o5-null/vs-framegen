@@ -95,3 +95,26 @@ __pycache__/
 /tools/mpv_threadwatch/out*/
 /tools/mpv_threadwatch/__pycache__/
 # vk-interop 工作区按子树白名单入库，忽略规则见 vk-interop/.gitignore
+
+# ── 一次性调试产物（2026-12-13 清理）────────────────────────────────
+# 探针 vpy（_pilot_* / _probe_* / _t* / _r82_*）只在本地实验用，保留 4 个有意义的
+# （MEMC_DLSSG_SR_PROBE.vpy / _vfg_nofg.vpy / _vfg_noscene.vpy）
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_pilot_*
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_probe_*
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_t2.vpy
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_t3.vpy
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_t4.vpy
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_t_a.vpy
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_t_b.vpy
+/vk-interop/dev/mpv-playkit-resident/portable_config/vs/_r82_cpu_*.vpy
+# 一次性比对脚本与临时目录
+/_scratch/
+/cdb.zip
+/nul
+# vs-fg 本地打包产物（发布后由 repos/dist 统一管理）
+/vs-fg/dist/
+# vs-fg 一次性探针输出（文本/二进制，均非源码）
+/vs-fg/test/E
+/vs-fg/test/*.txt
+/vs-fg/test/probe/*.txt
+/vs-fg/test/*.bin

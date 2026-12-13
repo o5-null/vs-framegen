@@ -98,3 +98,15 @@ desktop.ini
 
 # �����ڴ���ת��
 /test/*_err.txt
+
+# ---- 一次性探针 vpy（2026-12-13 清理）：白名单之上再排除 ----
+/dev/mpv-playkit-resident/portable_config/vs/_pilot_*
+/dev/mpv-playkit-resident/portable_config/vs/_probe_*
+/dev/mpv-playkit-resident/portable_config/vs/_t2.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_t3.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_t4.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_t_a.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_t_b.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_r82_cpu_*.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_t_plain.vpy
+/dev/mpv-playkit-resident/portable_config/vs/_trace.vpy
