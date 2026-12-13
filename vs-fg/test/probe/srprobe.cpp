@@ -400,6 +400,20 @@ void dumpFrame(const char* path, const uint8_t* base, const D3D12_PLACED_SUBRESO
   }
   std::fclose(f);
   std::printf("wrote %s (%ux%u RGB float32)\n", path, outW, outH);
+  std::fflush(stdout);
+  if (std::getenv("SRPROBE_CRASH_GUARD")) {
+    // Bisect helper: the SR evaluator runs against the loaded DLLs (no chain-loading shim), so the
+    // process may die on the runtime's own free. Hang here instead of exiting, to tell a crash
+    // inside NGX from one in the probe's clean-up.
+    std::FILE* f = std::fopen("crash_guard.txt", "wb");
+    if (f) {
+      std::fprintf(f, "reached the guard\n");
+      std::fclose(f);
+    }
+    std::printf("crash guard: hanging instead of exiting\n");
+    std::fflush(stdout);
+    for (;;) Sleep(1000);
+  }
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -755,6 +769,7 @@ int wmain(int argc, wchar_t** argv) {
               "mean|sr - catmullrom| = %.4f\n",
               srMin, srMax, srMean / n, srVsBilinear / n, srVsBicubic / n);
   std::printf("=> feature created and evaluated; see docs for how the numbers were read\n");
+
   dumpFrame("sr_out.bin", base, fp, outW, outH);
 
   NVSDK_NGX_D3D12_ReleaseFeature(feature);

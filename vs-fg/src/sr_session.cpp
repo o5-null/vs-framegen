@@ -30,6 +30,9 @@ using Microsoft::WRL::ComPtr;
 std::mutex g_srLock;
 SrSession* g_srSession = nullptr;
 int g_srRefCount = 0;
+// True while the session is kept across filters (keepSessionAcrossFilters) with nobody using it:
+// the next acquire() may reuse it as it is, and a preset change may destroy it.
+bool g_srIdle = false;
 
 // ------------------------------------------------------------------ process-wide NGX lifetime
 //
@@ -140,6 +143,10 @@ struct SrSession::Impl {
 
   uint32_t width = 0;
   uint32_t height = 0;
+  // The [SuperResolution] preset the ini held when this session was built ('K' / 'M' / 'L').
+  // Part of the acquire() key: another letter needs another feature, the proxy reads the pack's ini
+  // only while it loads.
+  char presetLetter = 0;
   // Geometry of the planes the caller uploads. The frame generator sets these to the clip's size,
   // which with sr_order 0 is smaller than width/height (the engine's size).
   uint32_t srcWidth = 0;
@@ -200,6 +207,7 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   format = config.format;
   camera = config.camera;
   log = config.log;
+  presetLetter = config.srPreset;
 
   if (outWidth < width || outHeight < height) {
     error = "vdlssg sr: the SR target " + std::to_string(outWidth) + "x" +
@@ -222,12 +230,17 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   // laid on top of it: srIn_/srDepth_/srMotion_ take the source size, srOut_ the target size.
   // The device is the frame generator's whenever that session is up: NGX binds its CUDA kernel
   // chains per device, and a second device in the same process made every evaluate fail with
-  // NvAPI_D3D12_LaunchCuKernelChain status -1 (docs/sr-performance.md). Only when this session is
-  // the first one in the process (a script that uses SR without frame generation) does it make a
-  // device of its own, and NGX is initialised on that one.
+  // NvAPI_D3D12_LaunchCuKernelChain status -1 (docs/sr-performance.md). So a device of its own is
+  // only made when this session is the first one in the process AND nothing is shared with it.
   const auto clockInit = std::chrono::steady_clock::now();
   gpu.reset(new Gpu());
   ID3D12Device* shared = srSharedDevice();
+  // DLAA (target == source) releases its source-size upload family through the resample path, and
+  // that path corrupts the heap when it runs on the frame generator's device: measured 0xC0000374
+  // in this process and inside srprobe, while a device of the SR session's own is clean. It is the
+  // shared-device-only case below, so DLAA always makes its own device and only evicts the frame
+  // generator's when that one has not published it yet (see the shutdown of the old session).
+  const bool srAtSource = outWidth == width && outHeight == height;
   // The queue is a DIRECT one, like the standalone probe: NGX's kernel chain launch rejects a
   // compute queue on this driver with nvapi status -1.
   const auto makeOwnGpu = [&] {
@@ -237,13 +250,17 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   // The proxy is what installs the vendor runtime and tells the backend that this process wants SR,
   // so it is always loaded before NGX is initialised -- never after, as VDLSSG_SR_VARIANT=1 once
   // tried: a device created ahead of the load changed nothing and the ini had to be raised too late.
+  // The preset goes in first: srLoadProxy() writes it into the pack's ini, which the proxy reads as
+  // it loads, so this session's feature is built for the letter the caller asked for.
+  srSetPreset(config.srPreset);
   srLoadProxy(config.proxyDir, config.log);
-  const bool ok = shared ? gpu->initShared(shared, width, height, width, height,
-                                           DXGI_FORMAT_R16G16B16A16_FLOAT, error,
-                                           D3D12_COMMAND_LIST_TYPE_DIRECT)
-                         : makeOwnGpu();
+  const bool ok = shared && !srAtSource
+                      ? gpu->initShared(shared, width, height, width, height,
+                                        DXGI_FORMAT_R16G16B16A16_FLOAT, error,
+                                        D3D12_COMMAND_LIST_TYPE_DIRECT)
+                      : makeOwnGpu();
   if (!ok) return false;
-  deviceShared = shared != nullptr;
+  deviceShared = shared != nullptr && !srAtSource;
   gpu->setProfiling(true);
 
   if (!gpu->enableSuperResolution(width, height, outWidth, outHeight, error)) return false;
@@ -252,7 +269,8 @@ bool SrSession::Impl::init(const fg::Config& config, std::string& error) {
   // filter measures its own start-up with the session's clock, so the log can tell the two apart.
   if (log) {
     FGLOG_I("vdlssg sr", "device %s in %.1f ms",
-                 shared ? "shared with the frame generator" : "created for the SR session",
+                 deviceShared ? "shared with the frame generator"
+                              : "created for the SR session",
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                            clockInit)
                      .count());
@@ -320,14 +338,18 @@ bool SrSession::Impl::srCreateFeature(NVSDK_NGX_Handle*& created, NVSDK_NGX_Para
     return false;
   }
 
-  // The quality value is a hint about the upscale ratio; MaxPerf is the widest one and is what the
-  // probe validated. The declared target size decides what actually comes back.
+  // The quality value is a hint about the upscale ratio; it is normally the widest tier (MaxPerf,
+  // what the probe validated) and the declared target size decides what actually comes back. At the
+  // render resolution itself the runtime is only reached through the DLAA tier: MaxPerf at a ratio of
+  // 1.0 makes it keep working on a picture larger than the target, and the process dies on free.
   NVSDK_NGX_DLSS_Create_Params create{};
   create.Feature.InWidth = width;
   create.Feature.InHeight = height;
   create.Feature.InTargetWidth = outWidth;
   create.Feature.InTargetHeight = outHeight;
-  create.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+  create.Feature.InPerfQualityValue = width == outWidth && height == outHeight
+                                          ? NVSDK_NGX_PerfQuality_Value_DLAA
+                                          : NVSDK_NGX_PerfQuality_Value_MaxPerf;
   // The pack's INT8 cubins cover only the HDR + low-resolution-motion family
   // (int8_mvlo_hdr_res_hdr_sm_86); the LDR family is refused by design. Declaring both flags is what
   // routes the frame to that cubin set instead of the runtime's own kernels (see
@@ -399,11 +421,16 @@ bool SrSession::Impl::evaluateUploaded(bool reset, GenerateResult& result, std::
   eval.InRenderSubrectDimensions.Height = height;
 
   const auto tEval = clockNow();
+  // DLAA: the runtime runs at the render resolution, so its output is already the picture's size and
+  // nothing is thrown away. (Asking for a scale of 1.0 as well trips an internal check of the runtime
+  // and ends the process on free, measured on this pack.)
+  if (outWidth == width && outHeight == height) params->Set("DLSS.Render.Preset.DLAA", 1);
   // The header helper (NGX_D3D12_EVALUATE_DLSS_EXT -> EvaluateFeature_C) is what srprobe validates
   // with on this pack. An earlier attempt to reach the runtime through the reference-callback
   // export resolved to the NGX core's own generic path instead, which is where the CUDA kernel
   // chain launch failed with nvapi status -1; on a mismatch compare against srprobe.cpp, not this.
   const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSS_EXT(gpu->list(), feature, params, &eval);
+  params->Set("DLSS.Render.Preset.DLAA", 0);
   const auto tEvalEnd = clockNow();
   // A result outside the SDK's own enum (0xBAD00007 .. 0xBAD0001F) is the runtime asking to be called
   // again: it paused the evaluation instead of failing and left the command list open, so `r` names
@@ -460,10 +487,30 @@ SrSession* SrSession::acquire(const fg::Config& config, std::string& error) {
   std::lock_guard<std::mutex> guard(g_srLock);
   const uint32_t outW = config.srWidth ? config.srWidth : config.width;
   const uint32_t outH = config.srHeight ? config.srHeight : config.height;
+  // The preset lives in the engine pack's ini and is read by the proxy while it loads, so a session
+  // built for another letter cannot be nudged: it has to be rebuilt. The key therefore includes it,
+  // which is what lets a filter rebuild (menu change / seek) switch K / M / L without restarting.
+  const char preset = config.srPreset;
+  if (g_srSession && g_srIdle && g_srSession->impl_->presetLetter != preset) {
+    // Idle, and for another engine-pack preset: destroy it so the lines below rebuild.
+    delete g_srSession;
+    g_srSession = nullptr;
+    g_srIdle = false;
+  }
+  if (g_srSession && g_srIdle) {
+    // An idle session from an earlier filter that matches this one: hand it out again.
+    Impl& s = *g_srSession->impl_;
+    s.camera = config.camera;
+    s.log = config.log;
+    ++g_srRefCount;
+    g_srIdle = false;
+    return g_srSession;
+  }
   if (g_srSession) {
     Impl& s = *g_srSession->impl_;
     if (s.width == config.width && s.height == config.height && s.outWidth == outW &&
-        s.outHeight == outH && s.format.sameLayout(config.format)) {
+        s.outHeight == outH && s.format.sameLayout(config.format) &&
+        s.presetLetter == preset) {
       // Per-call knobs follow the filter that is now being served (they are read per evaluate).
       s.camera = config.camera;
       s.log = config.log;
@@ -489,53 +536,45 @@ SrSession* SrSession::acquire(const fg::Config& config, std::string& error) {
 }
 
 // DLAA is the same feature at the input size: the texture family is the source's, and the only knob
-// left is sharpness. The caller's Config describes a shared pipeline, so it is copied and pinned to
-// the source before init (a plain acquire() with sr == the source would make out < width on the
-// sr_order 0 path, which init refuses).
+// left is sharpness. The filter names its own target geometry, so nothing has to be pinned here --
+// acquire() already keys on (source, target, layout), and "target == source" is exactly the DLAA
+// case. Sharing one implementation keeps a session reusable across the SR / DLAA switch of the same
+// clip instead of tearing it down and rebuilding on every filter change.
 SrSession* SrSession::acquireDlaa(const fg::Config& config, float sharpness, std::string& error) {
-  fg::Config dlaa = config;
-  dlaa.srWidth = config.width;
-  dlaa.srHeight = config.height;
-  dlaa.srSrcWidth = config.width;
-  dlaa.srSrcHeight = config.height;
-  dlaa.srOrder = 1;
-  dlaa.sharpness = sharpness;
+  SrSession* session = acquire(config, error);
+  if (!session) return nullptr;
   std::lock_guard<std::mutex> guard(g_srLock);
-  if (g_srSession) {
-    Impl& s = *g_srSession->impl_;
-    if (s.width == config.width && s.height == config.height && s.outWidth == config.width &&
-        s.outHeight == config.height && s.format.sameLayout(config.format)) {
-      s.camera = config.camera;
-      s.log = config.log;
-      s.sharpness = sharpness;
-      ++g_srRefCount;
-      return g_srSession;
-    }
-    if (g_srRefCount > 0) {
-      error = "vdlssg sr: only one source size, target size and pixel layout per process is "
-              "supported (restart with a single configuration)";
-      return nullptr;
-    }
-    delete g_srSession;
-    g_srSession = nullptr;
-  }
-  std::unique_ptr<SrSession> session(new SrSession());
-  if (!session->impl_->init(dlaa, error)) return nullptr;
   session->impl_->sharpness = sharpness;
-  g_srSession = session.release();
-  g_srRefCount = 1;
-  return g_srSession;
+  return session;
 }
+
+char SrSession::srPreset() const { return impl_->presetLetter; }
 
 void SrSession::release(SrSession* session) {
   if (!session) return;
   std::lock_guard<std::mutex> guard(g_srLock);
   if (session != g_srSession) return;
-  if (--g_srRefCount > 0) return;
+  if (g_srRefCount > 0) --g_srRefCount;
+  if (g_srRefCount > 0) return;
   if (!fg::keepSessionAcrossFilters()) {
     g_srSession = nullptr;
     delete session;
+  } else {
+    // Kept for the next filter: mark it idle so acquire() can reuse it without rebuilding, and so a
+    // preset change may safely destroy it.
+    g_srIdle = true;
   }
+}
+
+// Idle session out, on purpose: a different [SuperResolution] preset cannot be applied to a live
+// feature, so the caller drops it and lets the next acquire() rebuild against the new ini value.
+// g_srRefCount is 0 here, otherwise it would not be idle.
+void SrSession::reset() {
+  std::lock_guard<std::mutex> guard(g_srLock);
+  if (!g_srSession || g_srRefCount > 0) return;
+  delete g_srSession;
+  g_srSession = nullptr;
+  g_srIdle = false;
 }
 
 uint64_t SrSession::newStream() {

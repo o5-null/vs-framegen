@@ -7,9 +7,15 @@
 
 namespace vdlssg {
 
-// "Mode=M-INT8" (this project's sm86 INT8 kernels, the default) or "Mode=M-FP16" when
-// VDLSSG_SR_MODE names another family -- used only for A/B timing/quality comparison.
+// The [SuperResolution] Mode value this run asks for. Default "Mode=K-INT8"; srSetPreset() (fed by
+// the vpy option sr_preset=K|M|L) names another preset, and VDLSSG_SR_MODE (e.g. M-FP16) overrides
+// both for A/B comparisons. The preset is per session, so changing it needs a filter rebuild but not
+// a restart: the ini is raised again before the next srLoadProxy().
 std::string srIniMode();
+
+// Names the preset the next srRaiseIniMode()/srIniMode() should use: 'K', 'M' or 'L'
+// (case-insensitive). 0 clears it back to the default (K). Called before srLoadProxy().
+void srSetPreset(char letter);
 
 // Sidecar that parks the original file while the mode is raised: <ini>.vdlssg-orig.
 std::wstring srIniBackupPath(const std::wstring& iniPath);

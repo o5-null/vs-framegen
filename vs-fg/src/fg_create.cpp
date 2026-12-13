@@ -11,6 +11,7 @@
 #include "fg_types.h"
 #include "profiles.h"
 #include "fg_log.h"
+#include "sr_preset.h"
 
 #ifdef FG_RESIDENT_BUILD
 #include FG_RESIDENT_HEADER
@@ -305,10 +306,39 @@ bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int
   // "dlaa" is a word, not a size: it is the one legitimate no-target spelling, so it is recognised
   // before the size parser runs (that parser rejects anything without digits).
   bool dlaa = false;
+  // With multi=1 nothing is interpolated, so the upscale is the whole job and the order has no
+  // meaning: 0 is kept because that is the mode whose session machinery this path reuses. Otherwise
+  // the default is 1: interpolate at the source size, upscale every delivered frame on the way out.
+  // sr_order is validated below, after the target has been resolved.
+  int orderValue = 0;
+  bool orderGiven = false;
   if (srGiven) {
     std::string text(srArg);
     for (char& c : text) c = char(std::tolower(static_cast<unsigned char>(c)));
     dlaa = text == "dlaa";
+  }
+  {
+    int orderErr = 0;
+    const int64_t requested = vsapi->mapGetInt(in, "sr_order", 0, &orderErr);
+    if (orderErr == 0) {
+      orderGiven = true;
+      if (!srGiven) {
+        error = "sr_order only applies together with sr";
+        return false;
+      }
+      if (multi == 1) {
+        // There is no interpolation left for the order to describe.
+        error = "sr_order describes where the upscale sits relative to interpolation, and multi=1 "
+                "interpolates nothing; drop one of the two";
+        return false;
+      }
+      if (requested != 0 && requested != 1) {
+        error = "sr_order must be 0 (upscale each source frame, then interpolate) or 1 (interpolate "
+                "first, then upscale every output frame), got " + std::to_string(requested);
+        return false;
+      }
+      orderValue = int(requested);
+    }
   }
   if (srGiven) {
     if (engine != Engine::Dlss) {
@@ -358,33 +388,16 @@ bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int
     }
     if (!dlaa) {
       // Auto: a capped axis stops at the first axis that reaches its cap, and an uncapped one
-      // follows the source aspect ratio -- never a stretch. A target that does not outgrow the
-      // source has nothing to upscale, so the pass is dropped rather than rejected: a stored menu
-      // value that went stale when the clip changed size must not fail the whole chain.
-      if ((outWidth != 0 && outWidth <= uint32_t(width)) ||
-          (outHeight != 0 && outHeight <= uint32_t(height))) {
+      // follows the source aspect ratio -- never a stretch -- while a lone target (bare number,
+      // "1080", "1920x1080") scales proportionally with both axes needed. A target whose resulting
+      // box is not one pixel larger than the source has nothing to upscale, so the pass is dropped
+      // rather than rejected: a stored menu value that went stale when the clip changed size must
+      // not fail the whole chain.
+      if (outWidth <= srcW && outHeight <= srcH) {
         outWidth = 0;
         outHeight = 0;
       }
     }
-  }
-
-  err = 0;
-  const int64_t order = vsapi->mapGetInt(in, "sr_order", 0, &err);
-  if (err == 0 && !srGiven) {
-    error = "sr_order only applies together with sr";
-    return false;
-  }
-  if (err == 0 && multi == 1) {
-    // There is no interpolation left for the order to describe.
-    error = "sr_order describes where the upscale sits relative to interpolation, and multi=1 "
-            "interpolates nothing; drop one of the two";
-    return false;
-  }
-  if (err == 0 && order != 0 && order != 1) {
-    error = "sr_order must be 0 (upscale each source frame, then interpolate) or 1 (interpolate "
-            "first, then upscale every output frame), got " + std::to_string(order);
-    return false;
   }
 
   config.srWidth = outWidth;
@@ -393,10 +406,31 @@ bool readSuperResolution(const VSAPI* vsapi, const VSMap* in, Engine engine, int
   // the engine at the target, so the sessions that walk those planes need their real geometry.
   config.srSrcWidth = uint32_t(width);
   config.srSrcHeight = uint32_t(height);
-  // With multi=1 nothing is interpolated, so the upscale is the whole job and the order has no
-  // meaning: 0 is kept because that is the mode whose session machinery this path reuses. Otherwise
-  // the default is 1: interpolate at the source size, upscale every delivered frame on the way out.
-  config.srOrder = err == 0 ? int(order) : (multi == 1 ? 0 : 1);
+  config.srOrder = orderGiven ? orderValue : (multi == 1 ? 0 : 1);
+  return true;
+}
+
+// [SuperResolution] preset. The engine pack offers K / M / L; the letter decides which kernels and
+// which shaping table the proxy installs, so it is a session-level choice (the ini is raised before
+// the proxy loads). Default K is the DLSS 4.5 default; M was this project's previous fixed choice.
+// Naming it without sr is not an error: the value is remembered and only an actual SR / DLAA pass
+// uses it, so a menu can set the preset before choosing a target.
+bool readSrPreset(const VSAPI* vsapi, const VSMap* in, Engine engine, fg::Config& config,
+                  std::string& error) {
+  int err = 0;
+  const char* arg = vsapi->mapGetData(in, "sr_preset", 0, &err);
+  if (err != 0 || !arg || !*arg) return true;
+  if (engine != Engine::Dlss) {
+    error = std::string("sr_preset only applies to vdlssg (DLSS SR); this plugin is ") +
+            engineName(engine);
+    return false;
+  }
+  const char letter = vdlssg::srPresetLetter(arg);
+  if (!letter) {
+    error = std::string("sr_preset must be K, M or L, got \"") + arg + "\"";
+    return false;
+  }
+  config.srPreset = letter;
   return true;
 }
 
@@ -639,6 +673,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     if (!readPreset(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
         !readSharpness(vsapi, in, engine, config, error) ||
+        !readSrPreset(vsapi, in, engine, config, error) ||
         !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -702,9 +737,39 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   data->srOrder = config.srOrder;
   // DLAA is the SR pass at the source size: an explicit sr with no surviving target. The node keeps
   // the clip's geometry, and sr_order 0 keeps its meaning (the engine already runs at that size).
-  data->srDlaa = config.srWidth == 0 && srRequested(vsapi, in);
+  const bool dlaaAsked = config.srWidth == 0 && srRequested(vsapi, in);
+  // DLAA next to the frame generator corrupts the heap when the session is released (0xC0000374,
+  // measured): the source-size pass hands its result back through a path that fails on a device
+  // the generator shares. Until that is fixed, multi > 1 runs without the DLAA pass: the generator
+  // keeps its interpolation and only DLAA is dropped, said once, here, as a warning.
+  data->srDlaa = false;
+  if (dlaaAsked && data->multi > 1) {
+    FGLOG_W(FG_NS,
+            "dlaa is not available with frame generation in this build (multi=%d): the DLSS SR "
+            "pass at the source size is disabled. Name a target resolution to use SR, or use "
+            "multi=1 for DLAA alone.",
+            data->multi);
+  }
   data->srSharpness = config.sharpness;
   data->srConfig = config;
+  // DLSS SR only consumes RGBS (sr_session.cpp refuses YUV). Asked for an SR pass on a YUV clip, say
+  // so once, here, and let every frame run the plain frame generator: failing every frame of a
+  // playback chain is much worse than losing the upscale.
+  if ((config.srWidth || data->srDlaa) && config.format.isYuv()) {
+    data->srUnavailable = true;
+    FGLOG_W(FG_NS,
+            "sr is asked for but the source is %s: DLSS SR wants RGBS, running without it "
+            "(put a RGBS conversion in front of this filter)",
+            config.format.isYuv() ? "YUV" : "unsupported");
+    if (config.srWidth) {
+      config.srWidth = 0;
+      config.srHeight = 0;
+      data->srWidth = 0;
+      data->srHeight = 0;
+      data->vi.width = 0;
+      data->vi.height = 0;
+    }
+  }
   if (config.srWidth) {
     data->vi.width = int(config.srWidth);
     data->vi.height = int(config.srHeight);

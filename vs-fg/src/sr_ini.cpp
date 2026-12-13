@@ -1,5 +1,6 @@
 // The engine pack's ini handling: see sr_ini.h.
 #include "sr_ini.h"
+#include "sr_preset.h"
 #include "fg_log.h"
 
 #include <Windows.h>
@@ -10,22 +11,42 @@
 
 namespace vdlssg {
 
-// Raises the [SuperResolution] Mode the session needs while the proxy loads; see srRaiseIniMode.
-// Default is M-INT8 (this project's sm86 INT8 kernels). VDLSSG_SR_MODE=M-FP16 selects
-// NVIDIA's own FP16 kernels instead -- used only for A/B timing/quality comparison.
-std::string srIniMode() {
-  static const std::string mode = []() -> std::string {
-    const char* env = std::getenv("VDLSSG_SR_MODE");
-    if (env && (env[0] == 'M' || env[0] == 'L')) return std::string("Mode=") + env;
-    return std::string("Mode=M-INT8");
-  }();
-  return mode;
+// The preset this run asks for, as the ini spells it ("Mode=K-INT8"). K is the DLSS 4.5 default;
+// M is the INT8 precision tier this project always used; L is the INT8 performance tier. The preset
+// is a per-session choice: srRaiseIniMode() writes it before the proxy loads, so a rebuilt filter
+// picks up a new letter without restarting the process. The letter comes from the VS option
+// sr_preset (Config::srPreset, which defaults to K); VDLSSG_SR_PRESET still overrides it for A/B runs.
+static const char* g_srPresetMode = nullptr;
+
+void srSetPreset(char letter) {
+  static std::string mode;
+  if (letter && srPresetLetter(std::string(1, letter))) {
+    mode = std::string("Mode=") + char(std::toupper(static_cast<unsigned char>(letter))) + "-INT8";
+    g_srPresetMode = mode.c_str();
+  } else {
+    g_srPresetMode = nullptr;
+  }
 }
 
-// Moves the pack's `[SuperResolution] Mode` to M-FP16 and returns the line it replaced, so the file
-// can be put back exactly. Off leaves SR alone (the runtime then picks NVIDIA's own family, which
-// rejects an LDR frame on this GPU with 0xbad00005 -- docs/sr-capability-2026-11-30.md); M-FP16 runs
-// the pack's preset-M shaping through NVIDIA's kernels, which is the combination that starts.
+std::string srIniMode() {
+  // VDLSSG_SR_MODE stays the sharper override: it names a complete mode string (M-FP16, L-INT8),
+  // which is what A/B comparisons and the srprobe use.
+  const char* env = std::getenv("VDLSSG_SR_MODE");
+  if (env && (env[0] == 'M' || env[0] == 'L' || env[0] == 'K')) return std::string("Mode=") + env;
+  const char* envPreset = std::getenv("VDLSSG_SR_PRESET");
+  if (envPreset && srPresetLetter(envPreset)) {
+    return std::string("Mode=") + char(std::toupper(static_cast<unsigned char>(envPreset[0]))) +
+           "-INT8";
+  }
+  if (g_srPresetMode) return g_srPresetMode;
+  return "Mode=K-INT8";
+}
+
+// Moves the pack's `[SuperResolution] Mode` to the preset this run asks for and returns the line it
+// replaced, so the file can be put back exactly. Off leaves SR alone (the runtime then picks
+// NVIDIA's own family, which rejects an LDR frame on this GPU with 0xbad00005 --
+// docs/sr-capability-2026-11-30.md); the INT8 modes run this project's kernels, which is the
+// combination that starts.
 // The section is located through its `[header]` so the earlier `Mode=` (the DLSS-G runtime source)
 // is never touched.
 // The backend reads its ini when the proxy loads, so the mode is raised for the duration of that
@@ -74,9 +95,12 @@ void srRestoreIniMode(const std::wstring& iniPath, const std::string& previous) 
   std::fclose(f);
   const size_t header = text.find("[SuperResolution]");
   if (header == std::string::npos) return;
-  const size_t at = text.find(srIniMode(), header);
+  // The value this run asks for: the same string srRaiseIniMode() wrote, so the file is put back
+  // even though the preset (and so srIniMode()) may already name another one.
+  const std::string current = srIniMode();
+  const size_t at = text.find(current, header);
   if (at == std::string::npos) return;
-  text.replace(at, srIniMode().size(), previous);
+  text.replace(at, current.size(), previous);
   if (_wfopen_s(&f, iniPath.c_str(), L"wb") != 0 || !f) return;
   std::fwrite(text.data(), 1, text.size(), f);
   std::fclose(f);

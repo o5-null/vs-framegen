@@ -313,6 +313,11 @@ void Gpu::recordColorToPassColor() {
   recordedSrWrite_ = D3D12_RESOURCE_STATE_COPY_DEST;
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 
+  // A view already at the target (a 1080p clip upscaled to 1080p -- DLAA, or a target the source
+  // already meets) goes in 1:1. The resample below reads as many source rows/columns as the output
+  // has pixels, which would walk past the picture at an equal size.
+  if (width_ == srOutWidth_ && height_ == srOutHeight_) return;
+
   // The engine's output is at the source size, so stretch it to the SR target instead of leaving
   // the corners of the target untouched.
   recordResample(srIn_.Get(), srInState_, width_, height_, srOut_.Get(), srOutState_, srOutWidth_,

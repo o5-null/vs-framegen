@@ -1,6 +1,9 @@
 """Quick contract test for the new sr spelling: cap semantics, DLAA and sharpness.
 
 Usage: python new_sr.py CAPW CAPH SHARP     (source is 640x360, IsRGBS asserted by the plugin)
+On a crash the exit code is the one Windows gives it (0xC0000374 heap corruption), not a Python
+traceback: these faults bypass VapourSynth. Set NOCLEAN=1 to skip deleting the SR session, which
+is the step the DLAA case dies in (the process then exits through os._exit and the code is 0).
 """
 import os
 import sys
@@ -53,7 +56,24 @@ for i in range(out.num_frames):
         flat.append(i)
     means.append(float(planes[0].mean()))
 
+if os.environ.get("NOOSE"):
+    # Exit through the normal path, so teardown destructors run (os._exit skips them and used to
+    # mask a crash on release). print() before it: the Release behaviour checked here is
+    # keepSessionAcrossFilters, off by default.
+    raise SystemExit(1 if flat else 0)
+
+if os.environ.get("NOCLEAN"):
+    print(f"sr={cap!r} sharp={sharp} -> {out.width}x{out.height} frames={out.num_frames} "
+          f"degenerate={flat} mean={means[0]:.4f} (kept alive)")
+    sys.stdout.flush()
+    os._exit(1 if flat else 0)
+
 print(f"sr={cap!r} sharp={sharp} -> {out.width}x{out.height} frames={out.num_frames} "
       f"degenerate={flat} mean={means[0]:.4f}")
 sys.stdout.flush()
+if os.environ.get("SLOWEXIT"):
+    # Exit through the interpreter's teardown: VapourSynth frees the graph, the plugin destroys the
+    # SR session, and NGX runs its own cleanup. os._exit skips that and reports success even when
+    # the release corrupts the heap, which is how a 0xC0000374 used to look like a clean run.
+    raise SystemExit(1 if flat else 0)
 os._exit(1 if flat else 0)

@@ -116,9 +116,18 @@ VSFrame* upscaleFrame(const VSAPI* vsapi, FilterData* data, const VSFrame* src,
                       const PlaneView* mv, const PlaneView* nextMv, int mvWidth, int mvHeight) {
   // The filter's own session is the frame generator's; the SR session is a second, separately sized
   // one, shared process-wide like it is. acquire() is reference counted and rebuilds only when the
-  // size or layout changes, so this costs a lock and a compare per frame.
+  // size, layout or [SuperResolution] preset changes, so this costs a lock and a compare per frame.
   std::string error;
   auto config = data->srConfig;
+  // The preset lives in the engine pack's ini and is read by the proxy while it loads, so an idle
+  // session built for another letter cannot be nudged: it is destroyed here and acquire() below
+  // rebuilds against the new value. That is what makes sr_preset apply on a filter rebuild.
+  if (auto* live = SrSession::acquire(config, error)) {
+    const bool same = live->srPreset() == config.srPreset;
+    SrSession::release(live);
+    if (!same) SrSession::reset();
+  }
+  error.clear();
   auto* session = data->srDlaa ? SrSession::acquireDlaa(config, data->srSharpness, error)
                                : SrSession::acquire(config, error);
   if (!session) {
@@ -192,8 +201,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       vsapi->requestFrameFilter(srcA, data->mvNode, frameCtx);
     }
     // DLAA sharpens every delivered frame, interpolated or not: the sr_order 1 branch below walks
-    // one pair for its fields, and the upscale-only branch is always slot 0.
-    if (data->srWidth && data->srOrder == 1 && !upscaleOnly) {
+    // one pair for its fields, and the upscale-only branch is always slot 0. A DLAA pass that was
+    // refused at creation (YUV source, or next to a frame generator) asks for no field.
+    if (data->srDlaa && !upscaleOnly) {
       const int mvOff = kFeedAhead ? 1 : 0;
       vsapi->requestFrameFilter(srcA + mvOff, data->mvNode ? data->mvNode : data->node, frameCtx);
       if (srcA + 1 + mvOff < data->numFrames) {
@@ -254,6 +264,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // come before the slot test below: with mult == 1 every frame is slot 0, and that branch hands
   // the picture on untouched, which is exactly what this mode must not do.
   if (upscaleOnly) {
+    if (data->srUnavailable) {
+      // The SR pass cannot run on this clip at all: pass the picture through untouched instead of
+      // failing every frame. `a` is the frame already fetched above.
+      return const_cast<VSFrame*>(a);
+    }
     const VSFrame* field = nullptr;
     PlaneView mv{};
     if (data->mvNode) {
@@ -597,7 +612,13 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // SR side pass: an explicit `sr` with no target is DLAA, and `sr_order 1` upscales every output
   // frame after interpolation. Both run the SR session on the frame being delivered; only the first
   // changes the size (and marks itself), the second copies across to a target-sized frame. sr_order 0
-  // needs nothing here: its engine already ran at the target.
+  // needs nothing here: its engine already ran at the target. srUnavailable means the SR pass was
+  // refused at creation (YUV source), so the frame is delivered as it is.
+  if (data->srUnavailable) {
+    releasePair(vsapi, pair);
+    fg::markFrame(out, vsapi, 1, FB_NONE, 0, slot);
+    return out;
+  }
   if (data->srDlaa || (data->srWidth && data->srOrder == 1)) {
     // The field has to describe the picture being upscaled. Without kFeedAhead the picture is the
     // pair's own interpolation, between a and b, so a's field is its backward history. With kFeedAhead

@@ -117,6 +117,10 @@ struct FilterData {
   // Everything SrSession::acquire needs, so the upscale pass can find the same session the engine
   // path uses. Only srWidth/srHeight differ from the frame generator's config.
   fg::Config srConfig;
+  // Set when an SR pass cannot be requested for this clip at all (a SR source that is not RGBS: the
+  // session refuses YUV and the chain would otherwise fail on every frame). Checked once in
+  // fg_create.cpp; a frame then runs the plain frame generator instead of erroring out.
+  bool srUnavailable = false;
 #ifdef FG_RESIDENT_BUILD
   // The GPU bridge's state for this filter instance (FG_RESIDENT_STAGE_HEADER); null on the CPU
   // path. Kept as void* so this header carries no CUDA or Vulkan includes: only the bridge's own

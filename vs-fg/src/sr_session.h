@@ -53,11 +53,21 @@ class SrSession {
   // rather than silently reallocating the first clip's textures.
  public:
   static SrSession* acquire(const fg::Config& config, std::string& error);
-  // A session for DLAA: the same DLSS pass run at the input size, where the sharpness knob (not an
-  // upscale) is what the call is for. Keyed like acquire() and refused if a different target or
-  // sharpness is already up, because the process runs one SR feature at a time.
+  // A DLSS pass at exactly the input size, where the sharpness knob (not an upscale) is what the
+  // call is for. Same session as acquire(): the feature and its textures are identical, only
+  // sharpness is a per-call knob, so a live session is reused and the call is cheap.
   static SrSession* acquireDlaa(const fg::Config& config, float sharpness, std::string& error);
+
+  // The [SuperResolution] preset this session was created with ('K' / 'M' / 'L', or 0 when the
+  // session predates the preset handling). A caller compares it with the one it wants and rebuilds
+  // when they differ, which is what makes sr_preset take effect on a filter rebuild.
+  char srPreset() const;
   static void release(SrSession* session);
+  // Drops the idle session and everything it holds (the device, the NGX lease, the feature). The
+  // engine pack's [SuperResolution] preset is read by the proxy while it loads, so it cannot be
+  // changed on a live feature: the caller calls this when the wanted preset differs from the live
+  // session's, and the next acquire() rebuilds against the new ini value.
+  static void reset();
 
   // One frame, entirely on the GPU: `src` and `mv` are already in the session's colour and motion
   // textures, or -- when `src.data[0]` is null -- they are the planes to upload. The upscaled

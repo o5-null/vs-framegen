@@ -227,6 +227,9 @@ struct Config {
   //   1 = FG first (the default): interpolation runs at the source size and every delivered frame,
   //       interpolated ones included, is upscaled on the way out
   int srOrder = 1;
+  // [SuperResolution] preset the session asks for: 'K' (default), 'M' or 'L'. It is per session --
+  // the engine pack's ini is raised before the proxy loads -- so a filter rebuild switches it.
+  char srPreset = 'K';
   // DLSS sharpness (0 = the runtime's own default, which is what has always been passed; positive
   // sharpens, negative softens; the SDK documents -1..1). Carried into InSharpness of every SR
   // evaluation, which is the only place it can be applied.
