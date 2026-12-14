@@ -48,6 +48,19 @@ class VfgSession {
   // Interpolate `count` in-betweens from the two source slots into output slots 0..count-1. Runs on the
   // lane's stream and returns after the stream has finished, so the outputs are readable right away.
   bool generateDevice(uint32_t count, std::string& error);
+  // Same submission without the host join: every run records an event on the lane's stream, and the
+  // caller keeps outputs readable by its own waits. deviceDstEvent(slot) is meant for cuStreamWaitEvent
+  // on the consumer's stream (fromDstSlot does that); markDstRead records that the consumer finished
+  // reading a slot, so the lane's stream waits for it before a later run overwrites the slot.
+  // The host join is not dropped, only moved: the next submission still waits for the previous round
+  // before it re-binds SrcImage0/1 (the SDK's own pair state is not documented as safe to reset while
+  // runs are queued; the CPU batch path never rebinds before its runs finished).
+  bool generateDeviceAsync(uint32_t count, std::string& error);
+  void* deviceDstEvent(int slot) const;  // CUevent, ready to pass to cuStreamWaitEvent
+  bool markDstRead(int slot, void* stream, std::string& error);
+  // Order the caller's stream after the most recent round: the pair's runs are still reading shared[0/1],
+  // so a source upload overwriting them has to wait (a stream wait, the host does not block).
+  bool waitDeviceRuns(void* stream, std::string& error);
 
   // Interpolates between prev and cur. The effect is stateless between runs: multiFrameCount/multiFrameIndex
   // are turned into a time position t = index / (count + 1), so every index can be asked for on its own.

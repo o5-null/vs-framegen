@@ -114,6 +114,7 @@ struct CudaApi {
   int (*streamCreate)(CUstream*, unsigned) = nullptr;
   int (*streamDestroy)(CUstream) = nullptr;
   int (*streamSynchronize)(CUstream) = nullptr;
+  int (*streamWaitEvent)(CUstream, CUevent, unsigned) = nullptr;
   int (*eventCreate)(CUevent*, unsigned) = nullptr;
   int (*eventRecord)(CUevent, CUstream) = nullptr;
   int (*eventSynchronize)(CUevent) = nullptr;
@@ -155,6 +156,7 @@ struct CudaApi {
     ok &= get(streamCreate, "cuStreamCreate");
     ok &= get(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
     ok &= get(streamSynchronize, "cuStreamSynchronize");
+    ok &= get(streamWaitEvent, "cuStreamWaitEvent");
     ok &= get(eventCreate, "cuEventCreate");
     ok &= get(eventRecord, "cuEventRecord");
     ok &= get(eventSynchronize, "cuEventSynchronize");
@@ -305,6 +307,15 @@ struct VfgSession::Impl {
     CUdeviceptr src[2] = {};    // the shared source surfaces (device memory by default; see createLane)
     CUdeviceptr dst[8] = {};    // one output surface per in-between (count is at most 7)
     CUevent done[8] = {};       // one event per in-between: serve i waits for frame i, not for the whole stream
+    // 设备路径自己的一套事件，不与 done[] 混用：done[i] 在 CPU batch 路径里是"run + D2H 拷回"完成后记的
+    // （issue() 在 memcpyDtoHAsync 之后 record，tween() 再 eventSynchronize 它才 unpack），设备路径只在 run
+    // 之后记，两套语义共用一个数组会互相把对方的完成点提前。outDone[i] = 设备路径 dst[i] 的 run 完成；
+    // outRead[i] = 消费方读完 dst[i]（滤镜的拷贝内核之后在自己的流上 record），重写该槽前的排序依据。
+    CUevent outDone[8] = {};
+    CUevent outRead[8] = {};
+    bool outDoneKnown[8] = {};  // outDone[i] 是否已被 record 过（同上：未记录的事件不拿去等）
+    bool outReadKnown[8] = {};  // 同上，消费方的读事件
+    unsigned outCount = 0;      // 最近一次设备提交用掉的槽数（0 表示还没提交过）
     VfgImage imgSrc[2], imgDst[8];  // descriptors stay alive for as long as the effect can read them
   };
 
@@ -349,6 +360,12 @@ struct VfgSession::Impl {
     CUcontext prev = nullptr;
     cuda.ctxPushCurrent(l.ctx);
     for (auto& ev : l.done)
+      if (ev)
+        cuda.eventDestroy(ev);
+    for (auto& ev : l.outDone)
+      if (ev)
+        cuda.eventDestroy(ev);
+    for (auto& ev : l.outRead)
       if (ev)
         cuda.eventDestroy(ev);
     if (l.effect && nvf.destroy)
@@ -519,7 +536,8 @@ struct VfgSession::Impl {
     for (int i = 0; i < 8; i++) {
       if (cuda.memAlloc(&l.dst[i], frameBytes) != 0)
         return fail(error, "out of device memory for the frame buffers");
-      if (cuda.eventCreate(&l.done[i], 0) != 0)
+      if (cuda.eventCreate(&l.done[i], 0) != 0 || cuda.eventCreate(&l.outDone[i], 0) != 0 ||
+          cuda.eventCreate(&l.outRead[i], 0) != 0)
         return fail(error, "a CUDA event could not be created");
       if (nvf.imageInit(&l.imgDst[i], w, h, pitch, reinterpret_cast<void*>(l.dst[i]), pf, ct,
                         kVfgInterleaved, kVfgCuda) != 0)
@@ -552,11 +570,31 @@ struct VfgSession::Impl {
     return true;
   }
 
+  // 上一轮提交的 run 可能还在队列里。重绑 SrcImage0/1（或改 FrameMultiplier 开新一对）之前等它的最后一笔：
+  // 同一条流顺序执行，最后一笔完成即全部完成。这就是"延迟的那次 join"，主机只在这里停一次；
+  // 之所以不能也推迟到事件上：SDK 的"一对"是重绑源图时开的，它在执行期读这份绑定/内部对状态，
+  // 而 CPU batch 路径（bindPair）从来是在上一对全部 serve 完之后才重绑，没有证据说明在飞时重绑安全。
+  bool waitOutDone(Lane& l, std::string& error) {
+    if (l.outCount == 0 || !l.outDone[l.outCount - 1])
+      return true;
+    const double t0 = timing ? nowMs() : 0.0;
+    if (cuda.eventSynchronize(l.outDone[l.outCount - 1]) != 0)
+      return fail(error, "the previous in-betweens did not finish");
+    if (timing)
+      std::fprintf(fglog::debug_stream(), "[vvfg] device prev wait %.2f ms\n", nowMs() - t0);
+    return true;
+  }
+
   // The native-filter bridge needs the lane (and its interop context) before it registers a texture, and
   // then it copies into shared[2] / dst[8] directly. Those surfaces are plain linear device memory, which
   // is exactly what NvCVImage_Init wants, so the bridge path shares them with the CPU path instead of
   // allocating a second set of frames.
-  bool tweenDevice(unsigned count, std::string& error) {
+  //
+  // wait=true keeps the pre-2026-12-14 contract ("returns after the stream has finished"): the bridge and
+  // the pilot copy dst[] themselves right after this call. wait=false (generateDeviceAsync, the resident
+  // filter) only submits and records one event per run; the consumer orders itself with deviceDstEvent()
+  // / markDstRead() instead of a whole-stream drain.
+  bool tweenDevice(unsigned count, bool wait, std::string& error) {
     if (count < 1 || count > 7)
       return fail(error, "the number of in-betweens is out of range");
     if (!ensureLane(error))
@@ -565,9 +603,11 @@ struct VfgSession::Impl {
     CUcontext prevCtx = nullptr;
     if (cuda.ctxPushCurrent(l.ctx) != 0)
       return fail(error, "the CUDA context could not be bound");
-    bool ok = nvf.setU32(l.effect, "FrameMultiplier", count + 1) == 0;
-    if (!ok)
+    bool ok = waitOutDone(l, error);
+    if (ok && nvf.setU32(l.effect, "FrameMultiplier", count + 1) != 0) {
+      ok = false;
       error = "NVIDIA Video Frame Generation: FrameMultiplier was refused";
+    }
     if (ok && nvf.setImage(l.effect, "SrcImage0", &l.imgSrc[0]) != 0) {
       ok = false;
       error = "NVIDIA Video Frame Generation: SrcImage0 was refused";
@@ -581,24 +621,42 @@ struct VfgSession::Impl {
       error = "NVIDIA Video Frame Generation: ShotChange was refused";
     }
     for (unsigned i = 0; ok && i < count; i++) {
+      // 这一槽可能还被消费方（滤镜的拷贝内核）读着：让 lane 流等它读完再写，否则 run 会覆盖正在被读的
+      // 输出面。没人读过（或读的事件还没记过）就没什么可等，直接提交。
+      if (l.outReadKnown[i] && cuda.streamWaitEvent(l.stream, l.outRead[i], 0) != 0) {
+        ok = false;
+        error = "NVIDIA Video Frame Generation: an output slot's reader could not be waited for";
+        break;
+      }
       if (nvf.setImage(l.effect, "DstImage0", &l.imgDst[i]) != 0) {
         ok = false;
         error = "NVIDIA Video Frame Generation: DstImage0 was refused";
-      } else if (nvf.setU32(l.effect, "FrameIndex", i + 1) != 0) {
+        break;
+      }
+      if (nvf.setU32(l.effect, "FrameIndex", i + 1) != 0) {
         ok = false;
         error = "NVIDIA Video Frame Generation: FrameIndex was refused";
-      } else if (nvf.run(l.effect, 0) != 0) {
+        break;
+      }
+      if (nvf.run(l.effect, 0) != 0) {
         ok = false;
         error = "NVIDIA Video Frame Generation: the run failed";
+        break;
       }
+      if (cuda.eventRecord(l.outDone[i], l.stream) != 0) {
+        ok = false;
+        error = "NVIDIA Video Frame Generation: recording an in-between event failed";
+        break;
+      }
+      l.outDoneKnown[i] = true;
+      l.outCount = i + 1;
     }
-    // The bridge reads the output surfaces with its own copies right after this call, so the stream has
-    // to be drained here (NvVFX_Run only enqueues).
-    if (ok && cuda.streamSynchronize(l.stream) != 0) {
+    // NvVFX_Run only enqueues. The blocking callers need the whole round done before they read dst[].
+    if (ok && wait && l.outCount > 0 && cuda.eventSynchronize(l.outDone[l.outCount - 1]) != 0) {
       ok = false;
       error = "NVIDIA Video Frame Generation: the in-betweens did not finish";
     }
-    // The bridge wrote shared[0/1] itself; the CPU path's frame cache must not trust them any more.
+    // The device path wrote shared[0/1] itself; the CPU path's frame cache must not trust them any more.
     sharedIndex[0] = sharedIndex[1] = -1;
     batchPair = -1;
     pairCount = 0;
@@ -1050,7 +1108,7 @@ bool VfgSession::generateDevice(uint32_t count, std::string& error) {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> guard(s.lock);
   const double t0 = nowMs();
-  if (!s.tweenDevice(count, error)) {
+  if (!s.tweenDevice(count, true, error)) {
     if (error.empty())
       error = "vvfg: the device in-betweens failed";
     return false;
@@ -1058,6 +1116,73 @@ bool VfgSession::generateDevice(uint32_t count, std::string& error) {
   if (s.timing)
     std::fprintf(fglog::debug_stream(), "[vvfg] device tween count=%u %.2f ms\n", count, nowMs() - t0);
   return true;
+}
+
+// 只提交，不做整条流的主机等待：每个 run 之后 `outDone[i]` 已在 lane 流上记好，消费方用
+// deviceDstEvent()/markDstRead() 自己排序，主机只在下一次提交重绑源图前等一轮（见 tweenDevice）。
+bool VfgSession::generateDeviceAsync(uint32_t count, std::string& error) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  const double t0 = nowMs();
+  if (!s.tweenDevice(count, false, error)) {
+    if (error.empty())
+      error = "vvfg: the device in-betweens failed";
+    return false;
+  }
+  if (s.timing)
+    std::fprintf(fglog::debug_stream(), "[vvfg] device submit count=%u %.2f ms\n", count, nowMs() - t0);
+  return true;
+}
+
+void* VfgSession::deviceDstEvent(int slot) const {
+  if (!impl_->lane || slot < 0 || slot >= 8)
+    return nullptr;
+  if (!impl_->lane->outDoneKnown[slot])
+    return nullptr;  // 这一槽还没有 run 记过完成事件，没什么可等
+  return static_cast<void*>(impl_->lane->outDone[slot]);
+}
+
+// 消费方读完 dst[slot]（它自己的拷贝内核已排进 stream）之后记事件；lane 流下一次写该槽前等它。
+bool VfgSession::markDstRead(int slot, void* stream, std::string& error) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.lane || slot < 0 || slot >= 8 || !stream)
+    return true;  // 还没绑定或槽号越界：没有消费可记
+  Impl::Lane& l = *s.lane;
+  CUcontext prevCtx = nullptr;
+  if (s.cuda.ctxPushCurrent(l.ctx) != 0) {
+    error = "NVIDIA Video Frame Generation: the CUDA context could not be bound";
+    return false;
+  }
+  const bool ok = s.cuda.eventRecord(l.outRead[slot], static_cast<CUstream>(stream)) == 0;
+  if (ok)
+    l.outReadKnown[slot] = true;
+  else
+    error = "NVIDIA Video Frame Generation: recording a finished dst read failed";
+  s.cuda.ctxPopCurrent(&prevCtx);
+  return ok;
+}
+
+// 让调用方的流排在最近一轮 run 之后（GPU 侧等待，不阻塞主机）：源上传要覆写 shared[0/1] 时用。
+bool VfgSession::waitDeviceRuns(void* stream, std::string& error) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.lane || !stream)
+    return true;
+  Impl::Lane& l = *s.lane;
+  const unsigned n = l.outCount;
+  if (n == 0)
+    return true;  // 还没有设备提交，没什么可排
+  CUcontext prevCtx = nullptr;
+  if (s.cuda.ctxPushCurrent(l.ctx) != 0) {
+    error = "NVIDIA Video Frame Generation: the CUDA context could not be bound";
+    return false;
+  }
+  const bool ok = s.cuda.streamWaitEvent(static_cast<CUstream>(stream), l.outDone[n - 1], 0) == 0;
+  if (!ok)
+    error = "NVIDIA Video Frame Generation: the source upload could not be ordered after the runs";
+  s.cuda.ctxPopCurrent(&prevCtx);
+  return ok;
 }
 
 bool VfgSession::generate(const PlaneView& prev, const PlaneView& cur, const PlaneView*, const PlaneView*,

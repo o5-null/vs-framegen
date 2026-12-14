@@ -386,7 +386,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   int dstSlot = 0;
   if (prepared && haveCadence) {
     if (stage->cadenceG != pairA || stage->cadenceK != int(run)) {
-      if (!data->session->generateDevice(uint32_t(mult - 1), error))
+      // 提交即可：从 fromDstSlot 到 publishOutput 都在 stage.stream 上用事件排队，主机不再等整条
+      // lane 流；重叠的是本帧的转换、拷贝与发布，输出仍按 publishOutput 的语义"发布即可读"。
+      if (!data->session->generateDeviceAsync(uint32_t(mult - 1), error))
         prepared = false;
       else {
         stage->cadenceG = pairA;
@@ -394,7 +396,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       }
     }
     dstSlot = pos - 1;
-  } else if (prepared && !data->session->generateDevice(1, error)) {
+  } else if (prepared && !data->session->generateDeviceAsync(1, error)) {
     prepared = false;
   }
   if (prepared && (!bindContext(*stage, error) ||

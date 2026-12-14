@@ -80,6 +80,8 @@ struct CuEvents {
   CUresult(CUDAAPI* query)(CUevent) = nullptr;
   CUresult(CUDAAPI* synchronize)(CUevent) = nullptr;
   CUresult(CUDAAPI* destroy)(CUevent) = nullptr;
+  // 读出槽前的流等待（让拷贝内核排在 run 之后，不阻塞主机）。
+  CUresult(CUDAAPI* waitEvent)(CUstream, CUevent, unsigned) = nullptr;
   bool ok() const { return create && record && query && synchronize && destroy; }
 };
 
@@ -96,6 +98,7 @@ const CuEvents& cuEvents(HMODULE lib) {
     t.synchronize = reinterpret_cast<decltype(t.synchronize)>(get("cuEventSynchronize"));
     t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy_v2"));
     if (!t.destroy) t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy"));
+    t.waitEvent = reinterpret_cast<decltype(t.waitEvent)>(get("cuStreamWaitEvent"));
     return t;
   }();
   return table;
@@ -614,6 +617,10 @@ bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::
     error = "the VFG session's source surface is null (prepare() did not run)";
     return false;
   }
+  // 上一轮的 in-between 可能还在读 shared[slot]（设备路径的 run 是排队的）：这次覆写必须排在它们之后。
+  // 流等待，不阻塞主机；阻塞式 generateDevice 的调用方已经等过整条流，在这里等于空操作。
+  if (!stage.session->waitDeviceRuns(stage.stream, error))
+    return false;
   const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
   const fg::YuvCoefficients co = fg::yuvCoefficients(format.matrix);
   const float kg = 1.0f - co.kr - co.kb;
@@ -660,6 +667,20 @@ bool fromDstSlot(Stage& stage, VSFrame* out, int slot, const fg::ColorFormat& fo
     error = "the VFG session's output surface is null";
     return false;
   }
+  // 写这一槽的 run 可能还在 lane 流上没跑完（设备路径不再整条流排空）：让本流等它的完成事件再拷贝，
+  // 输出仍然"可读即可拷"，只是等待发生在 GPU 队列里。事件还没记过（这一槽没跑过 run）就不多等。
+  if (const CUevent done = static_cast<CUevent>(stage.session->deviceDstEvent(slot))) {
+    const CuEvents& ev = cuEvents(stage.cu.lib);
+    if (!ev.waitEvent) {
+      error = "cuStreamWaitEvent is missing (nvcuda.dll)";
+      return false;
+    }
+    const CUresult wrc = ev.waitEvent(stage.stream, done, 0);
+    if (wrc != CUDA_SUCCESS) {
+      error = "cuStreamWaitEvent(deviceDstSlot) failed: " + cudaError(stage.cu, wrc);
+      return false;
+    }
+  }
   ImportedFrame planes;
   if (!importOutput(stage, out, planes, error)) return false;
   const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
@@ -691,6 +712,11 @@ bool fromDstSlot(Stage& stage, VSFrame* out, int slot, const fg::ColorFormat& fo
                                             stage.stream, args, nullptr);
   if (rc != CUDA_SUCCESS) {
     error = "cuLaunchKernel(rgba_to_yuv): " + cudaError(stage.cu, rc);
+    finishImports(stage, planes);
+    return false;
+  }
+  // 这一槽读完了（内核已排进本流）：记事件，lane 流下一次重写该槽前会等它，避免覆盖正在被读的槽。
+  if (!stage.session->markDstRead(slot, stage.stream, error)) {
     finishImports(stage, planes);
     return false;
   }
