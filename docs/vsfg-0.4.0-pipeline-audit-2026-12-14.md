@@ -22,14 +22,15 @@ pair 之间的空档只有 0.05–0.07 ms。
 
 ## 已定位的串行点与可优化项（按 4K 收益排序）
 
-### 1. 主机侧切镜/重复检测（2–8 ms/对，且每对可能算两次）
+### 1. 主机侧切镜/重复检测（4K 8.5 ms/对；已并行化，见「落地进展」）
 - `vs-fg/src/fg_scene.cpp:26-155`：`measureScene` 纯单线程，先把两帧亮度按 step=4 采样进
   `std::vector<float>`（4K 约 4.1 MB，每对 malloc/free），再做 block-max、
   `sqrt/atan2` 直方图三遍。trace 实测 span `vfg/scene` 中位 **8.5 ms**（两版相同）。
 - 非驻留路径开 `cadence_threshold>0` 时（k7f 模板把用户 `Dup` 映射成 cadence，`duplicate=0`），
-  `vs-fg/src/fg_filter.cpp:293-360` 的 cadence 分支对每个源帧下标调用一次 `measureScene`
-  （`repeatAt`，带 16 帧缓存），随后 `decidePair` 又测一次（`fg_pair.cpp:169-175`）；
-  trace 里 121 个 `vfg/scene` + 约 125 个无 span 的 cadence 测量正好对上。
+  `vs-fg/src/fg_filter.cpp:293-360` 的 cadence 分支按源帧下标缓存结果（`repeatAt`，16 帧窗口），
+  `decidePair` 再测一次（`fg_pair.cpp:169-175`）。trace 里 `vfg/scene` n=121 与「generate 114 +
+  cut 7」正好吻合，**没有每对重复测量**；cadence 组内的便宜判定实测 6–8 ms（来自 slot0 的
+  `makeSourceFrame` + 缓存检查），不是重复跑 `measureScene`。
 - 驻留路径同样走主机 `fg::measureScene`（`vfg_gpu_filter.cpp:301-306`），尽管
   `vfg_gpu.cpp:251-252` 已经加载并校验了 `scene_measure` 内核，从未调用。
 - 桥接路径（vvfg Resident≥1）已经在 GPU 上做同一指标：`vfg_bridge_gpu.cpp:230`、
@@ -122,3 +123,30 @@ pair 之间的空档只有 0.05–0.07 ms。
 - `.scratch/perf/trace_run.py`（管道的 ctypes 服务端 + mpv 启动）、`analyze_trace.py`
 - `.scratch/perf/trace040.jsonl`、`trace030.jsonl`、`trace040_dup0.jsonl`、
   `trace_dupall_pkg030/040.jsonl`
+
+## 落地进展（本地提交，未 push）
+
+- `04a1de9` 检测并行化：`fg_scene.cpp` 的采样与 blockMax/方向直方图两遍都走
+  `vdlssg::parallelRows`，band 各自累积后合并一次；`atan2` 改为数 `tan(kπ/9)` 边界穿越
+  （`-0.0` 的非对称边界显式保留）；luma 网格改为 4 块上限的 scratch 池（一次播放有 24 个
+  VS 工作线程会调用，`thread_local` 会各留 4 MB）。`vfg/scene` 中位 **7.13 → 1.20 ms**，
+  p90 9.81 → 2.31；110 组合成用例 `blockMax` 逐位相同、`hog` Δ ≤ 3e-13，真实 4K 的 7 个
+  cut 事件（帧号 + hog）逐字相同。端到端 4K/2× −14%（同一负载窗口）。
+- `4aa85d8` 源帧转换按帧号缓存：`vfg_gpu_filter.cpp` 的 `convertSourceCached()` 以
+  「源帧号 + slot 基址 + 完整格式」为键，同组内每个源帧只转一次（旧逻辑是
+  `2*(k*multi-1)` 次）。60 帧 4K/5× 的 framemd5 逐帧相同；中间槽单帧 6.1/6.8/7.0 →
+  3.4/3.8/4.1 ms。显存零增量（槽本来就存在）。
+- `0edf19b` 延迟回收：`finishImports` 的 `streamSynchronize` 只为 `cuMemFree` 的合法性，
+  改为 6 槽事件环 + 完成后再归还；`destroyStage` 先 `drainAllPending` 再清 imports。
+  帧引用必须在 plane 导出循环**之后**取（先取会让 `planeExportable` 看到 refcount≠1，
+  mpv 报 `Only a plane handed to the foreign API can be exported` 并禁用滤镜）。framemd5
+  不变，4×240 帧无 `ILLEGAL_ADDRESS`、`pendingWaits` 0；滤镜级约 −0.95 ms/输出帧。
+
+## 测量口径修正
+
+- `run-mpv.ps1` 固定 `--geometry=4000:3000 --vo=gpu-next`，4K 呈现本身约 11 ms/帧，滤镜收益
+  会被 VO 吃掉（`m5_r1` 端到端 A/B 因此看不到差异）。**滤镜级吞吐一律用 `-Vo null`**；
+  滤镜内部耗时看 `VFG_TIMING` 逐帧输出。
+- 同机若有游戏/壁纸进程占 GPU（本例 `SilverPalaceClient` 曾把 util 拉到 91–99%），只能做
+  相邻交替的相对比较；绝对值等负载干净后再取。
+
