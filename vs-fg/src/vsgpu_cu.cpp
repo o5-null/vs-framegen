@@ -66,11 +66,18 @@ bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std
   const ImportKey key{e.memoryId, uint64_t(e.offset), uint64_t(e.size)};
   auto it = map.find(key);
   if (it != map.end()) {
-    // 命中：这块分配本代已导入并映射过，直接复用 devPtr。句柄是新的、已由调用点关闭。
+    /* 命中：这块分配本代已导入并映射过，CUDA 侧直接复用 devPtr。但 exportGPUPlane 这一次
+       仍然新建了一个 NT section 句柄（同一块内存的又一个引用），必须在这里关掉 —— CUDA 持有
+       的是早先那次导入的句柄，关掉这个新句柄不影响映射。
+
+       以前这一支直接 return，句柄无人关闭：每命中一次就漏一个 Section 句柄，长期播放时
+       内核 Section 对象与驱动共享引用线性增长（0.4.0 驻留路径实测 0.6–3.7 个/输出帧，
+       用户感知为"内存线性增加"，播放结束后也不回收）。
+
+       约定不变：句柄交给 get，get 成功或失败都负责关闭，调用方不得再关（见 vfg_gpu.cpp
+       importFrame 的注释；二次关闭会放到一个已被复用的旧句柄值上）。 */
+    CloseHandle(reinterpret_cast<HANDLE>(e.handle));
     out = it->second;
-    /* 旧版在这里 `return true` 而调用方紧接着 `CloseHandle(e.handle)`：get 内部已经关过一次，
-       调用方的第二刀关的是一个可能被驱动/系统复用的旧句柄值 —— 与 DOUBLE FREE 同一类错误。
-       回调约定把句柄交给 get 的调用方**不要**再关（见 vfg_gpu.cpp 的 importFrame）。 */
     ++borrow[e.memoryId];
     if (std::getenv("VSGPU_IMPORT_TRACE") && s_hitLog++ < 5)
       FGLOG_I("vvfg", "import HIT memId=%llu off=%llu size=%llu borrow=%d",
