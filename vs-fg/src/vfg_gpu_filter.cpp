@@ -420,9 +420,10 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (data->log || std::getenv("VFG_TIMING")) {
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    FGLOG_I("vvfg", "frame %d src %d/%d slot %d group %d/%d src %s/%s gpu-resident %.2f ms", n,
-                 srcA, srcA + 1, slot, int(groupStart), int(run), hitA ? "hit" : "convert",
-                 hitB ? "hit" : "convert", ms);
+    FGLOG_I("vvfg", "frame %d src %d/%d slot %d group %d/%d src %s/%s gpu-resident %.2f ms"
+                    " pend %d wait %d",
+                 n, srcA, srcA + 1, slot, int(groupStart), int(run), hitA ? "hit" : "convert",
+                 hitB ? "hit" : "convert", ms, stage->pendingCount, stage->pendingWaits);
   }
   vsapi->freeFrame(a);
   vsapi->freeFrame(b);

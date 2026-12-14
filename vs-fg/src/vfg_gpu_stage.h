@@ -52,6 +52,11 @@ struct ImportedFrame {
   int planes = 0;
   ImportKey release[3];
   int releases = 0;
+  /* 映射的生命周期不再止于「本帧」：归还被推迟到内核完成（见 vfg_gpu.cpp 的
+   * finishImports），所以借用期间要持一份帧引用，让 VS 在 cuMemFree 之前收不回池块。
+   * 不持的话，输出帧/源帧一被释放，映射就指向已归还的内存 —— 2026-12-12 那族
+   * ILLEGAL_ADDRESS 正是这种生命周期错位。 */
+  const VSFrame* held = nullptr;
 };
 
 struct Stage {
@@ -93,6 +98,23 @@ struct Stage {
     bool valid = false;
   };
   SourceSlot srcSlots[2];
+
+  /* 延迟归还（见 vfg_gpu.cpp 的 finishImports）。原来每次归还前都要 streamSynchronize：
+   * 那是为了让 cuMemFree 时映射上没有在飞访问，但它把「本帧的尾部内核」串进了主机，
+   * 下一帧的导入/度量/提交引擎都被压在这之后。发布走的是外部时间线信号量，消费方读数
+   * 前会等这条流，所以主机不必等内核跑完 —— 只要保证映射活得比内核久。改为：在内核
+   * 之后记一个事件，事件查询到已完成再 releaseOne。 */
+  struct PendingRelease {
+    CUevent event = nullptr;  // 首次入队时创建，之后复用（销毁在 destroyStage）
+    ImportKey key[3];
+    int count = 0;
+    const VSFrame* held = nullptr;  // 归还时一起放掉的帧引用
+  };
+  static constexpr int kPendingReleases = 6;  // 2 帧的量（源 A、源 B、输出各一笔）
+  PendingRelease pending[kPendingReleases];
+  int pendingHead = 0;   // 最老的一笔
+  int pendingCount = 0;
+  int pendingWaits = 0;  // 槽满而真正阻塞的次数（诊断：稳定播放时应长期为 0）
 };
 
 // ---- device half (vfg_gpu.cpp) ----
