@@ -594,7 +594,8 @@ struct VfgSession::Impl {
   // the pilot copy dst[] themselves right after this call. wait=false (generateDeviceAsync, the resident
   // filter) only submits and records one event per run; the consumer orders itself with deviceDstEvent()
   // / markDstRead() instead of a whole-stream drain.
-  bool tweenDevice(unsigned count, bool wait, std::string& error) {
+  bool tweenDevice(unsigned count, bool wait, CUevent sourcePrev, CUevent sourceCur,
+                   std::string& error) {
     if (count < 1 || count > 7)
       return fail(error, "the number of in-betweens is out of range");
     if (!ensureLane(error))
@@ -619,6 +620,21 @@ struct VfgSession::Impl {
     if (ok && nvf.setU32(l.effect, "ShotChange", 0) != 0) {
       ok = false;
       error = "NVIDIA Video Frame Generation: ShotChange was refused";
+    }
+    // 源面转换（yuv -> packed RGBA）排在调用方的 stage 流上，本轮的 run 要读那两个槽：让 lane 流在
+    // 第一次 run 之前等「源面就绪」事件。这就是原来调用方每帧 streamSynchronize 保证的那件事，
+    // 现在只留在 GPU 队列里；事件按槽复用，提交是串行的，所以这次等待发出之后它们才会被下一次转换重记。
+    if (ok) {
+      const CUevent waits[2] = {sourcePrev, sourceCur};
+      for (const CUevent ev : waits) {
+        if (!ev)
+          continue;
+        if (cuda.streamWaitEvent(l.stream, ev, 0) != 0) {
+          ok = false;
+          error = "NVIDIA Video Frame Generation: the source conversion could not be waited for";
+          break;
+        }
+      }
     }
     for (unsigned i = 0; ok && i < count; i++) {
       // 这一槽可能还被消费方（滤镜的拷贝内核）读着：让 lane 流等它读完再写，否则 run 会覆盖正在被读的
@@ -1108,7 +1124,7 @@ bool VfgSession::generateDevice(uint32_t count, std::string& error) {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> guard(s.lock);
   const double t0 = nowMs();
-  if (!s.tweenDevice(count, true, error)) {
+  if (!s.tweenDevice(count, true, nullptr, nullptr, error)) {
     if (error.empty())
       error = "vvfg: the device in-betweens failed";
     return false;
@@ -1120,11 +1136,13 @@ bool VfgSession::generateDevice(uint32_t count, std::string& error) {
 
 // 只提交，不做整条流的主机等待：每个 run 之后 `outDone[i]` 已在 lane 流上记好，消费方用
 // deviceDstEvent()/markDstRead() 自己排序，主机只在下一次提交重绑源图前等一轮（见 tweenDevice）。
-bool VfgSession::generateDeviceAsync(uint32_t count, std::string& error) {
+bool VfgSession::generateDeviceAsync(uint32_t count, void* sourcePrev, void* sourceCur,
+                                     std::string& error) {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> guard(s.lock);
   const double t0 = nowMs();
-  if (!s.tweenDevice(count, false, error)) {
+  if (!s.tweenDevice(count, false, static_cast<CUevent>(sourcePrev),
+                     static_cast<CUevent>(sourceCur), error)) {
     if (error.empty())
       error = "vvfg: the device in-betweens failed";
     return false;

@@ -379,16 +379,19 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // The real interpolation. A cadence group produces its `multi` positions once and every output
   // frame of the group reads the position it belongs to; a plain pair asks for the midpoint.
   // 源帧 -> 源面的转换按源帧号缓存：组内每个输出帧都要求同一对源帧，只有第一次真的转换。
+  // 转换之后不再主机排空这条流：toSourceSlot 已在每次转换后记了「源面就绪」事件，session 的
+  // lane 流会在 run 之前等它（GPU 侧排序，主机继续往下走）。
   bool hitA = false, hitB = false;
   bool prepared = convertSourceCached(*stage, ia, 0, pairA, format, error, &hitA) &&
-                  convertSourceCached(*stage, ib, 1, pairB, format, error, &hitB) &&
-                  sync(*stage, error);
+                  convertSourceCached(*stage, ib, 1, pairB, format, error, &hitB);
   int dstSlot = 0;
   if (prepared && haveCadence) {
     if (stage->cadenceG != pairA || stage->cadenceK != int(run)) {
       // 提交即可：从 fromDstSlot 到 publishOutput 都在 stage.stream 上用事件排队，主机不再等整条
       // lane 流；重叠的是本帧的转换、拷贝与发布，输出仍按 publishOutput 的语义"发布即可读"。
-      if (!data->session->generateDeviceAsync(uint32_t(mult - 1), error))
+      if (!data->session->generateDeviceAsync(
+              uint32_t(mult - 1), stage->srcReadyKnown[0] ? stage->srcReady[0] : nullptr,
+              stage->srcReadyKnown[1] ? stage->srcReady[1] : nullptr, error))
         prepared = false;
       else {
         stage->cadenceG = pairA;
@@ -396,7 +399,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       }
     }
     dstSlot = pos - 1;
-  } else if (prepared && !data->session->generateDeviceAsync(1, error)) {
+  } else if (prepared && !data->session->generateDeviceAsync(
+                             1, stage->srcReadyKnown[0] ? stage->srcReady[0] : nullptr,
+                             stage->srcReadyKnown[1] ? stage->srcReady[1] : nullptr, error)) {
     prepared = false;
   }
   if (prepared && (!bindContext(*stage, error) ||

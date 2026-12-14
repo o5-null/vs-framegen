@@ -353,6 +353,16 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
 
   if (stage->cu.streamCreate(&stage->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
     return fail("cuStreamCreate failed");
+  // 源面就绪事件：滤镜把转换内核排进这条流之后 record，session 的 lane 流在每个 run 之前等它。
+  // 这就是原来「滤镜每帧 streamSynchronize」要保证的那件事，现在只剩 GPU 侧排序。
+  // DISABLE_TIMING：只用来排序，不做计时查询。
+  {
+    const CuEvents& ev = cuEvents(stage->cu.lib);
+    if (!ev.create) return fail("cuEventCreate is missing (nvcuda.dll)");
+    for (CUevent& e : stage->srcReady)
+      if (ev.create(&e, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
+        return fail("cuEventCreate(source ready) failed");
+  }
   char msg[512] = {};
   stage->timeline = stage->vk->createGPUTimeline(core, msg, sizeof msg);
   if (!stage->timeline) return fail(msg[0] ? msg : "createGPUTimeline failed");
@@ -399,6 +409,13 @@ void destroyStage(Stage* stage, VSCore* core) {
     stage->vk->releaseGPUMemoryReservation(stage->reservation);
   }
   if (stage->sem) stage->cu.destroyExternalSemaphore(stage->sem);
+  // 源面就绪事件随 stage 一起释放（流已排空，事件都已记录过，没有等待会悬在这里）。
+  {
+    const CuEvents& ev = cuEvents(stage->cu.lib);
+    if (ev.destroy)
+      for (CUevent& e : stage->srcReady)
+        if (e) ev.destroy(e);
+  }
   if (stage->stream) stage->cu.streamDestroy(stage->stream);
   if (stage->timeline) stage->vk->freeGPUTimeline(stage->timeline);
   if (stage->measure) stage->cu.memFree(stage->measure);
@@ -656,6 +673,18 @@ bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::
     error = "cuLaunchKernel(yuv_to_rgba): " + cudaError(stage.cu, rc);
     return false;
   }
+  // 转换已排进本条流：记「该槽源面就绪」事件。session 的 lane 流会在 run 之前等它，取代滤镜原来每帧
+  // 在这条流上的整体排空；事件之后排的拷贝内核不会进这份记录（事件完成只看它之前的工作）。
+  const CuEvents& ev = cuEvents(stage.cu.lib);
+  if (!ev.record) {
+    error = "cuEventRecord is missing (nvcuda.dll)";
+    return false;
+  }
+  if (ev.record(stage.srcReady[slot], stage.stream) != CUDA_SUCCESS) {
+    error = "cuEventRecord(source ready) failed";
+    return false;
+  }
+  stage.srcReadyKnown[slot] = true;
   return true;
 }
 

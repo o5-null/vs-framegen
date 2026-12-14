@@ -55,7 +55,9 @@ class VfgSession {
   // The host join is not dropped, only moved: the next submission still waits for the previous round
   // before it re-binds SrcImage0/1 (the SDK's own pair state is not documented as safe to reset while
   // runs are queued; the CPU batch path never rebinds before its runs finished).
-  bool generateDeviceAsync(uint32_t count, std::string& error);
+  // sourcePrev/sourceCur are the caller's "source surface ready" events (CUevent, may be null): the lane's
+  // stream waits them in front of its runs, so the caller no longer has to drain its own stream per frame.
+  bool generateDeviceAsync(uint32_t count, void* sourcePrev, void* sourceCur, std::string& error);
   void* deviceDstEvent(int slot) const;  // CUevent, ready to pass to cuStreamWaitEvent
   bool markDstRead(int slot, void* stream, std::string& error);
   // Order the caller's stream after the most recent round: the pair's runs are still reading shared[0/1],

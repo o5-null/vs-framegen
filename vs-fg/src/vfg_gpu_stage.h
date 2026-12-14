@@ -99,6 +99,13 @@ struct Stage {
   };
   SourceSlot srcSlots[2];
 
+  // 源面就绪事件（每槽一个）：toSourceSlot 的转换内核排进 stage.stream 后立刻 record；session 的
+  // lane 流在每个 run 之前等它，用来取代滤镜每帧的主机整体排空（sync）。事件只在真的转换（缓存
+  // 未命中）时重记，命中时上一次记录仍然指向产出当前槽内容的那次转换；提交串行，所以重记永远发生在
+  // 上一次等待已经发出之后，不会覆盖"未被消费"的记录。
+  CUevent srcReady[2] = {};
+  bool srcReadyKnown[2] = {};
+
   /* 延迟归还（见 vfg_gpu.cpp 的 finishImports）。原来每次归还前都要 streamSynchronize：
    * 那是为了让 cuMemFree 时映射上没有在飞访问，但它把「本帧的尾部内核」串进了主机，
    * 下一帧的导入/度量/提交引擎都被压在这之后。发布走的是外部时间线信号量，消费方读数
