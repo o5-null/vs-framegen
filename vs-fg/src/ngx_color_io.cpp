@@ -177,86 +177,102 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
       // Four luma samples per uint, and two chroma pairs (U0|V0<<8|U1<<16|V1<<24) per uint.
       const uint32_t yWords = width / 4;
       const auto* uvs = ysrc + size_t(width) * height / 4;
+      // Luma rows are independent (each writes only its own destination row from its own source
+      // row), so hand them to the row pool the same way the float/HDR branches below do.
       if (bytes == 1) {
-        for (uint32_t y = 0; y < height; ++y) {
-          std::memcpy(out.data[0] + size_t(y) * out.stride[0], ysrc + size_t(y) * yWords, width);
-        }
+        parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+          for (uint32_t y = y0; y < y1; ++y) {
+            std::memcpy(out.data[0] + size_t(y) * out.stride[0], ysrc + size_t(y) * yWords, width);
+          }
+        });
       } else {
-        for (uint32_t y = 0; y < height; ++y) {
-          auto* row = reinterpret_cast<uint16_t*>(out.data[0] + size_t(y) * out.stride[0]);
-          expand8RowTo16(reinterpret_cast<const uint8_t*>(ysrc + size_t(y) * yWords), row,
-                         width, outBits);
-        }
+        parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+          for (uint32_t y = y0; y < y1; ++y) {
+            auto* row = reinterpret_cast<uint16_t*>(out.data[0] + size_t(y) * out.stride[0]);
+            expand8RowTo16(reinterpret_cast<const uint8_t*>(ysrc + size_t(y) * yWords), row,
+                           width, outBits);
+          }
+        });
       }
       // A 256-entry table keeps the chroma deinterleave cheap when the output is wider than 8 bit.
+      // Built once outside the parallel region and only read inside it, so every band sees the
+      // same table without a per-band copy.
       uint16_t lut8[256];
       if (bytes != 1) {
         for (int i = 0; i < 256; ++i) lut8[i] = expand8To(uint32_t(i), outBits);
       }
       const uint32_t uvWords = chromaWidth / 2;
-      for (uint32_t cy = 0; cy < chromaHeight; ++cy) {
-        uint8_t* uRow = out.data[1] + size_t(cy) * out.stride[1];
-        uint8_t* vRow = out.data[2] + size_t(cy) * out.stride[2];
-        const uint32_t* src = uvs + size_t(cy) * uvWords;
-        for (uint32_t cx = 0; cx < uvWords; ++cx) {
-          const uint32_t v = src[cx];
-          const uint32_t u0 = v & 0xffu, v0 = (v >> 8) & 0xffu;
-          const uint32_t u1 = (v >> 16) & 0xffu, v1 = (v >> 24) & 0xffu;
-          if (bytes == 1) {
-            uRow[2 * cx + 0] = uint8_t(u0);
-            uRow[2 * cx + 1] = uint8_t(u1);
-            vRow[2 * cx + 0] = uint8_t(v0);
-            vRow[2 * cx + 1] = uint8_t(v1);
-          } else {
-            auto* u16 = reinterpret_cast<uint16_t*>(uRow);
-            auto* v16 = reinterpret_cast<uint16_t*>(vRow);
-            u16[2 * cx + 0] = lut8[u0];
-            u16[2 * cx + 1] = lut8[u1];
-            v16[2 * cx + 0] = lut8[v0];
-            v16[2 * cx + 1] = lut8[v1];
+      parallelRows(chromaHeight, [&](uint32_t c0, uint32_t c1) {
+        for (uint32_t cy = c0; cy < c1; ++cy) {
+          uint8_t* uRow = out.data[1] + size_t(cy) * out.stride[1];
+          uint8_t* vRow = out.data[2] + size_t(cy) * out.stride[2];
+          const uint32_t* src = uvs + size_t(cy) * uvWords;
+          for (uint32_t cx = 0; cx < uvWords; ++cx) {
+            const uint32_t v = src[cx];
+            const uint32_t u0 = v & 0xffu, v0 = (v >> 8) & 0xffu;
+            const uint32_t u1 = (v >> 16) & 0xffu, v1 = (v >> 24) & 0xffu;
+            if (bytes == 1) {
+              uRow[2 * cx + 0] = uint8_t(u0);
+              uRow[2 * cx + 1] = uint8_t(u1);
+              vRow[2 * cx + 0] = uint8_t(v0);
+              vRow[2 * cx + 1] = uint8_t(v1);
+            } else {
+              auto* u16 = reinterpret_cast<uint16_t*>(uRow);
+              auto* v16 = reinterpret_cast<uint16_t*>(vRow);
+              u16[2 * cx + 0] = lut8[u0];
+              u16[2 * cx + 1] = lut8[u1];
+              v16[2 * cx + 0] = lut8[v0];
+              v16[2 * cx + 1] = lut8[v1];
+            }
           }
         }
-      }
+      });
     } else {
       // 10-bit: one luma sample per 16-bit lane, one chroma sample per uint (U low, V high).
       const auto* uvs = ysrc + size_t(width) * height / 2;
       if (bytes == 2 && outBits == 10) {
-        for (uint32_t y = 0; y < height; ++y) {
-          std::memcpy(out.data[0] + size_t(y) * out.stride[0], ysrc + size_t(y) * (width / 2),
-                      size_t(width) * 2);
-        }
+        parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+          for (uint32_t y = y0; y < y1; ++y) {
+            std::memcpy(out.data[0] + size_t(y) * out.stride[0], ysrc + size_t(y) * (width / 2),
+                        size_t(width) * 2);
+          }
+        });
       } else {
-        for (uint32_t y = 0; y < height; ++y) {
-          uint8_t* row = out.data[0] + size_t(y) * out.stride[0];
-          const uint32_t* src = ysrc + size_t(y) * (width / 2);
-          for (uint32_t x = 0; x < width; ++x) {
-            const uint32_t v = (src[x >> 1] >> ((x & 1u) * 16)) & 0xffffu;
+        parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+          for (uint32_t y = y0; y < y1; ++y) {
+            uint8_t* row = out.data[0] + size_t(y) * out.stride[0];
+            const uint32_t* src = ysrc + size_t(y) * (width / 2);
+            for (uint32_t x = 0; x < width; ++x) {
+              const uint32_t v = (src[x >> 1] >> ((x & 1u) * 16)) & 0xffffu;
+              if (bytes == 1) {
+                row[x] = uint8_t(expand10To(v, 8));
+              } else {
+                reinterpret_cast<uint16_t*>(row)[x] = expand10To(v, outBits);
+              }
+            }
+          }
+        });
+      }
+      parallelRows(chromaHeight, [&](uint32_t c0, uint32_t c1) {
+        for (uint32_t cy = c0; cy < c1; ++cy) {
+          uint8_t* uRow = out.data[1] + size_t(cy) * out.stride[1];
+          uint8_t* vRow = out.data[2] + size_t(cy) * out.stride[2];
+          const uint32_t* src = uvs + size_t(cy) * chromaWidth;
+          for (uint32_t cx = 0; cx < chromaWidth; ++cx) {
+            const uint32_t v = src[cx];
+            const uint32_t u = v & 0xffffu, w = (v >> 16) & 0xffffu;
             if (bytes == 1) {
-              row[x] = uint8_t(expand10To(v, 8));
+              uRow[cx] = uint8_t(expand10To(u, 8));
+              vRow[cx] = uint8_t(expand10To(w, 8));
             } else {
-              reinterpret_cast<uint16_t*>(row)[x] = expand10To(v, outBits);
+              auto* u16 = reinterpret_cast<uint16_t*>(uRow);
+              auto* v16 = reinterpret_cast<uint16_t*>(vRow);
+              u16[cx] = expand10To(u, outBits);
+              v16[cx] = expand10To(w, outBits);
             }
           }
         }
-      }
-      for (uint32_t cy = 0; cy < chromaHeight; ++cy) {
-        uint8_t* uRow = out.data[1] + size_t(cy) * out.stride[1];
-        uint8_t* vRow = out.data[2] + size_t(cy) * out.stride[2];
-        const uint32_t* src = uvs + size_t(cy) * chromaWidth;
-        for (uint32_t cx = 0; cx < chromaWidth; ++cx) {
-          const uint32_t v = src[cx];
-          const uint32_t u = v & 0xffffu, w = (v >> 16) & 0xffffu;
-          if (bytes == 1) {
-            uRow[cx] = uint8_t(expand10To(u, 8));
-            vRow[cx] = uint8_t(expand10To(w, 8));
-          } else {
-            auto* u16 = reinterpret_cast<uint16_t*>(uRow);
-            auto* v16 = reinterpret_cast<uint16_t*>(vRow);
-            u16[cx] = expand10To(u, outBits);
-            v16[cx] = expand10To(w, outBits);
-          }
-        }
-      }
+      });
     }
     gpu.unmapYuvReadback();
     return true;
