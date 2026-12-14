@@ -137,6 +137,32 @@ void finishOutput(Stage& stage, FilterData* data, VSFrame* out, const VSFrame* a
   fg::markFrame(out, stage.vsapi, generated, fallback, sceneCut, slot);
 }
 
+// 把一帧源画面转进 VFG 的源面（0 = prev / 1 = cur），按「源帧号 + 槽」缓存。
+// 一拍二/三：整组的 k*multi 个输出帧都拿同一对源帧去问引擎，转换却按输出帧走；命中就直接
+// 跳过重传，像素不变（同一张槽、同一套量化参数、同一条流，未命中时才写）。
+// 三个条件任一变化即视为未命中：源帧号（seek / 换组）、槽基址（lane 重建）、色彩编码（流中途
+// 变化）。调用方仍要在两次转换之后 sync()，让引擎的上下文看见这两个内核写出结果。
+// hit 返回这一次是否命中，只用于日志。
+bool convertSourceCached(Stage& stage, const ImportedFrame& frame, int slot, int64_t frameNo,
+                         const fg::ColorFormat& format, std::string& error, bool* hit = nullptr) {
+  const CUdeviceptr target = static_cast<CUdeviceptr>(stage.session->deviceSrcSlot(slot));
+  Stage::SourceSlot& cached = stage.srcSlots[slot];
+  if (cached.valid && cached.frame == frameNo && cached.target == target &&
+      cached.format.matches(format)) {
+    if (hit) *hit = true;
+    return true;
+  }
+  // 未命中：先作废旧记录，转换失败时这张槽的内容不可信。
+  cached.valid = false;
+  if (!toSourceSlot(stage, frame, slot, format, error)) return false;
+  cached.frame = frameNo;
+  cached.target = target;
+  cached.format = format;
+  cached.valid = true;
+  if (hit) *hit = false;
+  return true;
+}
+
 }  // namespace
 
 const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, void** frameData,
@@ -279,8 +305,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // three, and the held path copies them. One import covers every use.
   ImportedFrame ia, ib;
   if (!importFrame(*stage, a, ia, error) || !importFrame(*stage, b, ib, error)) {
-    finishImports(*stage, ia);
-    finishImports(*stage, ib);
+    // 每个借用只归还一次：finishImports 会清零 releases，重复调用原本无害，但两两成对的
+    // 写法掩盖了「谁负责归还」—— 一旦它不再幂等就是双重释放。这里写明一次。
     finishImports(*stage, ia);
     finishImports(*stage, ib);
     vsapi->freeFrame(a);
@@ -352,8 +378,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   // The real interpolation. A cadence group produces its `multi` positions once and every output
   // frame of the group reads the position it belongs to; a plain pair asks for the midpoint.
-  bool prepared = toSourceSlot(*stage, ia, 0, format, error) &&
-                  toSourceSlot(*stage, ib, 1, format, error) && sync(*stage, error);
+  // 源帧 -> 源面的转换按源帧号缓存：组内每个输出帧都要求同一对源帧，只有第一次真的转换。
+  bool hitA = false, hitB = false;
+  bool prepared = convertSourceCached(*stage, ia, 0, pairA, format, error, &hitA) &&
+                  convertSourceCached(*stage, ib, 1, pairB, format, error, &hitB) &&
+                  sync(*stage, error);
   int dstSlot = 0;
   if (prepared && haveCadence) {
     if (stage->cadenceG != pairA || stage->cadenceK != int(run)) {
@@ -377,8 +406,6 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     finishImports(*stage, ia);
     finishImports(*stage, ib);
     vsapi->freeFrame(out);
-    finishImports(*stage, ia);
-    finishImports(*stage, ib);
     vsapi->freeFrame(a);
     vsapi->freeFrame(b);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -393,8 +420,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (data->log || std::getenv("VFG_TIMING")) {
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    FGLOG_I("vvfg", "frame %d src %d/%d slot %d group %d/%d gpu-resident %.2f ms", n,
-                 srcA, srcA + 1, slot, int(groupStart), int(run), ms);
+    FGLOG_I("vvfg", "frame %d src %d/%d slot %d group %d/%d src %s/%s gpu-resident %.2f ms", n,
+                 srcA, srcA + 1, slot, int(groupStart), int(run), hitA ? "hit" : "convert",
+                 hitB ? "hit" : "convert", ms);
   }
   vsapi->freeFrame(a);
   vsapi->freeFrame(b);

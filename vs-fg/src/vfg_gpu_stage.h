@@ -81,6 +81,18 @@ struct Stage {
   // 一拍二/三：同一重复组只生成一次，组内各输出帧直接取 dst[j-1]。
   int cadenceG = -1;
   int cadenceK = 0;
+
+  // 每张源面（0 = prev / 组头，1 = cur / 组尾）当前装着哪个源帧的 RGBA。
+  // 一拍二/三的组里组内每个输出帧都要求同一对源帧，转换本来会重复 k*multi 次；
+  // 记住「这张槽是哪一帧」就能只转一次。键里带上槽基址和像素格式：lane 重建后基址
+  // 会变，色彩编码（范围 / 矩阵 / 子采样）也能在流中途变化，那时旧内容不能当作该帧的结果。
+  struct SourceSlot {
+    int64_t frame = -1;
+    CUdeviceptr target = 0;
+    fg::ColorFormat format;
+    bool valid = false;
+  };
+  SourceSlot srcSlots[2];
 };
 
 // ---- device half (vfg_gpu.cpp) ----
