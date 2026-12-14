@@ -109,6 +109,7 @@ __pycache__/
 /vk-interop/dev/mpv-playkit-resident/portable_config/vs/_r82_cpu_*.vpy
 # 一次性比对脚本与临时目录
 /_scratch/
+/.scratch/
 /cdb.zip
 /nul
 # vs-fg 本地打包产物（发布后由 repos/dist 统一管理）
