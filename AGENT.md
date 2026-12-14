@@ -434,3 +434,9 @@ uv pip install --python .venv\Scripts\python.exe vapoursynth==74 numpy vsrepo
    用来测滤镜在 1 路 / 多路请求下的扩展性。
 12. mpv 可能停在 `finished playback` 后不退出（VapourSynth 滤镜析构挂住）；批量测试用计时器
    `Stop-Process` 兜底，只以 `finished playback` 行定位结束。
+13. 性能归因用插件自带的 vtrace：`VDLSSG_TRACE=1` 时 dll 往命名管道
+   `\\.\pipe\mpv_threadwatch` 写 JSON 行（`tqpc/tid/cat/name/d/args`，时间基 `qpc_freq`），
+   管道必须由**服务端** `CreateNamedPipe` 建立（`open()` 只能当客户端，会读不到数据）。
+   现成工具：`.scratch/perf/trace_run.py`（收管道+起 mpv）、`analyze_trace.py`（span 中位/
+   pair 并发度/空档）。注意 span 只覆盖 CPU 路径（`vfg/pair`、`vfg/scene`、`vfg/generate`、
+   `dlssg/pair`），驻留路径没有接 vtrace。
