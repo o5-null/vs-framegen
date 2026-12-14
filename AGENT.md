@@ -423,3 +423,14 @@ uv pip install --python .venv\Scripts\python.exe vapoursynth==74 numpy vsrepo
    且**不要**加 `--window-minimized=yes`（与 gpu-next 同用截不到帧）。
    `${=vf-metadata}`（`--term-playing-msg`）和 IPC 的 `vf-metadata/vapoursynth.00` 都拿不到
    帧属性，帧属性只能读 vs.log 的 `DEBUG`/`PROPS` 行。
+9. 给 VS 滤镜传 `user-data` 时，值里**不能带 `=`**：`--vf=vapoursynth=x.vpy:user-data=multi=4`
+   直接 `Error parsing option vf (option not found)`；转义（`\=`、引号、`\;`）都无效。
+   倍数一类的参数要写进 vpy 字面量，或改走脚本侧（k7f 面板/属性）。
+10. `k7f_multi.lua`（portable_config\scripts）会**给任意** `vapoursynth` 滤镜注入
+   `user-data: multi=N`，覆盖 vpy 字面量（mpv 日志可见 `Set property: vf=… "user-data":"multi=4"`）；
+   `k7f_vpypar.lua` 会要求 `color` 参数对模板报错。跑性能模板时把这两个脚本移出 `scripts`
+   （如 `scripts-disabled`）。
+11. 滤镜的 `vapoursynth` 支持 `:concurrent-frames=N` 子选项（`vapoursynth=file:concurrent-frames=1`），
+   用来测滤镜在 1 路 / 多路请求下的扩展性。
+12. mpv 可能停在 `finished playback` 后不退出（VapourSynth 滤镜析构挂住）；批量测试用计时器
+   `Stop-Process` 兜底，只以 `finished playback` 行定位结束。
