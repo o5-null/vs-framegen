@@ -39,6 +39,7 @@ ACTIONS = {
     "5": "regress", "regress": "regress",
     "c": "config", "config": "config",
     "d": "dev", "dev": "dev",
+    "x": "cl", "cl": "cl",
     "7": "pin", "pin": "pin",
     "6": "status", "status": "status",
     "8": "clean", "clean": "clean",
@@ -52,6 +53,7 @@ mpv-playkit-build.bat [动作] [附加参数...]
   1 / local      本地构建（--with-mpv 先用 mpv-src 重编 mpv）  不压缩
   a / all        用缓存组件重新装配 + 测试                    不压缩
   d / dev        本地测试构建：工作区源码强制重编（mpv + 插件 DLL），覆盖 dev\\mpv
+  x / cl         只重编本地插件 DLL（vs-fg + vsaji，MSVC cl），不装配/不打包
  2 / release    出发布包（装配 + 全部档位 7z + 校验）
   3 / pack       只压缩已有 stage [--name 包名]
   4 / smoke      冒烟测试已有 stage（会问是哪一个）
@@ -416,6 +418,23 @@ def cmd_dev(rest: list[str]) -> int:
     return run(cmd, cwd=REPO)
 
 
+# ---------------------------------------------------------------- cl（只重编插件 DLL）
+
+
+def cmd_cl(rest: list[str]) -> int:
+    """只跑 cl 重编：vs-fg 的四个引擎 DLL + vsaji.dll，编完退出（不装配/不打包）。
+
+    等价于 build_dev.py --local-dlls-only；手动测试时想先确认插件编得过，
+    再决定要不要出包，用这个比带一长串 dev 参数更直接。
+    """
+    if not (REPO / "build_dev.py").is_file():
+        say(f"[x] 找不到 {REPO / 'build_dev.py'}")
+        return 1
+    title("cl 重编本地插件 DLL（vs-fg / vsaji）")
+    return run([sys.executable, str(REPO / "build_dev.py"), "--local-dlls-only", *rest],
+               cwd=REPO)
+
+
 # ---------------------------------------------------------------- pin
 
 
@@ -560,6 +579,7 @@ MENU = """\
    [1] 本地构建 --with-mpv   先重编 mpv 再装配（不压缩）
    [a] 本地构建              直接用缓存组件重新装配 + 测试（不压缩）
    [d] 本地测试构建          工作区源码强制重编（mpv + 插件 DLL），覆盖 dev\\mpv
+   [x] cl 重编插件          只重编 vs-fg / vsaji 的本地 DLL（cl.exe），不装配
    [2] 出发布包              装配 + 全部档位 7z + 校验
    [3] 只打 7z               压缩已有 stage
    [4] 冒烟测试              已有 stage 的 python/mpv/vs 自检
@@ -620,6 +640,7 @@ def dispatch(action: str, rest: list[str]) -> int:
         "regress": cmd_regress,
         "config": cmd_config,
         "dev": cmd_dev,
+        "cl": cmd_cl,
         "pin": cmd_pin,
         "status": cmd_status,
         "clean": cmd_clean,
