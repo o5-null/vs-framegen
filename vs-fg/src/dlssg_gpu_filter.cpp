@@ -337,6 +337,9 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     fg::applyTimelineProps(vsapi, out, pair.a, timeline);
     fg::markFrame(out, vsapi, 1, fallback, 0, slot);
     if (data->log) FGLOG_I(FG_NS, "resident %s frame %d slot %d", what, n, slot);
+    // 归还本帧的导入借用：hold 用读 prev 的 copyFrame 之后就结束了，不归还会把 prev/cur 的
+    // 映射钉在 VS 池块上，Imports 借用计数不归零，每帧泄漏一份，内存/显存稳定增长。
+    releaseImports();
     return out;
   };
 

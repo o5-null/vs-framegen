@@ -27,6 +27,7 @@
 #include "vtrace.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -244,6 +245,20 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
+
+  // 帧缓存调试点：设 VFG_FRAME_TRACE=1 时每 50 帧向 stderr 打印 VS 的帧缓存占用（usedFramebufferSize）。
+  // 这是观测 core.used_cache_size 的 C 侧等价物，用来验证 vvfg 不再让源帧引用泄漏。
+  if (std::getenv("VFG_FRAME_TRACE")) {
+    static std::atomic<long long> traceCalls{0};
+    const long long c = ++traceCalls;
+    if (c == 1 || c % 50 == 0) {
+      VSCoreInfo2 info{};
+      vsapi->getCoreInfo2(core, &info);
+      std::fprintf(stderr, "[vfg-trace] call=%lld used_cache=%.1fMB\n", c,
+                   info.usedFramebufferSize / (1024.0 * 1024.0));
+      std::fflush(stderr);
+    }
+  }
 
   // One span for the whole pair: it is the box the scene/generate spans sit inside, and on the
   // reader's timeline it is the width of the work this call did, however it exits. With multi=1
@@ -474,6 +489,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     fg::markFrame(held, vsapi, 1, FB_TAIL, 0, slot);
     return held;
   }
+
+  // fetchPair 会再取 pair.a（同一个 srcA 的第二次 getFrameFilter，引用 +1），
+  // 所以开头这份 a 到这里不再需要：先释放它，后面的分支（sceneCut/duplicate/suppressed/
+  // sr/dlaa/正常返回）只使用 pair.a。此前漏了这一行，每个 pair 多持有一份源帧引用，
+  // 源帧永远无法回收（4K YUV420 约 9.4MB/pair）——即 usedFramebufferSize 线性上涨的来源。
+  vsapi->freeFrame(a);
 
   PairFrames pair;
   if (!fetchPair(vsapi, data, srcA, frameCtx, pair)) return nullptr;

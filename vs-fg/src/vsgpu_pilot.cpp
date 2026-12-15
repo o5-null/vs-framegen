@@ -59,6 +59,7 @@ struct Data {
 
   vsgpu::Cu cu;
   CUcontext ctx = nullptr;
+  CUdevice dev = -1;   // primaryCtxRetain 对应设备，freeFilter 要用它 release
   CUstream stream = nullptr;
   VSGPUTimeline* timeline = nullptr;
   CUexternalSemaphore outSem = nullptr;
@@ -161,6 +162,7 @@ bool initCuda(Data& d, std::string& error) {
     error = "cuDevicePrimaryCtxRetain failed";
     return false;
   }
+  d.dev = dev;  // 记下来，freeFilter 退出时按它 release
   // 从这里开始每一步失败都要回滚（上下文引用已经拿到）。
   if (d.cu.ctxSetCurrent(d.ctx) != CUDA_SUCCESS) {
     error = "cuCtxSetCurrent failed";
@@ -962,6 +964,9 @@ const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceDa
     ok = waitInput(*d, aExp, 1, error) && waitInput(*d, bExp, 1, error) &&
          measureScenePair(*d, aExp, bExp, vsapi->getFrameHeight(aExp, 0), cut, blockMax, error);
   }
+  // 归还 take 帧前排空本流：measureScenePair 用的是这条流，freeFrame 之后平面就回核心了。
+  if (d->stream)
+    d->cu.streamSynchronize(d->stream);
   if (bExp) vsapi->freeFrame(bExp);
   vsapi->freeFrame(aExp);
   if (!ok) {
@@ -1065,6 +1070,13 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
     }
     d->repeatCache[i] = blockMax < d->cadenceThreshold;
   }
+  /* 2026-12-13：take 帧（getExportableFrameFilter）的平面已交给 CUDA，但严格的
+     归还顺序是「宿主/内核读完 → 发布完成 → freeFrame」。这里 measureScenePair 返回前
+     已经 streamSynchronize（见其实现），所以此刻归还安全；但它必须是最后一个引用：
+     fin 里 fg 引擎拿 a 当 newGPUVideoFrame 的属性源，按 VS 的约定属性帧是加引用而非借用，
+     所以这里 freeFrame 不会打断它。释放前再同步一次，防 measure 走的是另一条流。 */
+  if (!exported.empty() && d->stream)
+    d->cu.streamSynchronize(d->stream);
   for (auto& kv : exported) vsapi->freeFrame(kv.second);
   if (!ok) {
     vsapi->freeFrame(a);
@@ -1102,7 +1114,7 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
 }
 
 void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
-  if (std::getenv("VSGPU_FREE_TRACE")) FGLOG_I("vsgpu", "vsgpucopy: freeFilter instance=%p", instanceData);
+  FGLOG_E("vsgpu", "vsgpucopy: freeFilter instance=%p", instanceData);  // 无条件打印：确认滤镜实例是否真被释放
 
   (void)core;
   auto* d = static_cast<Data*>(instanceData);
@@ -1119,6 +1131,14 @@ void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
     if (d->timeline) d->vk->freeGPUTimeline(d->timeline);
     if (d->measure) d->cu.memFree(d->measure);
     d->kernels.unload(d->cu);
+  }
+  if (d->ctx && d->dev >= 0) {
+    // 成功路径也要归还 primary context 引用：undoInitCuda 只在失败路径做，
+    // 缺了这一步，每次 seek 重建都会给 CUDA primary context 多留一个引用，
+    // driver 侧的 module 缓存与工作区就永远不回收（每 seek 约 +40 MiB 的来源之一）。
+    d->cu.ctxSetCurrent(nullptr);
+    d->cu.primaryCtxRelease(d->dev);
+    d->ctx = nullptr;
   }
   if (d->session) vfg::VfgSession::release(d->session);
   vsapi->freeNode(d->src);
