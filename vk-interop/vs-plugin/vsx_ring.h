@@ -66,6 +66,9 @@ int  vsx_ring_ready(void);
 int  vsx_ring_pop(VsxFrame *out, int timeout_ms);
 /* 消费者放弃一帧（例如 VO 关闭），插件侧仍会 signal done，避免核心一直等 */
 int  vsx_ring_drop(uint64_t seq);
+/* 软复位（保留 VS 图）时：关掉队列里尚未被 pop 的记录句柄并清空队列，返回被丢弃的条数。
+ * 调用者必须保证此刻没有在飞回调（即所有已请求帧的回调已返回）。 */
+int  vsx_ring_flush(void);
 void vsx_ring_stats(uint64_t *pushed, uint64_t *popped, uint64_t *dropped);
 
 #ifdef __cplusplus

@@ -173,6 +173,15 @@ VS_EXTERNAL_API(int) vsx_ring_drop(uint64_t seq)
     return 1;
 }
 
+VS_EXTERNAL_API(int) vsx_ring_flush(void)
+{
+    AcquireSRWLockExclusive(&g_lock);
+    int n = g_count;
+    ring_discard_locked(g_vs);
+    ReleaseSRWLockExclusive(&g_lock);
+    return n;
+}
+
 VS_EXTERNAL_API(void) vsx_ring_stats(uint64_t *pushed, uint64_t *popped, uint64_t *dropped)
 {
     AcquireSRWLockExclusive(&g_lock);
