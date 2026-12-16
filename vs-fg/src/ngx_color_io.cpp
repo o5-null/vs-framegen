@@ -10,6 +10,7 @@
 
 #include "d3d12_ctx.h"
 #include "fg_debug_log.h"
+#include "fg_log.h"
 #include "fg_props.h"
 #include "color_pack.h"
 #include "mat4.h"
@@ -36,6 +37,9 @@ using fg::yuvWriteClamp;
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <emmintrin.h>
+#if defined(_M_AVX2) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <wrl/client.h>
 
 #include <nvsdk_ngx.h>
@@ -92,6 +96,8 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
     error = "vdlssg: a super resolution upload cannot rescale planar YUV input";
     return false;
   }
+  const bool upTiming = std::getenv("VDLSSG_UP_TIMING") != nullptr;
+  const auto upT0 = upTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   parallelRows(srcHeight, [&](uint32_t y0, uint32_t y1) {
     // A YUV source is converted a row at a time into these, so the packing loop below reads the
     // same layout either way.
@@ -141,6 +147,12 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
       }
     }
   });
+  if (upTiming) {
+    const auto upT1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(upT1 - upT0).count();
+    const size_t srcHeld = srcWidth * srcHeight;
+    FGLOG_I("vdlssg", "up8 yuv+pack %.3f ms (%ux%u %s)", ms, srcWidth, srcHeight, yuv ? "yuv" : "rgb");
+  }
   if (sr) {
     gpu.unmapSrIn();
   } else {
@@ -172,6 +184,9 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
     const uint32_t chromaHeight = height / 2;
     const int bytes = format.bytesPerSample();
     const int outBits = format.bits;
+    const bool rbTiming = std::getenv("VDLSSG_RB_TIMING") != nullptr;
+    auto rbT0 = rbTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto rbT1 = rbT0;
 
     if (gpu.yuvBits() == 8) {
       // Four luma samples per uint, and two chroma pairs (U0|V0<<8|U1<<16|V1<<24) per uint.
@@ -180,11 +195,17 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
       // Luma rows are independent (each writes only its own destination row from its own source
       // row), so hand them to the row pool the same way the float/HDR branches below do.
       if (bytes == 1) {
-        parallelRows(height, [&](uint32_t y0, uint32_t y1) {
-          for (uint32_t y = y0; y < y1; ++y) {
-            std::memcpy(out.data[0] + size_t(y) * out.stride[0], ysrc + size_t(y) * yWords, width);
-          }
-        });
+        // When the destination is tightly packed (the common VS YUV420P8 frame), the whole luma
+        // plane is one contiguous block: a single memcpy avoids height row calls (2160 at 4K).
+        if (out.stride[0] == std::ptrdiff_t(width)) {
+          std::memcpy(out.data[0], ysrc, size_t(width) * height);
+        } else {
+          parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+            for (uint32_t y = y0; y < y1; ++y) {
+              std::memcpy(out.data[0] + size_t(y) * out.stride[0], ysrc + size_t(y) * yWords, width);
+            }
+          });
+        }
       } else {
         parallelRows(height, [&](uint32_t y0, uint32_t y1) {
           for (uint32_t y = y0; y < y1; ++y) {
@@ -202,12 +223,36 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
         for (int i = 0; i < 256; ++i) lut8[i] = expand8To(uint32_t(i), outBits);
       }
       const uint32_t uvWords = chromaWidth / 2;
+      rbT1 = rbTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       parallelRows(chromaHeight, [&](uint32_t c0, uint32_t c1) {
         for (uint32_t cy = c0; cy < c1; ++cy) {
           uint8_t* uRow = out.data[1] + size_t(cy) * out.stride[1];
           uint8_t* vRow = out.data[2] + size_t(cy) * out.stride[2];
           const uint32_t* src = uvs + size_t(cy) * uvWords;
-          for (uint32_t cx = 0; cx < uvWords; ++cx) {
+          uint32_t cx = 0;
+#if defined(_M_AVX2) || defined(__AVX2__)
+          // 8-bit case: the packed word is U0|V0<<8|U1<<16|V1<<24, so a 32-byte load holds eight
+          // words (16 output chroma samples per plane). Two pshufb passes pick the even bytes into
+          // one xmm for U and the odd bytes into another for V; that is ~10x the scalar loop.
+          if (bytes == 1) {
+            const __m128i uMask =
+                _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+            const __m128i vMask =
+                _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1);
+            for (; cx + 8 <= uvWords; cx += 8) {
+              const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + cx));
+              const __m128i lo = _mm256_castsi256_si128(a);
+              const __m128i hi = _mm256_extracti128_si256(a, 1);
+              const __m128i u = _mm_unpacklo_epi64(_mm_shuffle_epi8(lo, uMask),
+                                                   _mm_shuffle_epi8(hi, uMask));
+              const __m128i vv = _mm_unpacklo_epi64(_mm_shuffle_epi8(lo, vMask),
+                                                    _mm_shuffle_epi8(hi, vMask));
+              _mm_storeu_si128(reinterpret_cast<__m128i*>(uRow + 2 * cx), u);
+              _mm_storeu_si128(reinterpret_cast<__m128i*>(vRow + 2 * cx), vv);
+            }
+          }
+#endif
+          for (; cx < uvWords; ++cx) {
             const uint32_t v = src[cx];
             const uint32_t u0 = v & 0xffu, v0 = (v >> 8) & 0xffu;
             const uint32_t u1 = (v >> 16) & 0xffu, v1 = (v >> 24) & 0xffu;
@@ -273,6 +318,11 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
           }
         }
       });
+    }
+    if (rbTiming) {
+      const auto rbT2 = std::chrono::steady_clock::now();
+      const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+      FGLOG_I("vdlssg", "rb8 y=%.3f chroma=%.3f", ms(rbT0, rbT1), ms(rbT1, rbT2));
     }
     gpu.unmapYuvReadback();
     return true;

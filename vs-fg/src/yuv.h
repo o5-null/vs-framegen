@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // Planar YUV <-> float RGB, shared by every engine session.
 //
 // Why this exists: the filter used to take and return VapourSynth RGBS only, so a YUV source paid
@@ -14,6 +14,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+
+#if defined(_M_AVX2) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "fg_types.h"
 #include "transfer.h"
@@ -112,6 +116,99 @@ inline void yuvStoreSample(uint8_t* plane, std::ptrdiff_t stride, int x, int y, 
 
 // Converts one luma row to full-range float RGB. Stateless, so sessions may call it from their own
 // row-parallel loops.
+//
+// The 8-bit 4:2:0 SDR case (the common clip) is where this loop dominates the CPU upload cost: vvfg
+// bind and vdlssg up_ms both spend most of their time here. The scalar loop below computes one
+// pixel at a time; the fast path below computes eight pixels at once with AVX2, treating chroma as
+// pairs (even x takes v[k], odd x takes the midpoint of v[k] and v[k+1]) instead of re-deriving
+// the bilinear weights per pixel. The arithmetic is the same order as the scalar path, so the
+// output differs at most in the last bits. Other layouts fall through to the scalar loop.
+#if defined(_M_AVX2) || defined(__AVX2__)
+inline void yuvRowToRgb8Bit420Avx2(const PlaneView& src, int width, int height, int y,
+                                   const YuvQuant& quant, const YuvCoefficients& co,
+                                   int cya, int cyb, float fy, float* r, float* g, float* b) {
+  const int cw = (width + 1) / 2;
+  const float crK = 2.0f * (1.0f - co.kr);
+  const float cbK = 2.0f * (1.0f - co.kb);
+  const float invKg = 1.0f / co.kg;
+  const uint8_t* yRow = src.data[0] + std::ptrdiff_t(y) * src.stride[0];
+  const uint8_t* uTop = src.data[1] + std::ptrdiff_t(cya) * src.stride[1];
+  const uint8_t* uBot = src.data[1] + std::ptrdiff_t(cyb) * src.stride[1];
+  const uint8_t* vTop = src.data[2] + std::ptrdiff_t(cya) * src.stride[2];
+  const uint8_t* vBot = src.data[2] + std::ptrdiff_t(cyb) * src.stride[2];
+  // Vertical interpolation is constant across the row: precompute the chroma values once.
+  const float fyInv = 1.0f - fy;
+  const auto vert = [&](const uint8_t* top, const uint8_t* bot, int k) {
+    return float(top[k]) * fyInv + float(bot[k]) * fy;
+  };
+  const __m256 vLumaOff = _mm256_set1_ps(quant.lumaOffset);
+  const __m256 vLumaScale = _mm256_set1_ps(quant.lumaScale);
+  const __m256 vChromaOff = _mm256_set1_ps(quant.chromaOffset);
+  const __m256 vChromaScale = _mm256_set1_ps(quant.chromaScale);
+  const __m256 vCbK = _mm256_set1_ps(cbK);
+  const __m256 vCrK = _mm256_set1_ps(crK);
+  const __m256 vKr = _mm256_set1_ps(co.kr);
+  const __m256 vKb = _mm256_set1_ps(co.kb);
+  const __m256 vInvKg = _mm256_set1_ps(invKg);
+  int x = 0;
+  // Four pairs (8 pixels) per AVX2 step. Chroma is gathered as four vertical-interpolated values
+  // for pair k..k+3; the odd pixel of each pair uses the midpoint with the next pair's value.
+  for (; x + 8 <= width; x += 8) {
+    const int k = x / 2;
+    // Guard the read of the vertical-interpolated pair past the right chroma edge: clamp to cw-1.
+    const int k1 = (std::min)(k + 1, cw - 1);
+    const int k2 = (std::min)(k + 2, cw - 1);
+    const int k3 = (std::min)(k + 3, cw - 1);
+    const int k4 = (std::min)(k + 4, cw - 1);
+    const float ua[4] = {vert(uTop, uBot, k), vert(uTop, uBot, k1), vert(uTop, uBot, k2),
+                         vert(uTop, uBot, k3)};
+    const float ub[4] = {vert(uTop, uBot, k1), vert(uTop, uBot, k2), vert(uTop, uBot, k3),
+                         vert(uTop, uBot, k4)};
+    // Pixel x uses ua[0]; x+1 uses 0.5*(ua[0]+ub[0]); x+2 uses ua[1]; ... laid out 8 lanes.
+    const __m256 U = _mm256_setr_ps(ua[0], 0.5f * (ua[0] + ub[0]), ua[1], 0.5f * (ua[1] + ub[1]),
+                                    ua[2], 0.5f * (ua[2] + ub[2]), ua[3], 0.5f * (ua[3] + ub[3]));
+    const float va[4] = {vert(vTop, vBot, k), vert(vTop, vBot, k1), vert(vTop, vBot, k2),
+                         vert(vTop, vBot, k3)};
+    const float vb[4] = {vert(vTop, vBot, k1), vert(vTop, vBot, k2), vert(vTop, vBot, k3),
+                         vert(vTop, vBot, k4)};
+    const __m256 V = _mm256_setr_ps(va[0], 0.5f * (va[0] + vb[0]), va[1], 0.5f * (va[1] + vb[1]),
+                                    va[2], 0.5f * (va[2] + vb[2]), va[3], 0.5f * (va[3] + vb[3]));
+    const __m256i y8 = _mm256_cvtepu8_epi32(
+        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(yRow + x)));
+    const __m256 Y = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(y8), vLumaOff), vLumaScale);
+    const __m256 Uq = _mm256_mul_ps(_mm256_sub_ps(U, vChromaOff), vChromaScale);
+    const __m256 Vq = _mm256_mul_ps(_mm256_sub_ps(V, vChromaOff), vChromaScale);
+    const __m256 bv = _mm256_add_ps(Y, _mm256_mul_ps(vCbK, Uq));
+    const __m256 rv = _mm256_add_ps(Y, _mm256_mul_ps(vCrK, Vq));
+    const __m256 gv = _mm256_mul_ps(
+        _mm256_sub_ps(_mm256_sub_ps(Y, _mm256_mul_ps(vKr, rv)), _mm256_mul_ps(vKb, bv)), vInvKg);
+    _mm256_storeu_ps(r + x, rv);
+    _mm256_storeu_ps(g + x, gv);
+    _mm256_storeu_ps(b + x, bv);
+  }
+  // Tail pixels (and an odd final pixel) with the scalar formula, using the same pair layout.
+  // The scalar reference path uses exact per-pixel bilinear weights, so the tail computes the
+  // same way the original did (through yuvReadSample at the left-sited chroma position).
+  for (; x < width; ++x) {
+    const int k = (std::min)(x / 2, cw - 1);
+    const int kNext = (std::min)(k + 1, cw - 1);
+    const float U = (x & 1) ? 0.5f * (vert(uTop, uBot, k) + vert(uTop, uBot, kNext))
+                            : vert(uTop, uBot, k);
+    const float V = (x & 1) ? 0.5f * (vert(vTop, vBot, k) + vert(vTop, vBot, kNext))
+                            : vert(vTop, vBot, k);
+    const float Y = quant.luma(float(yRow[x]));
+    const float Uq = quant.chroma(U);
+    const float Vq = quant.chroma(V);
+    const float bv = Y + cbK * Uq;
+    const float rv = Y + crK * Vq;
+    const float gv = (Y - co.kr * rv - co.kb * bv) * invKg;
+    r[x] = rv;
+    g[x] = gv;
+    b[x] = bv;
+  }
+}
+#endif
+
 inline void yuvRowToRgb(const PlaneView& src, const ColorFormat& format, int width, int height,
                         int y, const YuvQuant& quant, const YuvCoefficients& co, float* r,
                         float* g, float* b) {
@@ -129,6 +226,13 @@ inline void yuvRowToRgb(const PlaneView& src, const ColorFormat& format, int wid
   const float fy = cy - float(cy0);
   const int cya = std::clamp(cy0, 0, chromaHeight - 1);
   const int cyb = std::clamp(cy0 + 1, 0, chromaHeight - 1);
+#if defined(_M_AVX2) || defined(__AVX2__)
+  if (bytes == 1 && subW == 2 && subH == 2 && !transferIsHdr(format.transfer) && shiftX == 0.0f &&
+      width >= 8) {
+    yuvRowToRgb8Bit420Avx2(src, width, height, y, quant, co, cya, cyb, fy, r, g, b);
+    return;
+  }
+#endif
 
   const float crK = 2.0f * (1.0f - co.kr);
   const float cbK = 2.0f * (1.0f - co.kb);
@@ -190,8 +294,142 @@ class YuvRowWriter {
     transfer_ = format.transfer;
   }
 
+#if defined(_M_AVX2) || defined(__AVX2__)
+  // 8-bit 4:2:0 SDR fast path: two valid luma rows per chroma row, 8 luma pixels (4 chroma
+  // samples) per AVX2 step. Same clamp/round semantics as the scalar path (clamp to [0,max],
+  // +0.5, truncate), so it is bit-identical except for float summation order in the 2x2 average.
+  void writeBlock8Bit420Avx2(int chromaRow, const float* const* rows) {
+    const int y0 = chromaRow * 2;
+    const int y1 = y0 + 1;
+    uint8_t* yRow0 = dst_.data[0] + std::ptrdiff_t(y0) * dst_.stride[0];
+    uint8_t* yRow1 = dst_.data[0] + std::ptrdiff_t(y1) * dst_.stride[0];
+    uint8_t* uRow = dst_.data[1] + std::ptrdiff_t(chromaRow) * dst_.stride[1];
+    uint8_t* vRow = dst_.data[2] + std::ptrdiff_t(chromaRow) * dst_.stride[2];
+    const float* r0 = rows[0];
+    const float* g0 = rows[1];
+    const float* b0 = rows[2];
+    const float* r1 = rows[3];
+    const float* g1 = rows[4];
+    const float* b1 = rows[5];
+    const __m256 vKr = _mm256_set1_ps(co_.kr);
+    const __m256 vKg = _mm256_set1_ps(co_.kg);
+    const __m256 vKb = _mm256_set1_ps(co_.kb);
+    const __m256 vLumaScale = _mm256_set1_ps(quant_.lumaOutScale);
+    const __m256 vLumaOffset = _mm256_set1_ps(quant_.lumaOutOffset);
+    const __m256 vZero = _mm256_setzero_ps();
+    const __m256 vMax = _mm256_set1_ps(float(quant_.maxValue));
+    const __m256 vHalf = _mm256_set1_ps(0.5f);
+    const __m128 vQuarter128 = _mm_set1_ps(0.25f);
+    const __m128 vKr128 = _mm_set1_ps(co_.kr);
+    const __m128 vKg128 = _mm_set1_ps(co_.kg);
+    const __m128 vKb128 = _mm_set1_ps(co_.kb);
+    const __m128 vChromaScale = _mm_set1_ps(quant_.chromaOutScale);
+    const __m128 vChromaOffset = _mm_set1_ps(quant_.chromaOutOffset);
+    const __m128 vCbK = _mm_set1_ps(1.0f / (2.0f * (1.0f - co_.kb)));
+    const __m128 vCrK = _mm_set1_ps(1.0f / (2.0f * (1.0f - co_.kr)));
+    const __m128 vZero128 = _mm_setzero_ps();
+    const __m128 vMax128 = _mm_set1_ps(float(quant_.maxValue));
+    const __m128 vHalf128 = _mm_set1_ps(0.5f);
+    // Eight floats -> eight bytes: clamp to [0,max], +0.5, truncate.
+    const auto store8 = [&](uint8_t* dst, __m256 v) {
+      v = _mm256_max_ps(v, vZero);
+      v = _mm256_min_ps(v, vMax);
+      const __m256i q = _mm256_cvttps_epi32(_mm256_add_ps(v, vHalf));
+      const __m128i w = _mm_packus_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+      const __m128i b8 = _mm_packus_epi16(w, w);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), b8);
+    };
+    const auto luma8 = [&](const float* r, const float* g, const float* b) {
+      const __m256 Y = _mm256_add_ps(
+          _mm256_add_ps(_mm256_mul_ps(vKr, _mm256_loadu_ps(r)),
+                        _mm256_mul_ps(vKg, _mm256_loadu_ps(g))),
+          _mm256_mul_ps(vKb, _mm256_loadu_ps(b)));
+      return _mm256_add_ps(_mm256_mul_ps(Y, vLumaScale), vLumaOffset);
+    };
+    const int width = width_;
+    int x = 0;
+    for (; x + 8 <= width; x += 8) {
+      store8(yRow0 + x, luma8(r0 + x, g0 + x, b0 + x));
+      store8(yRow1 + x, luma8(r1 + x, g1 + x, b1 + x));
+      // Chroma: sum the two rows, then adjacent luma pairs -> four 2x2 averages in 128 bits.
+      const auto pairSum = [&](const float* a, const float* b) {
+        const __m256 s = _mm256_add_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b));
+        const __m256 ev = _mm256_shuffle_ps(s, s, _MM_SHUFFLE(2, 0, 2, 0));
+        const __m256 od = _mm256_shuffle_ps(s, s, _MM_SHUFFLE(3, 1, 3, 1));
+        const __m256 p = _mm256_add_ps(ev, od);
+        const __m128 lo = _mm256_castps256_ps128(p);
+        const __m128 hi = _mm256_extractf128_ps(p, 1);
+        return _mm_shuffle_ps(lo, hi, _MM_SHUFFLE(1, 0, 1, 0));
+      };
+      const __m128 R = _mm_mul_ps(pairSum(r0 + x, r1 + x), vQuarter128);
+      const __m128 G = _mm_mul_ps(pairSum(g0 + x, g1 + x), vQuarter128);
+      const __m128 B = _mm_mul_ps(pairSum(b0 + x, b1 + x), vQuarter128);
+      const __m128 Y = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vKr128, R), _mm_mul_ps(vKg128, G)),
+                                  _mm_mul_ps(vKb128, B));
+      const __m128 cb = _mm_mul_ps(_mm_sub_ps(B, Y), vCbK);
+      const __m128 cr = _mm_mul_ps(_mm_sub_ps(R, Y), vCrK);
+      const auto store4 = [&](uint8_t* dst, __m128 v) {
+        v = _mm_max_ps(v, vZero128);
+        v = _mm_min_ps(v, vMax128);
+        const __m128i q = _mm_cvttps_epi32(_mm_add_ps(v, vHalf128));
+        const __m128i w = _mm_packus_epi32(q, q);
+        const __m128i b8 = _mm_packus_epi16(w, w);
+        const uint32_t word = uint32_t(_mm_cvtsi128_si32(b8));
+        std::memcpy(dst, &word, 4);
+      };
+      store4(uRow + (x >> 1), _mm_add_ps(vChromaOffset, _mm_mul_ps(cb, vChromaScale)));
+      store4(vRow + (x >> 1), _mm_add_ps(vChromaOffset, _mm_mul_ps(cr, vChromaScale)));
+    }
+    // Tail pixels (and the chroma sample that may straddle the vector edge) stay scalar.
+    for (; x < width; ++x) {
+      const float Y0 = co_.kr * r0[x] + co_.kg * g0[x] + co_.kb * b0[x];
+      yRow0[x] = uint8_t(yuvWriteClamp(quant_.lumaOutOffset + Y0 * quant_.lumaOutScale,
+                                       quant_.maxValue) +
+                         0.5f);
+      const float Y1 = co_.kr * r1[x] + co_.kg * g1[x] + co_.kb * b1[x];
+      yRow1[x] = uint8_t(yuvWriteClamp(quant_.lumaOutOffset + Y1 * quant_.lumaOutScale,
+                                       quant_.maxValue) +
+                         0.5f);
+    }
+    for (int cx = ((width & ~7) >> 1); cx < chromaWidth_; ++cx) {
+      const int xa = cx * 2;
+      float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+      int count = 0;
+      for (int dy = 0; dy < 2; ++dy) {
+        const float* r = dy ? r1 : r0;
+        const float* g = dy ? g1 : g0;
+        const float* b = dy ? b1 : b0;
+        for (int dx = 0; dx < 2 && xa + dx < width; ++dx) {
+          sr += r[xa + dx];
+          sg += g[xa + dx];
+          sb += b[xa + dx];
+          ++count;
+        }
+      }
+      const float inv = 1.0f / float(count);
+      const float R = sr * inv, G = sg * inv, B = sb * inv;
+      const float Y = co_.kr * R + co_.kg * G + co_.kb * B;
+      const float cb = (B - Y) / (2.0f * (1.0f - co_.kb));
+      const float cr = (R - Y) / (2.0f * (1.0f - co_.kr));
+      uRow[cx] = uint8_t(yuvWriteClamp(quant_.chromaOutOffset + cb * quant_.chromaOutScale,
+                                       quant_.maxValue) +
+                         0.5f);
+      vRow[cx] = uint8_t(yuvWriteClamp(quant_.chromaOutOffset + cr * quant_.chromaOutScale,
+                                       quant_.maxValue) +
+                         0.5f);
+    }
+  }
+#endif
+
   // y0/y1 must be row ranges aligned to subH; callers iterate chroma rows and expand.
   void writeBlock(int chromaRow, const float* const* rows, int rowCount) {
+#if defined(_M_AVX2) || defined(__AVX2__)
+    if (!hdr_ && bytes_ == 1 && format_.subW == 2 && format_.subH == 2 && rowCount == 2 &&
+        chromaRow * 2 + 1 < height_ && width_ >= 8) {
+      writeBlock8Bit420Avx2(chromaRow, rows);
+      return;
+    }
+#endif
     const int subW = format_.subW;
     const int subH = format_.subH;
     for (int dy = 0; dy < rowCount; ++dy) {
