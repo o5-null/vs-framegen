@@ -156,6 +156,7 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
     }
   }
 
+  slotCount_ = opts_.exportBuffers ? 1 : kSlots;
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   pci.queueFamilyIndex = c_->family;
@@ -163,21 +164,27 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
     error = "vkCreateCommandPool failed";
     return false;
   }
-  VkCommandBuffer cmds[2] = {};
+  VkCommandBuffer cmds[1 + kSlots] = {};
   VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cai.commandPool = pool_;
   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 2;
+  cai.commandBufferCount = 1 + kSlots;
   if (vkAllocateCommandBuffers(c_->device, &cai, cmds) != VK_SUCCESS) {
     error = "vkAllocateCommandBuffers failed";
     return false;
   }
   cmdPre_ = cmds[0];
-  cmdMain_ = cmds[1];
+  for (int i = 0; i < kSlots; i++) slots_[i].cmdMain = cmds[1 + i];
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  if (vkCreateFence(c_->device, &fci, nullptr, &fence_) != VK_SUCCESS) {
+  if (vkCreateFence(c_->device, &fci, nullptr, &fencePre_) != VK_SUCCESS) {
     error = "vkCreateFence failed";
     return false;
+  }
+  for (int i = 0; i < kSlots; i++) {
+    if (vkCreateFence(c_->device, &fci, nullptr, &slots_[i].fence) != VK_SUCCESS) {
+      error = "vkCreateFence failed";
+      return false;
+    }
   }
   if (!createResources(error) || !createDescriptors(error) ||
       !createPipelines(dllPath, error) || !transitionAll(error)) {
@@ -189,6 +196,8 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
 
 void Pipeline::shutdown() {
   if (!c_ || !c_->device) return;
+  // Any slot or pre-pass still in flight must finish before its buffers and images go away.
+  waitIdle();
   VkDevice dev = c_->device;
   for (auto* img : images_) {
     if (img->view) vkDestroyImageView(dev, img->view, nullptr);
@@ -215,24 +224,34 @@ void Pipeline::shutdown() {
     buf = VK_NULL_HANDLE;
     mem = VK_NULL_HANDLE;
   };
-  dropBuf(uboBuf_, uboMem_);
+  dropBuf(uboPreBuf_, uboPreMem_);
   dropBuf(uploadBuf_, uploadMem_);
-  dropBuf(readbackBuf_, readbackMem_);
-  ubo_ = nullptr;
+  for (int i = 0; i < kSlots; i++) {
+    dropBuf(slots_[i].uboBuf, slots_[i].uboMem);
+    dropBuf(slots_[i].readbackBuf, slots_[i].readbackMem);
+    slots_[i].ubo = nullptr;
+    slots_[i].readback = nullptr;
+    slots_[i].pending = false;
+    slots_[i].descSet = VK_NULL_HANDLE;
+    if (slots_[i].fence) vkDestroyFence(dev, slots_[i].fence, nullptr);
+    slots_[i].fence = VK_NULL_HANDLE;
+    slots_[i].cmdMain = VK_NULL_HANDLE;
+  }
+  uboPre_ = nullptr;
   upload_ = nullptr;
-  readback_ = nullptr;
   if (descPool_) vkDestroyDescriptorPool(dev, descPool_, nullptr);
   if (setLayout_) vkDestroyDescriptorSetLayout(dev, setLayout_, nullptr);
   if (pipeLayout_) vkDestroyPipelineLayout(dev, pipeLayout_, nullptr);
   descPool_ = VK_NULL_HANDLE;
   setLayout_ = VK_NULL_HANDLE;
   pipeLayout_ = VK_NULL_HANDLE;
-  if (fence_) vkDestroyFence(dev, fence_, nullptr);
+  descPre_ = VK_NULL_HANDLE;
+  if (fencePre_) vkDestroyFence(dev, fencePre_, nullptr);
   if (pool_) vkDestroyCommandPool(dev, pool_, nullptr);
-  fence_ = VK_NULL_HANDLE;
+  fencePre_ = VK_NULL_HANDLE;
+  prePending_ = false;
   pool_ = VK_NULL_HANDLE;
   cmdPre_ = VK_NULL_HANDLE;
-  cmdMain_ = VK_NULL_HANDLE;
   c_ = nullptr;
 }
 
@@ -355,52 +374,68 @@ bool Pipeline::createResources(std::string& error) {
     return false;
   }
 
-  // Buffers: UBO, upload staging (cur at 0, prev at frameBytes), readback staging.
-  if (!c_->createBuffer(sizeof(UniformBuffer), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        uboBuf_, uboMem_, error))
-    return false;
+  // Buffers: one UBO per main slot plus one for the pre-pass, upload staging (cur at 0, prev at
+  // frameBytes), and one readback staging buffer per slot so a finished frame can be unpacked
+  // while the other slot is still in flight on the GPU.
+  auto makeUbo = [&](VkBuffer& buf, VkDeviceMemory& mem, UniformBuffer*& map) -> bool {
+    if (!c_->createBuffer(sizeof(UniformBuffer), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          buf, mem, error))
+      return false;
+    void* ptr = nullptr;
+    if (vkMapMemory(c_->device, mem, 0, sizeof(UniformBuffer), 0, &ptr) != VK_SUCCESS) {
+      error = "map UBO failed";
+      return false;
+    }
+    map = static_cast<UniformBuffer*>(ptr);
+    return true;
+  };
+  if (!makeUbo(uboPreBuf_, uboPreMem_, uboPre_)) return false;
+  for (int i = 0; i < slotCount_; i++)
+    if (!makeUbo(slots_[i].uboBuf, slots_[i].uboMem, slots_[i].ubo)) return false;
   if (opts_.exportBuffers) {
     // GPU-resident mode: CUDA imports these allocations and writes/reads them; no host mapping.
     if (!c_->createExportableBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, uploadBuf_,
                                     uploadMem_, error))
       return false;
-    if (!c_->createExportableBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readbackBuf_,
-                                    readbackMem_, error))
+    if (!c_->createExportableBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    slots_[0].readbackBuf, slots_[0].readbackMem, error))
       return false;
   } else {
     if (!c_->createBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           uploadBuf_, uploadMem_, error))
       return false;
-    // Readback is consumed by the CPU as fast as possible: a write-combined (uncached) staging
-    // mapping costs ~1 s per 1080p frame, so prefer a cached host type and fall back if absent.
-    if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          readbackBuf_, readbackMem_, error) &&
-        !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          readbackBuf_, readbackMem_, error))
-      return false;
+    for (int i = 0; i < slotCount_; i++) {
+      Slot& s = slots_[i];
+      // Readback is consumed by the CPU as fast as possible: a write-combined (uncached) staging
+      // mapping costs ~1 s per 1080p frame, so prefer a cached host type and fall back if absent.
+      if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            s.readbackBuf, s.readbackMem, error) &&
+          !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            s.readbackBuf, s.readbackMem, error))
+        return false;
+    }
   }
-  void* ptr = nullptr;
-  if (vkMapMemory(c_->device, uboMem_, 0, sizeof(UniformBuffer), 0, &ptr) != VK_SUCCESS) {
-    error = "map UBO failed";
-    return false;
-  }
-  ubo_ = static_cast<UniformBuffer*>(ptr);
   if (!opts_.exportBuffers) {
+    void* ptr = nullptr;
     if (vkMapMemory(c_->device, uploadMem_, 0, frameBytes_ * 2, 0, &ptr) != VK_SUCCESS) {
       error = "map upload buffer failed";
       return false;
     }
     upload_ = static_cast<uint8_t*>(ptr);
-    if (vkMapMemory(c_->device, readbackMem_, 0, frameBytes_, 0, &ptr) != VK_SUCCESS) {
-      error = "map readback buffer failed";
-      return false;
+    for (int i = 0; i < slotCount_; i++) {
+      Slot& s = slots_[i];
+      if (vkMapMemory(c_->device, s.readbackMem, 0, frameBytes_, 0, &ptr) != VK_SUCCESS) {
+        error = "map readback buffer failed";
+        return false;
+      }
+      s.readback = static_cast<uint8_t*>(ptr);
     }
-    readback_ = static_cast<uint8_t*>(ptr);
   }
   return true;
 }
@@ -432,22 +467,29 @@ bool Pipeline::createDescriptors(std::string& error) {
                                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
   VkDescriptorPoolSize sizes[4];
   for (int i = 0; i < 4; i++) sizes[i] = {types[i], counts[i]};
+  const int setCount = slotCount_ + 1;  // main slots + pre-pass
   VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pci.maxSets = 1;
+  pci.maxSets = uint32_t(setCount);
   pci.poolSizeCount = 4;
   pci.pPoolSizes = sizes;
+  // Pool sizes are totals across every set, not per set.
+  for (int i = 0; i < 4; i++) sizes[i].descriptorCount = counts[i] * uint32_t(setCount);
   if (vkCreateDescriptorPool(c_->device, &pci, nullptr, &descPool_) != VK_SUCCESS) {
     error = "vkCreateDescriptorPool failed";
     return false;
   }
+  std::vector<VkDescriptorSet> sets(static_cast<size_t>(setCount));
   VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
   dsai.descriptorPool = descPool_;
-  dsai.descriptorSetCount = 1;
-  dsai.pSetLayouts = &setLayout_;
-  if (vkAllocateDescriptorSets(c_->device, &dsai, &descSet_) != VK_SUCCESS) {
+  dsai.descriptorSetCount = uint32_t(setCount);
+  std::vector<VkDescriptorSetLayout> setLayouts(size_t(setCount), setLayout_);
+  dsai.pSetLayouts = setLayouts.data();
+  if (vkAllocateDescriptorSets(c_->device, &dsai, sets.data()) != VK_SUCCESS) {
     error = "vkAllocateDescriptorSets failed";
     return false;
   }
+  descPre_ = sets[size_t(slotCount_)];
+  for (int i = 0; i < slotCount_; i++) slots_[i].descSet = sets[size_t(i)];
 
   // Pipeline layout: one descriptor set + 8 bytes of push constants (specialFlag, subiteration).
   VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants)};
@@ -461,37 +503,39 @@ bool Pipeline::createDescriptors(std::string& error) {
     return false;
   }
 
-  // Fill descriptors: one shared set holding every binding used by any shader.
-  VkDescriptorBufferInfo bufInfo{uboBuf_, 0, sizeof(UniformBuffer)};
-  std::vector<std::vector<VkDescriptorImageInfo>> imageInfos(kBindingCount);
-  std::vector<VkWriteDescriptorSet> writes;
-  writes.reserve(kBindingCount);
-  auto addView = [&](std::vector<VkDescriptorImageInfo>& v, const Img* img) {
+  // Fill descriptors: each main slot and the pre-pass gets a full set holding every binding used
+  // by any shader; only the UBO buffer differs between sets.
+  auto addView = [](std::vector<VkDescriptorImageInfo>& v, const Img* img) {
     VkDescriptorImageInfo ii{};
     ii.sampler = VK_NULL_HANDLE;
     ii.imageView = img->view;
     ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     v.push_back(ii);
   };
-  for (size_t i = 0; i < kBindingCount; i++) {
-    const BindingSpec& bs = kBindings[i];
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = descSet_;
-    w.dstBinding = bs.binding;
-    w.descriptorCount = bs.count;
-    w.descriptorType = bs.type;
-    auto& v = imageInfos[i];
-    v.reserve(bs.count);
-    if (bs.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-      w.pBufferInfo = &bufInfo;
-    } else if (bs.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-      for (uint32_t k = 0; k < bs.count; k++) {
-        VkDescriptorImageInfo ii{};
-        ii.sampler = samplers_[bs.binding - 1];
-        v.push_back(ii);
-      }
-      w.pImageInfo = v.data();
-    } else {
+  auto updateSet = [&](VkDescriptorSet set, VkBuffer ubo) -> bool {
+    VkDescriptorBufferInfo bufInfo{ubo, 0, sizeof(UniformBuffer)};
+    std::vector<std::vector<VkDescriptorImageInfo>> imageInfos(kBindingCount);
+    std::vector<VkWriteDescriptorSet> writes;
+    writes.reserve(kBindingCount);
+    for (size_t i = 0; i < kBindingCount; i++) {
+      const BindingSpec& bs = kBindings[i];
+      VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      w.dstSet = set;
+      w.dstBinding = bs.binding;
+      w.descriptorCount = bs.count;
+      w.descriptorType = bs.type;
+      auto& v = imageInfos[i];
+      v.reserve(bs.count);
+      if (bs.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+        w.pBufferInfo = &bufInfo;
+      } else if (bs.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+        for (uint32_t k = 0; k < bs.count; k++) {
+          VkDescriptorImageInfo ii{};
+          ii.sampler = samplers_[bs.binding - 1];
+          v.push_back(ii);
+        }
+        w.pImageInfo = v.data();
+      } else {
       switch (bs.binding) {
         case 4: addView(v, source_); break;
         case 5: case 6: for (int k = 0; k < 7; k++) addView(v, mip_[k]); break;
@@ -531,7 +575,12 @@ bool Pipeline::createDescriptors(std::string& error) {
     }
     writes.push_back(w);
   }
-  vkUpdateDescriptorSets(c_->device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+    vkUpdateDescriptorSets(c_->device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+    return true;
+  };
+  if (!updateSet(descPre_, uboPreBuf_)) return false;
+  for (int i = 0; i < slotCount_; i++)
+    if (!updateSet(slots_[i].descSet, slots_[i].uboBuf)) return false;
   return true;
 }
 
@@ -610,12 +659,22 @@ bool Pipeline::transitionAll(std::string& error) {
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                        1, &clearBarrier, 0, nullptr, 0, nullptr);
   vkEndCommandBuffer(cmdPre_);
-  return submitAndWait(cmdPre_, error);
+  vkResetFences(c_->device, 1, &fencePre_);
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmdPre_;
+  if (vkQueueSubmit(c_->queue, 1, &si, fencePre_) != VK_SUCCESS) {
+    error = "vkQueueSubmit failed";
+    return false;
+  }
+  return waitFence(fencePre_, error);
 }
 
 uint8_t* Pipeline::uploadPrev() { return upload_ ? upload_ + frameBytes_ : nullptr; }
 uint8_t* Pipeline::uploadCur() { return upload_; }
-const uint8_t* Pipeline::readback() const { return readback_; }
+const uint8_t* Pipeline::readback(int slot) const {
+  return (slot >= 0 && slot < slotCount_) ? slots_[slot].readback : nullptr;
+}
 
 bool Pipeline::exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHandle,
                                    std::string& error) {
@@ -626,7 +685,7 @@ bool Pipeline::exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHan
     return false;
   }
   if (!c_->exportMemoryHandle(uploadMem_, uploadHandle, error)) return false;
-  if (!c_->exportMemoryHandle(readbackMem_, readbackHandle, error)) {
+  if (!c_->exportMemoryHandle(slots_[0].readbackMem, readbackHandle, error)) {
     CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(uploadHandle)));
     uploadHandle = 0;
     return false;
@@ -634,25 +693,25 @@ bool Pipeline::exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHan
   return true;
 }
 
-void Pipeline::writeUbo(uint32_t iteration, float timestamp) {
-  ubo_->timestamp = timestamp;
-  ubo_->iteration = iteration;
-  ubo_->transferFunction = opts_.transferFunction;
-  ubo_->colorSpace = opts_.colorSpace;
-  ubo_->resolutionInvScale = 1.0f / flow_;
-  ubo_->uiThreshold = 0.5f;
+void Pipeline::writeUbo(UniformBuffer* ubo, uint32_t iteration, float timestamp) {
+  ubo->timestamp = timestamp;
+  ubo->iteration = iteration;
+  ubo->transferFunction = opts_.transferFunction;
+  ubo->colorSpace = opts_.colorSpace;
+  ubo->resolutionInvScale = 1.0f / flow_;
+  ubo->uiThreshold = 0.5f;
 }
 
-bool Pipeline::submitAndWait(VkCommandBuffer cmd, std::string& error) {
-  vkResetFences(c_->device, 1, &fence_);
-  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &cmd;
-  if (vkQueueSubmit(c_->queue, 1, &si, fence_) != VK_SUCCESS) {
-    error = "vkQueueSubmit failed";
-    return false;
-  }
-  const VkResult res = vkWaitForFences(c_->device, 1, &fence_, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+void Pipeline::flushUbo(VkDeviceMemory mem) {
+  VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+  range.memory = mem;
+  range.offset = 0;
+  range.size = VK_WHOLE_SIZE;
+  vkFlushMappedMemoryRanges(c_->device, 1, &range);
+}
+
+bool Pipeline::waitFence(VkFence fence, std::string& error) {
+  const VkResult res = vkWaitForFences(c_->device, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
   if (res != VK_SUCCESS) {
     error = std::string("vkWaitForFences failed (") + std::to_string(int(res)) + ")";
     return false;
@@ -687,7 +746,7 @@ void Pipeline::recordUploadAndPrePass(VkCommandBuffer cmd, uint32_t iteration) {
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        0, 1, &mb, 0, nullptr, 0, nullptr);
 
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0, 1, &descSet_, 0,
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0, 1, &descPre_, 0,
                           nullptr);
   const Dim fd{flowW_, flowH_};
   Dim gr = gridOf(fd, 63, 6);
@@ -711,15 +770,17 @@ void Pipeline::recordUploadAndPrePass(VkCommandBuffer cmd, uint32_t iteration) {
   computeBarrier(cmd);
 }
 
-void Pipeline::recordMainPass(VkCommandBuffer cmd) {
+void Pipeline::recordMainPass(VkCommandBuffer cmd, int slot) {
   // Visibility of everything the pre-pass wrote (and earlier submits) before reading it here.
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                     VK_ACCESS_TRANSFER_READ_BIT;
   mb.dstAccessMask =
       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0, 1, &descSet_, 0,
+  VkDescriptorSet set = slots_[slot].descSet;
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0, 1, &set, 0,
                           nullptr);
 
   for (uint32_t i = 0; i < 7; i++) {
@@ -761,17 +822,17 @@ void Pipeline::recordMainPass(VkCommandBuffer cmd) {
   VkBufferImageCopy region{};
   region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   region.imageExtent = {width_, height_, 1};
-  vkCmdCopyImageToBuffer(cmd, output_->image, VK_IMAGE_LAYOUT_GENERAL, readbackBuf_, 1, &region);
+  vkCmdCopyImageToBuffer(cmd, output_->image, VK_IMAGE_LAYOUT_GENERAL, slots_[slot].readbackBuf, 1,
+                         &region);
 }
 
-bool Pipeline::runPrePass(uint32_t iteration, std::string& error) {
-  writeUbo(iteration, 0.0f);
-  VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-  range.memory = uboMem_;
-  range.offset = 0;
-  range.size = VK_WHOLE_SIZE;
-  vkFlushMappedMemoryRanges(c_->device, 1, &range);
-
+bool Pipeline::submitPrePassLocked(uint32_t iteration, std::string& error) {
+  // The previous pair's pre-pass precedes its main pass on the same queue, so it has normally
+  // completed by the time the next pair is prepared; waiting here is a no-op in that case and
+  // keeps the fence/command buffer safe if the previous main pass was never submitted.
+  if (prePending_ && !waitPrePass(error)) return false;
+  writeUbo(uboPre_, iteration, 0.0f);
+  flushUbo(uboPreMem_);
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkResetCommandBuffer(cmdPre_, 0);
@@ -781,33 +842,92 @@ bool Pipeline::runPrePass(uint32_t iteration, std::string& error) {
   }
   recordUploadAndPrePass(cmdPre_, iteration);
   vkEndCommandBuffer(cmdPre_);
-  return submitAndWait(cmdPre_, error);
+  vkResetFences(c_->device, 1, &fencePre_);
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmdPre_;
+  if (vkQueueSubmit(c_->queue, 1, &si, fencePre_) != VK_SUCCESS) {
+    error = "vkQueueSubmit(pre) failed";
+    return false;
+  }
+  prePending_ = true;
+  return true;
 }
 
-bool Pipeline::runMain(float timestamp, std::string& error) {
-  ubo_->timestamp = timestamp;
-  VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-  range.memory = uboMem_;
-  range.offset = 0;
-  range.size = VK_WHOLE_SIZE;
-  vkFlushMappedMemoryRanges(c_->device, 1, &range);
+bool Pipeline::waitPrePass(std::string& error) {
+  if (!prePending_) return true;
+  if (!waitFence(fencePre_, error)) return false;
+  prePending_ = false;
+  return true;
+}
+
+bool Pipeline::runPrePass(uint32_t iteration, std::string& error) {
+  if (!submitPrePassLocked(iteration, error)) return false;
+  return waitPrePass(error);
+}
+
+bool Pipeline::submitPrePass(uint32_t iteration, std::string& error) {
+  return submitPrePassLocked(iteration, error);
+}
+
+bool Pipeline::runMain(uint32_t iteration, float timestamp, int slot, std::string& error) {
+  if (slot < 0 || slot >= slotCount_) {
+    error = "LSFG main pass slot " + std::to_string(slot) + " is out of range";
+    return false;
+  }
+  Slot& s = slots_[slot];
+  // A slot is normally retired by waitSlot() before reuse; waiting here keeps an out-of-order
+  // caller from resetting a fence or command buffer that is still pending.
+  if (s.pending && !waitSlot(slot, error)) return false;
+  writeUbo(s.ubo, iteration, timestamp);
+  flushUbo(s.uboMem);
 
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  vkResetCommandBuffer(cmdMain_, 0);
-  if (vkBeginCommandBuffer(cmdMain_, &bi) != VK_SUCCESS) {
+  vkResetCommandBuffer(s.cmdMain, 0);
+  if (vkBeginCommandBuffer(s.cmdMain, &bi) != VK_SUCCESS) {
     error = "vkBeginCommandBuffer(main) failed";
     return false;
   }
-  recordMainPass(cmdMain_);
-  vkEndCommandBuffer(cmdMain_);
-  if (!submitAndWait(cmdMain_, error)) return false;
+  recordMainPass(s.cmdMain, slot);
+  vkEndCommandBuffer(s.cmdMain);
+  vkResetFences(c_->device, 1, &s.fence);
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &s.cmdMain;
+  if (vkQueueSubmit(c_->queue, 1, &si, s.fence) != VK_SUCCESS) {
+    error = "vkQueueSubmit(main) failed";
+    return false;
+  }
+  s.pending = true;
+  return true;
+}
 
-  if (readback_) {
-    range.memory = readbackMem_;
+bool Pipeline::waitSlot(int slot, std::string& error) {
+  if (slot < 0 || slot >= slotCount_) {
+    error = "LSFG slot " + std::to_string(slot) + " is out of range";
+    return false;
+  }
+  Slot& s = slots_[slot];
+  if (!s.pending) return true;
+  if (!waitFence(s.fence, error)) return false;
+  s.pending = false;
+  if (s.readback) {
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = s.readbackMem;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
     vkInvalidateMappedMemoryRanges(c_->device, 1, &range);
   }
   return true;
+}
+
+void Pipeline::waitIdle() {
+  std::string ignored;
+  waitPrePass(ignored);
+  for (int i = 0; i < slotCount_; i++) {
+    if (slots_[i].pending) waitSlot(i, ignored);
+  }
 }
 
 }  // namespace lsfg

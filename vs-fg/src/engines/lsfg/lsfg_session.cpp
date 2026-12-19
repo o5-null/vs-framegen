@@ -6,6 +6,7 @@
 
 #include "engines/lsfg/lsfg_session.h"
 
+#include "common/cpu_schedule.h"
 #include "common/fg_log.h"
 #include "engines/lsfg/lsfg_pipeline.h"
 #include "engines/lsfg/lsfg_vk.h"
@@ -237,7 +238,7 @@ void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, 
 
 }  // namespace
 
-struct LsfgSession::Impl {
+struct LsfgSession::Impl : fg::HostSession {
   VkDeviceCtx ctx;
   Pipeline pipeline;
   bool ready = false;
@@ -255,6 +256,86 @@ struct LsfgSession::Impl {
   int64_t pairB = -1;
   uint32_t pairCount = 0;
   fg::ColorFormat pairFormat;
+
+  // CPU-path scheduler state (guarded by lock): the shared HostScheduler decides when a pair is
+  // prepared, which in-between to prefetch and when to wait; these fields describe the pair the
+  // hooks below are serving.
+  fg::HostScheduler scheduler;
+  uint32_t hostIteration = 0;
+  uint32_t hostMfCount = 0;
+
+  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override {
+    const double u0 = nowMs();
+    // uploadCur() goes to source layer iteration%2, uploadPrev() to layer (iteration+1)%2.
+    packFrame(*req.cur, *req.format, width, height, pipeline.uploadCur());
+    packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
+    const double uploadMs = nowMs() - u0;
+    std::string pipeError;
+    // The alpha result keeps three iteration groups and the main-pass shaders blend the current
+    // group with the two previous ones for temporal flow smoothing. On the very first pair those
+    // two groups have no history yet, which leaves the first generated frame visibly noisier
+    // (especially in performance mode). Prime them with the same pair's flows first: two extra
+    // pre-passes, paid once per session.
+    if (iteration == 0) {
+      if (!pipeline.runPrePass(2, pipeError) || !pipeline.runPrePass(1, pipeError)) {
+        error = "LSFG pre-pass (priming) failed: " + pipeError;
+        return false;
+      }
+    }
+    // The pair's own pre-pass is submitted without waiting: the main pass submitted after it on
+    // the same queue is ordered after it, so the host never blocks here.
+    if (!pipeline.submitPrePass(iteration, pipeError)) {
+      error = "LSFG pre-pass failed: " + pipeError;
+      return false;
+    }
+    hostIteration = iteration;
+    hostMfCount = req.mfCount;
+    ++iteration;
+    pairValid = true;
+    pairStream = req.streamId;
+    pairIndex = req.pairIndex;
+    pairB = -1;  // the CPU path overwrote the upload buffer, so the next device pair is new
+    pairCount = req.mfCount;
+    pairFormat = *req.format;
+    FGLOG_D("vlsfg", "host prepare: upload=%.2f pre_submit=%.2f", uploadMs,
+            nowMs() - u0 - uploadMs);
+    return true;
+  }
+
+  bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override {
+    const float t = float(mfIndex) / float(hostMfCount + 1);
+    std::string pipeError;
+    if (!pipeline.runMain(hostIteration, t, slot, pipeError)) {
+      error = "LSFG main pass failed: " + pipeError;
+      return false;
+    }
+    return true;
+  }
+
+  bool hostWait(int slot, std::string& error) override {
+    std::string pipeError;
+    if (!pipeline.waitSlot(slot, pipeError)) {
+      error = "LSFG wait failed: " + pipeError;
+      return false;
+    }
+    return true;
+  }
+
+  bool hostUnpack(const fg::HostRequest& req, int slot, fg::GenerateResult& result,
+                  std::string& error) override {
+    const uint8_t* rb = pipeline.readback(slot);
+    if (!rb) {
+      error = "LSFG readback buffer is not host-mapped";
+      return false;
+    }
+    const double p0 = nowMs();
+    unpackFrame(rb, *req.format, width, height, *req.sink);
+    FGLOG_D("vlsfg", "host unpack: slot=%d unpack=%.2f", slot, nowMs() - p0);
+    result.valid = true;
+    return true;
+  }
+
+  void hostDrain() override { pipeline.waitIdle(); }
 
   // What a filter must agree on to share this session (besides the frame size).
   std::string adapterKey;
@@ -303,6 +384,7 @@ struct LsfgSession::Impl {
 
   void shutdown() {
     if (ready) {
+      scheduler.reset(*this);
       pipeline.shutdown();
       ready = false;
     }
@@ -356,6 +438,8 @@ bool LsfgSession::exportGpuBuffers(GpuBufferHandles& out, std::string& error) {
 
 uint64_t LsfgSession::newStream() {
   std::lock_guard<std::mutex> guard(impl_->lock);
+  // Retire any prefetched pass of the previous stream before handing out a new id.
+  impl_->scheduler.reset(*impl_);
   return ++impl_->streamCounter;
 }
 
@@ -428,67 +512,16 @@ bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
             " is out of range";
     return false;
   }
-  const float t = float(multiFrameIndex) / float(multiFrameCount + 1);
-  const double tStart = nowMs();
-
-  double uploadMs = 0.0, pairMs = 0.0, mainMs = 0.0, readbackMs = 0.0, unpackMs = 0.0;
-  const bool needPair = !s.pairValid || s.pairStream != streamId || s.pairIndex != pairIndex ||
-                        s.pairCount != multiFrameCount || !s.pairFormat.matches(format);
-  if (needPair) {
-    const double u0 = nowMs();
-    // uploadCur() goes to source layer iteration%2, uploadPrev() to layer (iteration+1)%2.
-    packFrame(cur, format, s.width, s.height, s.pipeline.uploadCur());
-    packFrame(prev, format, s.width, s.height, s.pipeline.uploadPrev());
-    uploadMs = nowMs() - u0;
-    const double p0 = nowMs();
-    std::string pipeError;
-    // The alpha result keeps three iteration groups and the main-pass shaders blend the current
-    // group with the two previous ones for temporal flow smoothing. On the very first pair those
-    // two groups have no history yet, which leaves the first generated frame visibly noisier
-    // (especially in performance mode). Prime them with the same pair's flows first: two extra
-    // pre-passes, paid once per session.
-    if (s.iteration == 0) {
-      if (!s.pipeline.runPrePass(2, pipeError) || !s.pipeline.runPrePass(1, pipeError)) {
-        s.pairValid = false;
-        error = "LSFG pre-pass (priming) failed: " + pipeError;
-        return false;
-      }
-    }
-    if (!s.pipeline.runPrePass(s.iteration, pipeError)) {
-      s.pairValid = false;
-      error = "LSFG pre-pass failed: " + pipeError;
-      return false;
-    }
-    pairMs = nowMs() - p0;
-    ++s.iteration;
-    s.pairValid = true;
-    s.pairStream = streamId;
-    s.pairIndex = pairIndex;
-    s.pairB = -1;  // the CPU path overwrote the upload buffer, so the next device pair is new
-    s.pairCount = multiFrameCount;
-    s.pairFormat = format;
-  }
-
-  const double m0 = nowMs();
-  std::string pipeError;
-  if (!s.pipeline.runMain(t, pipeError)) {
-    error = "LSFG main pass failed: " + pipeError;
-    return false;
-  }
-  mainMs = nowMs() - m0;
-
-  const double p0 = nowMs();
-  unpackFrame(s.pipeline.readback(), format, s.width, s.height, out);
-  unpackMs = nowMs() - p0;
-
-  FGLOG_D("vlsfg", "timing: upload=%.2f pre=%.2f main=%.2f unpack=%.2f", uploadMs, pairMs, mainMs,
-          unpackMs);
-  result.valid = true;
-  result.uploadMs = uploadMs;
-  result.readbackMs = mainMs + unpackMs;
-  result.evaluateMs = pairMs + mainMs;
-  result.gpuMs = pairMs + mainMs;  // submitAndWait() inside the pipeline waits for the GPU
-  result.wallMs = nowMs() - tStart;
+  fg::HostRequest req;
+  req.prev = &prev;
+  req.cur = &cur;
+  req.streamId = streamId;
+  req.pairIndex = pairIndex;
+  req.mfCount = multiFrameCount;
+  req.mfIndex = multiFrameIndex;
+  req.format = &format;
+  req.sink = &out;
+  if (!s.scheduler.run(s, req, result, error)) return false;
   return true;
 }
 
@@ -546,7 +579,8 @@ bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t p
 
   const double m0 = nowMs();
   std::string pipeError;
-  if (!s.pipeline.runMain(t, pipeError)) {
+  const uint32_t pairIteration = s.iteration - 1;  // iteration of the pair's pre-pass
+  if (!s.pipeline.runMain(pairIteration, t, 0, pipeError) || !s.pipeline.waitSlot(0, pipeError)) {
     error = "LSFG main pass failed: " + pipeError;
     return false;
   }

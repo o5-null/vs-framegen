@@ -9,7 +9,7 @@ VapourSynth 帧，不涉及 VS Vulkan API、无 GPU 驻留分支）。
 | --- | --- |
 | `src/lsfg_vk.h/.cpp` | 插件自建 Vulkan 计算设备（`VkDeviceCtx`）；从官方 `lsfg-vk.dll` 的 RT_RCDATA 资源表读取 SPIR-V |
 | `src/lsfg_pipeline.h/.cpp` | 26 个 compute pipeline、全部中间图像/采样器/描述符与预通道、主通道 |
-| `src/lsfg_session.h/.cpp` | 会话复用（`LsfgSession::acquire/release`）、帧上传/回读（复用 `common/row_pack.h` 的 AVX2 打包/解包内核）、配对缓存，接口与 FlyHigh/ANR 一致 |
+| `src/lsfg_session.h/.cpp` | 会话复用（`LsfgSession::acquire/release`）、帧上传/回读（复用 `common/row_pack.h` 的 AVX2 打包/解包内核）、配对缓存与 `HostSession` 钩子（`common/cpu_schedule.h` 统一调度），接口与 FlyHigh/ANR 一致 |
 
 接入点：`profiles.h` 的 `FG_PLUGIN_VLSFG`（`vlsfg` / `lsfg_session.h` / `LsfgSession`）、
 `fg_types.h` 的 `Engine::Lsfg`（`"lsfg"`，`maxMulti=8`）、`fg_create.cpp` 的 `isProxyDir`（识别 `lsfg-vk.dll`）、
@@ -79,9 +79,14 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
 实测（RTX 3080，1080p，multi=2/3）：输出帧数与期望一致，所有中间帧通过判定（blend_err 首对
 0.0010–0.0012、后续 0.0021–0.0027）；quality/fp16/perf/perf+fp16/flow=0.5/hdr10+pq 结果一致，
 会话初始化约 0.5–0.6s（着色器编译后走驱动缓存）。
-打包/解包已改用公共 AVX2 行内核 `common/row_pack.h`（与 `vvfg` 共用，RGBA8 走 `eightBit=true`），
-1080p 下实测 `up_ms≈2.2–2.4`（两帧打包+上传拷贝）、`eval_ms≈2.3–4.6`、`rb_ms≈4.3–4.7`（回读+解包）、
-`wall_ms≈7.6–10.5`（此前标量逐像素实现为 up≈10–13ms、rb≈11ms、wall≈23–25ms）；性能模式下中间层减半。
+打包/解包已改用公共 AVX2 行内核 `common/row_pack.h`（与 `vvfg` 共用，RGBA8 走 `eightBit=true`）。
+CPU 路径已接入公共主机调度层 `common/cpu_schedule.h`（`HostScheduler` + `HostSession` 钩子）：
+`lsfg_pipeline` 扩为 2 槽环（每槽独立 UBO、descriptor set、回读缓冲、命令缓冲与 fence，预通道独占一套
+UBO/descriptor set），同一源帧对的多张中间帧在等待/解包当前帧前提前提交下一张。
+1080p multi=3 实测：每对首帧 `up_ms≈2.8–3.1`（打包+预通道提交）、`eval_ms≈2.0`（等主通道，预通道与主通道
+同队列连续执行）、`rb_ms≈4.8–5.1`（解包）、`wall_ms≈9.7–10.0`；预取的下一张 `eval_ms≈0.0–0.03`（解包期间
+GPU 已算完）、`rb_ms≈4.6–4.7`、`wall_ms≈4.6–4.7`。multi=2 无同对预取，收益主要是预通道不再单独等待，
+`wall_ms≈9–12`（此前标量逐像素实现为 up≈10–13ms、rb≈11ms、wall≈23–25ms）；性能模式下中间层减半。
 
 ## 已知取舍
 
@@ -93,8 +98,9 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
   1080p 一帧的解包会从 24ms 退化到约 950ms。
 - 会话按选项组合复用：同进程同时存在两个选项/尺寸不同的 vlsfg filter 会在新 filter 创建时报
   "only one frame size per process is supported"（与其它引擎一致）；先释放旧 filter 再创建会重建会话。
-- CPU 路径每帧同步等 fence，打包/回读走 CPU 拷贝，路径与 FlyHigh 一致；LSFG 自身有跨迭代的流场
-  历史（alphaRes 三组），会话重建后首对帧靠预通道预热。
+- CPU 路径走公共 `HostScheduler` 两槽环：打包/回读仍是 CPU 拷贝，源帧对变化时打包并异步提交预通道，
+  当前中间帧与同对下一张中间帧以 submit/wait 拆分提交，GPU 求值与主机解包重叠；`newStream`/析构/出错时
+  drain 所有在途 fence。LSFG 自身有跨迭代的流场历史（alphaRes 三组），会话重建后首对帧靠预通道预热。
 - GPU 驻留路径（`FG_RESIDENT_BUILD` + `resident=0/2` + `std.GPUUpload`）：`vlsfg` 复用 `gpu/gpu_stage`
   公共层（CUDA context/stream/timeline、帧导入、延迟归还、yuv↔RGBA 转换、场景测量）与
   `gpu_filter` 调度；会话按 core 的 Vulkan 设备 UUID 建管线（`matchUuid`），把 upload（cur@0、

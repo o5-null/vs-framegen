@@ -1,0 +1,83 @@
+// cpu_schedule.h - Shared host-side scheduling for the CPU frame-generation path.
+//
+// Every engine's CPU path receives source frames as host PlaneViews and writes the generated
+// frame into a host PlaneSink. Running that synchronously inside each output frame (pack/upload,
+// evaluate, wait, unpack) leaves host and GPU strictly alternating. HostScheduler splits the
+// engine work into a few hooks and keeps a small ring of in-flight slots:
+//   - the source pair is prepared once (pack/upload + optional async pre-pass) when it changes;
+//   - the requested in-between pass is submitted without waiting;
+//   - when more in-betweens of the same pair follow, the next one is submitted before the
+//     current one is waited and unpacked, so GPU evaluation overlaps host readback/unpack;
+//   - a pass submitted by an earlier call is consumed directly when it matches the request.
+// Engines implement HostSession (usually on their session Impl) and own a HostScheduler. The
+// caller holds the engine lock; hook methods assume it.
+#pragma once
+
+#include "common/fg_types.h"
+
+#include <cstdint>
+#include <string>
+
+namespace fg {
+
+// Ring slots the scheduler keeps in flight; engines must provide at least this many buffers
+// (lsfg's Pipeline::kSlots).
+constexpr int kHostSlots = 2;
+
+struct HostRequest {
+  const PlaneView* prev = nullptr;
+  const PlaneView* cur = nullptr;
+  uint64_t streamId = 0;
+  int64_t pairIndex = 0;
+  uint32_t mfCount = 1;
+  uint32_t mfIndex = 1;
+  const ColorFormat* format = nullptr;
+  const PlaneSink* sink = nullptr;
+};
+
+// Hooks an engine session implements for the shared host scheduler. Slot indices are
+// 0..kHostSlots-1 and map to the engine's per-slot buffers and fences.
+class HostSession {
+ public:
+  virtual ~HostSession() = default;
+  // Pack/upload the source pair and submit any pre-pass without waiting for the GPU.
+  virtual bool hostPreparePair(const HostRequest& req, std::string& error) = 0;
+  // Record and submit the in-between mfIndex into slot without waiting.
+  virtual bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) = 0;
+  // Wait for slot's GPU work and make its readback buffer visible to the host.
+  virtual bool hostWait(int slot, std::string& error) = 0;
+  // Unpack the finished slot into req.sink and fill engine-specific result fields.
+  virtual bool hostUnpack(const HostRequest& req, int slot, GenerateResult& result,
+                          std::string& error) = 0;
+  // Wait for and discard every in-flight submission (error recovery, stream change, teardown).
+  virtual void hostDrain() = 0;
+};
+
+class HostScheduler {
+ public:
+  // Runs one generate request. Fills the timing fields of result from the scheduler's own
+  // measurements unless the engine reported its own gpuMs in hostUnpack.
+  bool run(HostSession& engine, const HostRequest& req, GenerateResult& result, std::string& error);
+  // Drops any prefetched pass and waits for in-flight work; call before teardown or a new stream.
+  void reset(HostSession& engine);
+
+ private:
+  struct Pending {
+    bool valid = false;
+    int slot = -1;
+    uint64_t streamId = 0;
+    int64_t pairIndex = 0;
+    uint32_t mfCount = 0;
+    uint32_t mfIndex = 0;
+    ColorFormat format;
+  };
+  bool pairValid_ = false;
+  uint64_t streamId_ = 0;
+  int64_t pairIndex_ = 0;
+  uint32_t mfCount_ = 0;
+  ColorFormat format_;
+  Pending prefetched_;
+  int nextSlot_ = 0;
+};
+
+}  // namespace fg

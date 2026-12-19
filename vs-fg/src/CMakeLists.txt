@@ -66,7 +66,7 @@ endif()
 
 # ---------------------------------------------------------------- shared source groups
 set(FG_CORE
-  common/frame_gen.cpp common/fg_create.cpp common/fg_filter.cpp
+  common/cpu_schedule.cpp common/frame_gen.cpp common/fg_create.cpp common/fg_filter.cpp
   common/fg_pair.cpp common/fg_props.cpp common/fg_scene.cpp common/fg_schedule.cpp)
 
 set(FG_NGX
