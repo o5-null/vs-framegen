@@ -2,7 +2,7 @@
 // bodies are the same code ngx_session.cpp has been running (needed by ANR, which drives the same
 // NGX feature surface through a different entry point).
 
-#include "gpu/d3d12/fg_io.h"
+#include "d3d12/fg_io.h"
 #include "common/color_pack.h"
 #include "common/mat4.h"
 

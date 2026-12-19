@@ -28,9 +28,9 @@
 #include "engines/anr/anr_session.h"
 #include "common/fg_log.h"
 
-#include "gpu/d3d12/d3d12_ctx.h"
-#include "gpu/d3d12/fg_io.h"
-#include "gpu/d3d12/nvof_motion.h"
+#include "d3d12/d3d12_ctx.h"
+#include "d3d12/fg_io.h"
+#include "nvof/nvof_motion.h"
 
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_defs_dlssg.h>

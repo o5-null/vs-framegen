@@ -1,7 +1,7 @@
-#include "gpu/d3d12/nvof_motion.h"
+#include "nvof/nvof_motion.h"
 
-#include "gpu/d3d12/d3d12_ctx.h"
-#include "gpu/d3d12/vector_field.h"
+#include "d3d12/d3d12_ctx.h"
+#include "flow/vector_field.h"
 #include "common/fg_log.h"
 
 #include <algorithm>

@@ -4,7 +4,7 @@
 // 这样 8/10/12/16 bit 与 limited/full 只影响传进来的几个标量，核本身不用分支。
 #include <cuda_runtime.h>
 
-#include "gpu/vfg_measure.h"
+#include "common/vfg_measure.h"
 
 namespace {
 

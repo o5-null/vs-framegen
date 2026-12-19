@@ -6,7 +6,7 @@
 
 #include "engines/ngx/ngx_session.h"
 
-#include "gpu/d3d12/d3d12_ctx.h"
+#include "d3d12/d3d12_ctx.h"
 #include "common/fg_debug_log.h"
 #include "common/fg_props.h"
 #include "common/color_pack.h"
@@ -17,7 +17,7 @@
 #if defined(FG_PLUGIN_VDLSSG)
 #include "engines/ngx/sr_session.h"
 #endif
-#include "gpu/d3d12/nvof_motion.h"
+#include "nvof/nvof_motion.h"
 #include "common/yuv.h"
 #include "common/fg_log.h"
 

@@ -1,5 +1,5 @@
 // HLSL sources for d3d12_ctx.cpp: see d3d12_shaders.h.
-#include "gpu/d3d12/d3d12_shaders.h"
+#include "d3d12/d3d12_shaders.h"
 
 namespace vdlssg {
 namespace shaders {

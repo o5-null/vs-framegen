@@ -17,7 +17,7 @@ if not exist "%ROOT%..\obj\pilot" mkdir "%ROOT%..\obj\pilot"
 pushd "%ROOT%"
 
 rem Kernels: RTX 3080 is sm_86, so the cubin has to be built for it.
-"%CUDA_ROOT%\bin\nvcc.exe" -I"%ROOT%." -cubin -arch=sm_86 -o "%ROOT%..\bin\vsgpu_kernels.cubin" gpu\yuv_kernels.cu
+"%CUDA_ROOT%\bin\nvcc.exe" -I"%ROOT%." -cubin -arch=sm_86 -o "%ROOT%..\bin\vsgpu_kernels.cubin" engines\vfg\yuv_kernels.cu
 if errorlevel 1 (popd & exit /b 1)
 
 call "%VCVARS%" >nul

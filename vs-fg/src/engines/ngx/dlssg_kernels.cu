@@ -13,7 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "gpu/vfg_measure.h"
+#include "common/vfg_measure.h"
 
 namespace {
 

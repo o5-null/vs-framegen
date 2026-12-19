@@ -1,7 +1,7 @@
 #include "engines/ngx/sr_session.h"
 #include "engines/ngx/ngx_session.h"
 
-#include "gpu/d3d12/d3d12_ctx.h"
+#include "d3d12/d3d12_ctx.h"
 #include "engines/ngx/ngx_lease.h"
 #include "engines/ngx/sr_ini.h"
 #include "common/vtrace.h"

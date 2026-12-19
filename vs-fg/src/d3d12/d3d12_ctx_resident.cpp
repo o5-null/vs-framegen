@@ -1,4 +1,4 @@
-#include "gpu/d3d12/d3d12_ctx.h"
+#include "d3d12/d3d12_ctx.h"
 
 #include <d3dcompiler.h>
 #include <d3d12sdklayers.h>
@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "common/yuv.h"
-#include "gpu/d3d12/d3d12_internal.h"
-#include "gpu/d3d12/d3d12_shaders.h"
+#include "d3d12/d3d12_internal.h"
+#include "d3d12/d3d12_shaders.h"
 // The GPU-resident path: the render thread submits, this side only records waits and copies, and
 // the multi-frame host shape that feeds it. Split out of d3d12_ctx.cpp.
 namespace vdlssg {

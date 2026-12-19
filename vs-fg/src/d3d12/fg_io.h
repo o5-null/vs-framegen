@@ -13,7 +13,7 @@
 
 #pragma once
 
-#include "gpu/d3d12/d3d12_ctx.h"
+#include "d3d12/d3d12_ctx.h"
 #include "common/fg_types.h"
 
 // The DLL flavoured helpers, not nvsdk_ngx_helpers_dlssg.h, which is only a deprecated forwarding

@@ -1,0 +1,379 @@
+// Shared GPU-resident stage layer implementation (see gpu/gpu_stage.h).
+#include "gpu/gpu_stage.h"
+
+#include "common/vfg_measure.h"
+
+#include <algorithm>
+#include <cstring>
+#include <utility>
+
+namespace fg {
+namespace gpu {
+
+namespace {
+
+void addBorrow(ImportedFrame& f, const VSVulkanExportedMemory& e) {
+  const ImportKey key = borrowKey(e);
+  if (std::find(f.release, f.release + f.releases, key) == f.release + f.releases)
+    f.release[f.releases++] = key;
+}
+
+void releasePending(StageBase& stage) {
+  PendingRelease& p = stage.pending[stage.pendingHead];
+  for (int i = 0; i < p.count; ++i) {
+    const ImportKey& k = p.key[i];
+    stage.imports.releaseOne(stage.cu, k.memoryId, k.offset, k.size);
+  }
+  p.count = 0;
+  if (p.held) {
+    if (stage.vsapi && stage.vsapi->freeFrame) stage.vsapi->freeFrame(p.held);
+    p.held = nullptr;
+  }
+  stage.pendingHead = (stage.pendingHead + 1) % StageBase::kPendingReleases;
+  --stage.pendingCount;
+}
+
+void drainCompleted(StageBase& stage) {
+  const CuEvents& ev = cuEvents(stage.cu.lib);
+  if (!ev.ok()) return;
+  while (stage.pendingCount > 0) {
+    PendingRelease& p = stage.pending[stage.pendingHead];
+    if (!p.event) break;
+    const CUresult rc = ev.query(p.event);
+    if (rc == CUDA_SUCCESS) {
+      releasePending(stage);
+      continue;
+    }
+    if (rc == CUDA_ERROR_NOT_READY) return;
+    // 查询本身出错（上下文不匹配之类）：先等一次再归还，别把映射留在不确定状态。
+    if (ev.synchronize(p.event) != CUDA_SUCCESS) return;
+    releasePending(stage);
+  }
+}
+
+bool deferRelease(StageBase& stage, const ImportKey* keys, int count, const VSFrame* held) {
+  const CuEvents& ev = cuEvents(stage.cu.lib);
+  if (!ev.ok()) return false;
+  drainCompleted(stage);
+  if (stage.pendingCount == StageBase::kPendingReleases) {
+    // 槽满（GPU 已经落后两帧以上）：这时才真正阻塞，等最老的一笔。
+    PendingRelease& oldest = stage.pending[stage.pendingHead];
+    if (!oldest.event || ev.synchronize(oldest.event) != CUDA_SUCCESS) return false;
+    ++stage.pendingWaits;
+    releasePending(stage);
+  }
+  const int index = (stage.pendingHead + stage.pendingCount) % StageBase::kPendingReleases;
+  PendingRelease& slot = stage.pending[index];
+  if (!slot.event && ev.create(&slot.event, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+    slot.event = nullptr;
+    return false;
+  }
+  // 记在流的末尾：此刻已入队的每一次读写都完成，事件才算完成。
+  if (ev.record(slot.event, stage.stream) != CUDA_SUCCESS) return false;
+  const int n = count < 3 ? count : 3;
+  for (int i = 0; i < n; ++i) slot.key[i] = keys[i];
+  slot.count = n;
+  slot.held = held;
+  ++stage.pendingCount;
+  return true;
+}
+
+// teardown 专用：调用方已经排空这条流，所以每一笔都已完成，直接归还。
+void drainAllPending(StageBase& stage) {
+  while (stage.pendingCount > 0) releasePending(stage);
+}
+
+void destroyPendingEvents(StageBase& stage) {
+  const CuEvents& ev = cuEvents(stage.cu.lib);
+  if (!ev.ok()) return;
+  for (int i = 0; i < StageBase::kPendingReleases; ++i) {
+    if (stage.pending[i].event) ev.destroy(stage.pending[i].event);
+    stage.pending[i].event = nullptr;
+  }
+}
+
+}  // namespace
+
+const CuEvents& cuEvents(HMODULE lib) {
+  static const CuEvents table = [lib]() {
+    CuEvents t;
+    if (!lib) return t;
+    auto get = [lib](const char* name) { return reinterpret_cast<void*>(GetProcAddress(lib, name)); };
+    t.create = reinterpret_cast<decltype(t.create)>(get("cuEventCreate"));
+    t.record = reinterpret_cast<decltype(t.record)>(get("cuEventRecord"));
+    t.query = reinterpret_cast<decltype(t.query)>(get("cuEventQuery"));
+    t.synchronize = reinterpret_cast<decltype(t.synchronize)>(get("cuEventSynchronize"));
+    t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy_v2"));
+    if (!t.destroy) t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy"));
+    t.waitEvent = reinterpret_cast<decltype(t.waitEvent)>(get("cuStreamWaitEvent"));
+    return t;
+  }();
+  return table;
+}
+
+bool bindContext(StageBase& stage, std::string& error) {
+  if (stage.cu.ctxSetCurrent(stage.ctx) != CUDA_SUCCESS) {
+    error = "cuCtxSetCurrent failed";
+    return false;
+  }
+  return true;
+}
+
+bool sync(StageBase& stage, std::string& error) {
+  if (stage.cu.streamSynchronize(stage.stream) != CUDA_SUCCESS) {
+    error = "cuStreamSynchronize failed";
+    return false;
+  }
+  return true;
+}
+
+void updateReservation(StageBase& stage, std::string& error) {
+  (void)error;
+#if VS_GPU_IMPORT_CHARGED_AGAIN
+  const int64_t bytes = stage.imports.totalBytes();
+  if (bytes == stage.reservedBytes) return;
+  if (!stage.reservation) return;
+  stage.vk->updateGPUMemoryReservation(stage.reservation, bytes);
+  stage.reservedBytes = bytes;
+#else
+  (void)stage;
+#endif
+}
+
+void finishImports(StageBase& stage, ImportedFrame& frame) {
+  const VSFrame* held = frame.held;
+  frame.held = nullptr;
+  if (!frame.releases) {
+    // 失败路径可能只拿到了帧引用（还没导入任何平面），也要放掉。
+    if (held) stage.vsapi->freeFrame(held);
+    return;
+  }
+  if (stage.stream && stage.ctx && stage.cu.ctxSetCurrent(stage.ctx) == CUDA_SUCCESS &&
+      deferRelease(stage, frame.release, frame.releases, held)) {
+    frame.releases = 0;
+    return;
+  }
+  // 保守退路：排空后立即拆映射。慢，但与旧行为一致。
+  if (stage.stream) stage.cu.streamSynchronize(stage.stream);
+  for (int i = 0; i < frame.releases; ++i) {
+    const ImportKey& k = frame.release[i];
+    stage.imports.releaseOne(stage.cu, k.memoryId, k.offset, k.size);
+  }
+  frame.releases = 0;
+  if (held) stage.vsapi->freeFrame(held);
+}
+
+void finishFrame(StageBase& stage, const VSFrame* frame, const ImportedFrame& imported,
+                 uint64_t value) {
+  for (int p = 0; p < imported.planes; ++p)
+    stage.vk->setGPUPlaneProducer(frame, p, stage.timeline, value);
+}
+
+bool importPlanes(StageBase& stage, const VSFrame* frame, int maxPlanes, const char* waitLabel,
+                  const char* shapeError, const char* exportLabel, ImportedFrame& out,
+                  std::string& error) {
+  out = ImportedFrame{};
+  if (!bindContext(stage, error)) return false;
+  char msg[512] = {};
+  // Host wait on the frame's producers: a producer-pair wait alone does not make the writes visible
+  // outside the device's own domain, which a cross-API read needs.
+  if (stage.vk->waitGPUFrame(frame, msg, sizeof msg)) {
+    error = msg[0] ? msg : waitLabel;
+    return false;
+  }
+  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(frame);
+  const int available = format ? format->numPlanes : 0;
+  const int planes = available < maxPlanes ? available : maxPlanes;
+  if (planes < maxPlanes) {
+    error = shapeError;
+    return false;
+  }
+  for (int p = 0; p < planes; ++p) {
+    VSVulkanExportedMemory e{};
+    if (stage.vk->exportGPUPlane(frame, p, &e, msg, sizeof msg)) {
+      error = msg[0] ? msg : exportLabel;
+      finishImports(stage, out);
+      return false;
+    }
+    vsgpu::PlaneImport imported{};
+    // get 成功时句柄已由它关闭；调用方不得再关（二次关闭会放掉可能已被复用的句柄值）。
+    if (!stage.imports.get(stage.cu, e, imported, error)) {
+      finishImports(stage, out);
+      return false;
+    }
+    addBorrow(out, e);
+    const int height = stage.vsapi->getFrameHeight(frame, p);
+    // 平面基址 = 分配起点 + 平面在分配内的偏移：get 映射的是整块分配（bd.offset=0），
+    // 同一块分配里的 y/u/v 各有自己的 offset（见 vsgpu_cu.h 的 Imports 说明）。
+    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
+    out.plane[p].height = height;
+    // The export defines a plane as stride * height, so the pitch follows from the plane's size.
+    out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
+    out.planes = p + 1;
+  }
+  // 借用的映射可能活到下一帧（归还被推迟到内核完成之后）：持一份帧引用，VS 才不会在
+  // cuMemFree 之前把池块收回去。必须放在导出循环之后（planeExportable 要求新帧 refcount 为 1）。
+  if (stage.vsapi && stage.vsapi->addFrameRef) out.held = stage.vsapi->addFrameRef(frame);
+  updateReservation(stage, error);
+  return true;
+}
+
+bool importFrame(StageBase& stage, const VSFrame* frame, ImportedFrame& out, std::string& error) {
+  return importPlanes(stage, frame, 3, "waitGPUFrame failed", "the frame is not a 3-plane YUV frame",
+                      "exportGPUPlane failed", out, error);
+}
+
+bool importOutput(StageBase& stage, VSFrame* out, ImportedFrame& planes, std::string& error) {
+  planes = ImportedFrame{};
+  if (!bindContext(stage, error)) return false;
+  char msg[512] = {};
+  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(out);
+  const int count = format ? format->numPlanes : 0;
+  for (int p = 0; p < count; ++p) {
+    VSVulkanExportedMemory e{};
+    if (stage.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {
+      error = msg[0] ? msg : "exportGPUPlane(output) failed";
+      finishImports(stage, planes);
+      return false;
+    }
+    vsgpu::PlaneImport imported{};
+    if (!stage.imports.get(stage.cu, e, imported, error)) {
+      finishImports(stage, planes);
+      return false;
+    }
+    addBorrow(planes, e);
+    const int height = stage.vsapi->getFrameHeight(out, p);
+    planes.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
+    planes.plane[p].height = height;
+    planes.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
+    planes.planes = p + 1;
+  }
+  // 同 importFrame：引用必须取在导出之后，否则新帧的 refcount 变成 2，导出被拒。
+  if (stage.vsapi && stage.vsapi->addFrameRef) planes.held = stage.vsapi->addFrameRef(out);
+  updateReservation(stage, error);
+  return true;
+}
+
+bool copyFrame(StageBase& stage, const ImportedFrame& frame, VSFrame* out, std::string& error) {
+  if (!bindContext(stage, error)) return false;
+  ImportedFrame planes;
+  if (!importOutput(stage, out, planes, error)) return false;
+  if (planes.planes != frame.planes) {
+    error = "the source and output plane counts differ";
+    finishImports(stage, planes);
+    return false;
+  }
+  for (int p = 0; p < frame.planes; ++p) {
+    CUDA_MEMCPY2D cp{};
+    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    cp.srcDevice = frame.plane[p].base;
+    cp.srcPitch = frame.plane[p].pitch;
+    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    cp.dstDevice = planes.plane[p].base;
+    cp.dstPitch = planes.plane[p].pitch;
+    cp.WidthInBytes = frame.plane[p].pitch < planes.plane[p].pitch ? frame.plane[p].pitch
+                                                                  : planes.plane[p].pitch;
+    cp.Height = size_t(frame.plane[p].height < planes.plane[p].height
+                           ? frame.plane[p].height
+                           : planes.plane[p].height);
+    if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
+      error = "cuMemcpy2DAsync(plane copy) failed";
+      finishImports(stage, planes);
+      return false;
+    }
+  }
+  finishImports(stage, planes);
+  return true;
+}
+
+bool publishOutput(StageBase& stage, VSFrame* out, std::string& error) {
+  if (!bindContext(stage, error)) return false;
+  stage.value += 1;
+  CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sp{};
+  sp.params.fence.value = stage.value;
+  sp.flags = 0;
+  CUexternalSemaphore list[1] = {stage.sem};
+  if (stage.cu.signalExternalSemaphoresAsync(list, &sp, 1, stage.stream) != CUDA_SUCCESS) {
+    error = "cuSignalExternalSemaphoresAsync failed";
+    return false;
+  }
+  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(out);
+  const int planes = format ? format->numPlanes : 0;
+  for (int p = 0; p < planes; ++p)
+    stage.vk->setGPUPlaneProducer(out, p, stage.timeline, stage.value);
+  return true;
+}
+
+bool createTimelineSemaphore(StageBase& stage, std::string& error) {
+  char msg[512] = {};
+  stage.timeline = stage.vk->createGPUTimeline(stage.core, msg, sizeof msg);
+  if (!stage.timeline) {
+    error = msg[0] ? msg : "createGPUTimeline failed";
+    return false;
+  }
+  VSVulkanExportedSemaphore exp{};
+  if (stage.vk->exportGPUSemaphore(stage.core, stage.vk->getGPUTimelineSemaphore(stage.timeline),
+                                   &exp, msg, sizeof msg)) {
+    error = msg[0] ? msg : "exportGPUSemaphore(timeline) failed";
+    return false;
+  }
+  CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC hd{};
+  hd.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32;
+  hd.handle.win32.handle = reinterpret_cast<void*>(exp.handle);
+  const CUresult rc = stage.cu.importExternalSemaphore(&stage.sem, &hd);
+  CloseHandle(reinterpret_cast<HANDLE>(exp.handle));
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("import timeline semaphore: ") + stage.cu.err(rc);
+    return false;
+  }
+  return true;
+}
+
+bool createMeasureBuffer(StageBase& stage, std::string& error) {
+  if (stage.cu.memAlloc(&stage.measure, sizeof(VfgGpuMeasure)) != CUDA_SUCCESS) {
+    error = "cuMemAlloc(measure) failed";
+    return false;
+  }
+  return true;
+}
+
+bool reserveStageMemory(StageBase& stage, std::string& error) {
+  char msg[512] = {};
+  stage.reservation = stage.vk->reserveGPUMemory(stage.core, 0, msg, sizeof msg);
+  if (!stage.reservation) {
+    error = msg[0] ? msg : "reserveGPUMemory failed";
+    return false;
+  }
+  return true;
+}
+
+void beginDestroy(StageBase& stage) {
+  if (stage.ctx) stage.cu.ctxSetCurrent(stage.ctx);
+  // cuMemFree 要求映射上没有在飞访问：帧路径只靠外部信号量做 GPU 侧同步，主机侧从不同步，
+  // 所以在归还映射（clear 里的 cuMemFree）之前先把这条流排空。teardown 点等一次没有代价。
+  if (stage.stream) stage.cu.streamSynchronize(stage.stream);
+  // 延迟归还的映射还在队里等事件；流已经排空，所以每一笔都已完成。必须先还再 clear：
+  // clear 会把整个导入表拆掉，之后再按旧键 releaseOne 就是在动已释放的映射。
+  drainAllPending(stage);
+  destroyPendingEvents(stage);
+}
+
+void destroyStageBase(StageBase& stage) {
+  stage.imports.clear(stage.cu);
+  if (stage.reservation) {
+    stage.vk->updateGPUMemoryReservation(stage.reservation, 0);
+    stage.vk->releaseGPUMemoryReservation(stage.reservation);
+    stage.reservation = nullptr;
+  }
+  if (stage.sem) stage.cu.destroyExternalSemaphore(stage.sem);
+  stage.sem = nullptr;
+  if (stage.stream) stage.cu.streamDestroy(stage.stream);
+  stage.stream = nullptr;
+  if (stage.timeline) stage.vk->freeGPUTimeline(stage.timeline);
+  stage.timeline = nullptr;
+  if (stage.measure) stage.cu.memFree(stage.measure);
+  stage.measure = 0;
+}
+
+}  // namespace gpu
+}  // namespace fg

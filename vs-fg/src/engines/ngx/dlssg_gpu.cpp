@@ -15,7 +15,7 @@
 #include "engines/ngx/dlssg_gpu_stage.h"
 
 #include "common/fg_filter.h"
-#include "gpu/vfg_measure.h"
+#include "common/vfg_measure.h"
 #include "common/yuv.h"
 
 #include <Windows.h>
@@ -43,137 +43,7 @@ int subShift(int subsample) { return subsample >= 2 ? 1 : 0; }
 
 std::string cudaError(const vsgpu::Cu& cu, CUresult rc) { return cu.err(rc); }
 
-// ---- 延迟归还（本文件私有） --------------------------------------------------------------
-//
-// 同 vfg_gpu.cpp：内核之后记一个事件，等事件完成再 cuMemFree；槽满时才同步最老的一笔。
-// 发布走外部时间线信号量，消费方读数前会等这条流，所以主机不必等本帧内核跑完。
-struct CuEvents {
-  CUresult(CUDAAPI* create)(CUevent*, unsigned) = nullptr;
-  CUresult(CUDAAPI* record)(CUevent, CUstream) = nullptr;
-  CUresult(CUDAAPI* query)(CUevent) = nullptr;
-  CUresult(CUDAAPI* synchronize)(CUevent) = nullptr;
-  CUresult(CUDAAPI* destroy)(CUevent) = nullptr;
-  bool ok() const { return create && record && query && synchronize && destroy; }
-};
-
-const CuEvents& cuEvents(HMODULE lib) {
-  static const CuEvents table = [lib]() {
-    CuEvents t;
-    if (!lib) return t;
-    auto get = [lib](const char* name) {
-      return reinterpret_cast<void*>(GetProcAddress(lib, name));
-    };
-    t.create = reinterpret_cast<decltype(t.create)>(get("cuEventCreate"));
-    t.record = reinterpret_cast<decltype(t.record)>(get("cuEventRecord"));
-    t.query = reinterpret_cast<decltype(t.query)>(get("cuEventQuery"));
-    t.synchronize = reinterpret_cast<decltype(t.synchronize)>(get("cuEventSynchronize"));
-    t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy_v2"));
-    if (!t.destroy) t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy"));
-    return t;
-  }();
-  return table;
-}
-
-void releasePending(Stage& stage) {
-  Stage::PendingRelease& p = stage.pending[stage.pendingHead];
-  for (int i = 0; i < p.count; ++i) {
-    const ImportKey& k = p.key[i];
-    stage.imports.releaseOne(stage.cu, k.memoryId, k.offset, k.size);
-  }
-  p.count = 0;
-  if (p.held) {
-    if (stage.vsapi && stage.vsapi->freeFrame) stage.vsapi->freeFrame(p.held);
-    p.held = nullptr;
-  }
-  stage.pendingHead = (stage.pendingHead + 1) % Stage::kPendingReleases;
-  --stage.pendingCount;
-}
-
-void drainCompleted(Stage& stage) {
-  const CuEvents& ev = cuEvents(stage.cu.lib);
-  if (!ev.ok()) return;
-  while (stage.pendingCount > 0) {
-    Stage::PendingRelease& p = stage.pending[stage.pendingHead];
-    if (!p.event) break;
-    const CUresult rc = ev.query(p.event);
-    if (rc == CUDA_SUCCESS) {
-      releasePending(stage);
-      continue;
-    }
-    if (rc == CUDA_ERROR_NOT_READY) return;
-    if (ev.synchronize(p.event) != CUDA_SUCCESS) return;
-    releasePending(stage);
-  }
-}
-
-bool deferRelease(Stage& stage, const ImportKey* keys, int count, const VSFrame* held) {
-  const CuEvents& ev = cuEvents(stage.cu.lib);
-  if (!ev.ok()) return false;
-  drainCompleted(stage);
-  if (stage.pendingCount == Stage::kPendingReleases) {
-    Stage::PendingRelease& oldest = stage.pending[stage.pendingHead];
-    if (!oldest.event || ev.synchronize(oldest.event) != CUDA_SUCCESS) return false;
-    ++stage.pendingWaits;
-    releasePending(stage);
-  }
-  const int index = (stage.pendingHead + stage.pendingCount) % Stage::kPendingReleases;
-  Stage::PendingRelease& slot = stage.pending[index];
-  if (!slot.event && ev.create(&slot.event, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
-    slot.event = nullptr;
-    return false;
-  }
-  if (ev.record(slot.event, stage.stream) != CUDA_SUCCESS) return false;
-  const int n = count < 3 ? count : 3;
-  for (int i = 0; i < n; ++i) slot.key[i] = keys[i];
-  slot.count = n;
-  slot.held = held;
-  ++stage.pendingCount;
-  return true;
-}
-
-void drainAllPending(Stage& stage) {
-  while (stage.pendingCount > 0) releasePending(stage);
-}
-
-void destroyPendingEvents(Stage& stage) {
-  const CuEvents& ev = cuEvents(stage.cu.lib);
-  if (!ev.ok() || !ev.destroy) return;
-  for (int i = 0; i < Stage::kPendingReleases; ++i) {
-    if (stage.pending[i].event) ev.destroy(stage.pending[i].event);
-    stage.pending[i].event = nullptr;
-  }
-}
-
 }  // namespace
-
-bool bindContext(Stage& stage, std::string& error) {
-  if (stage.cu.ctxSetCurrent(stage.ctx) != CUDA_SUCCESS) {
-    error = "cuCtxSetCurrent failed";
-    return false;
-  }
-  return true;
-}
-
-bool sync(Stage& stage, std::string& error) {
-  if (stage.cu.streamSynchronize(stage.stream) != CUDA_SUCCESS) {
-    error = "cuStreamSynchronize failed";
-    return false;
-  }
-  return true;
-}
-
-void updateReservation(Stage& stage, std::string& error) {
-  (void)error;
-#if VS_GPU_IMPORT_CHARGED_AGAIN
-  const int64_t bytes = stage.imports.totalBytes();
-  if (bytes == stage.reservedBytes) return;
-  if (!stage.reservation) return;
-  stage.vk->updateGPUMemoryReservation(stage.reservation, bytes);
-  stage.reservedBytes = bytes;
-#else
-  (void)stage;
-#endif
-}
 
 bool signalFence(Stage& stage, std::string& error) {
   if (!stage.fenceSem) return true;
@@ -413,19 +283,7 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
   if (stage->cu.streamCreate(&stage->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
     return fail("cuStreamCreate failed");
 
-  char msg[512] = {};
-  stage->timeline = stage->vk->createGPUTimeline(core, msg, sizeof msg);
-  if (!stage->timeline) return fail(msg[0] ? msg : "createGPUTimeline failed");
-  VSVulkanExportedSemaphore exp{};
-  if (stage->vk->exportGPUSemaphore(core, stage->vk->getGPUTimelineSemaphore(stage->timeline), &exp,
-                                    msg, sizeof msg))
-    return fail(msg[0] ? msg : "exportGPUSemaphore(timeline) failed");
-  CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC shd{};
-  shd.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32;
-  shd.handle.win32.handle = reinterpret_cast<void*>(exp.handle);
-  CUresult rc = stage->cu.importExternalSemaphore(&stage->sem, &shd);
-  CloseHandle(reinterpret_cast<HANDLE>(exp.handle));
-  if (rc != CUDA_SUCCESS) return fail("import timeline semaphore: " + cudaError(stage->cu, rc));
+  if (!createTimelineSemaphore(*stage, error)) return fail(error);
 
   // The session's shared buffers: created now (they exist as long as the session does) and opened
   // once here, not per frame.
@@ -442,7 +300,7 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
     hd.handle.win32.handle = layout.buffers[i];
     hd.size = layout.bytes[i];  // a D3D12 resource handle needs the allocation size here
     hd.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;  // the resource owns the whole allocation
-    rc = stage->cu.importExternalMemory(&stage->residentMem[i], &hd);
+    CUresult rc = stage->cu.importExternalMemory(&stage->residentMem[i], &hd);
     if (rc != CUDA_SUCCESS) return fail("import resident buffer: " + cudaError(stage->cu, rc));
     CUDA_EXTERNAL_MEMORY_BUFFER_DESC bd{};
     bd.offset = 0;
@@ -458,8 +316,7 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
     CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC fhd{};
     fhd.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE;
     fhd.handle.win32.handle = layout.fence;
-    rc = stage->cu.importExternalSemaphore(&stage->fenceSem, &fhd);
-    if (rc != CUDA_SUCCESS) {
+    if (stage->cu.importExternalSemaphore(&stage->fenceSem, &fhd) != CUDA_SUCCESS) {
       // Not fatal: a stage without the fence host-synchronises before every pass, which is slower
       // but still correct. The order between CUDA and the queue then comes from the CPU waits.
       stage->fenceSem = nullptr;
@@ -485,23 +342,15 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
     if (stage->cu.moduleGetFunction(k.fn, stage->module, k.name) != CUDA_SUCCESS)
       return fail(std::string("dlssg_kernels.cubin has no ") + k.name + " kernel");
   }
-  if (stage->cu.memAlloc(&stage->measure, sizeof(VfgGpuMeasure)) != CUDA_SUCCESS)
-    return fail("cuMemAlloc(measure) failed");
-  stage->reservation = stage->vk->reserveGPUMemory(core, 0, msg, sizeof msg);
-  if (!stage->reservation) return fail(msg[0] ? msg : "reserveGPUMemory failed");
+  if (!createMeasureBuffer(*stage, error)) return fail(error);
+  if (!reserveStageMemory(*stage, error)) return fail(error);
   return stage.release();
 }
 
 void destroyStage(Stage* stage, VSCore* core) {
   (void)core;
   if (!stage) return;
-  if (stage->ctx) stage->cu.ctxSetCurrent(stage->ctx);
-  // 同 vfg_gpu.cpp：imports.clear() 里的 cuMemFree 要求映射上没有在飞访问，先排空这条流。
-  if (stage->stream) stage->cu.streamSynchronize(stage->stream);
-  // 延迟归还的映射还在队里等事件；流已经排空，所以每一笔都已完成。必须先还再 clear：
-  // clear 会把整个导入表拆掉，之后再按旧键 releaseOne 就是在动已释放的映射。
-  drainAllPending(*stage);
-  destroyPendingEvents(*stage);
+  beginDestroy(*stage);
   if (stage->fenceSem) stage->cu.destroyExternalSemaphore(stage->fenceSem);
   for (int i = 0; i < kResidentCount; ++i) {
     // 同 Imports::clear：cuExternalMemoryGetMappedBuffer 的返回指针必须自己 cuMemFree，
@@ -510,175 +359,20 @@ void destroyStage(Stage* stage, VSCore* core) {
     stage->resident[i] = 0;
     if (stage->residentMem[i]) stage->cu.destroyExternalMemory(stage->residentMem[i]);
   }
-  stage->imports.clear(stage->cu);
-  if (stage->reservation) {
-    stage->vk->updateGPUMemoryReservation(stage->reservation, 0);
-    stage->vk->releaseGPUMemoryReservation(stage->reservation);
-  }
-  if (stage->sem) stage->cu.destroyExternalSemaphore(stage->sem);
-  if (stage->stream) stage->cu.streamDestroy(stage->stream);
-  if (stage->timeline) stage->vk->freeGPUTimeline(stage->timeline);
-  if (stage->measure) stage->cu.memFree(stage->measure);
+  destroyStageBase(*stage);
   if (stage->cuDevice >= 0) stage->cu.primaryCtxRelease(stage->cuDevice);
   delete stage;
 }
 
 // ---- importing the clip's frames --------------------------------------------------------------
 
-/* 记一笔导入借用（与 get 成对；同一块分配多个平面只记一次）。 */
-void addBorrow(ImportedFrame& f, const VSVulkanExportedMemory& e) {
-  const ImportKey key = borrowKey(e);
-  for (int i = 0; i < f.releases; ++i)
-    if (f.release[i] == key) return;
-  if (f.releases < 3) f.release[f.releases++] = key;
-}
-
-/* 归还一帧的全部导入借用：先排空这条流（cuMemFree 要求映射上没有在飞访问），再逐个拆映射。
- * 2026-12-12 之前这里按「只 memoryId」去拆，键对不上 → 条目残留 → 下一帧同一 devPtr 被
- * 再 free 一次（[vvfg] DOUBLE FREE ...），随后读已失效映射、滤镜被禁用。 */
-/* 归还一帧的导入借用：把借用挂到「当前流末尾」的事件上，事件完成后再 cuMemFree（见
- * deferRelease）。帧已经通过时间线信号量发布，消费方读数前会等这条流，所以延后归还不会让
- * 谁读到半成品，只让「内核跑完」不再挡在主机返回路径上。事件 API 不可用时退回同步归还。 */
-void finishImports(Stage& stage, ImportedFrame& f) {
-  const VSFrame* held = f.held;
-  f.held = nullptr;
-  if (!f.releases) {
-    if (held) stage.vsapi->freeFrame(held);
-    return;
-  }
-  if (stage.stream && stage.ctx && stage.cu.ctxSetCurrent(stage.ctx) == CUDA_SUCCESS &&
-      deferRelease(stage, f.release, f.releases, held)) {
-    f.releases = 0;
-    return;
-  }
-  if (stage.stream) stage.cu.streamSynchronize(stage.stream);
-  for (int i = 0; i < f.releases; ++i) {
-    const ImportKey& k = f.release[i];
-    stage.imports.releaseOne(stage.cu, k.memoryId, k.offset, k.size);
-  }
-  f.releases = 0;
-  if (held) stage.vsapi->freeFrame(held);
-}
-
-bool importFrame(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error) {
-  out = ImportedFrame{};
-  if (!bindContext(stage, error)) return false;
-  char msg[512] = {};
-  // Host wait on the frame's producers: a producer-pair wait alone does not make the writes visible
-  // outside the device's own domain, which a cross-API read needs.
-  if (stage.vk->waitGPUFrame(frame, msg, sizeof msg)) {
-    error = msg[0] ? msg : "waitGPUFrame failed";
-    return false;
-  }
-  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(frame);
-  const int planes = format ? format->numPlanes : 0;
-  if (planes < 3) {
-    error = "the frame is not a 3-plane YUV frame";
-    return false;
-  }
-  for (int p = 0; p < planes; ++p) {
-    VSVulkanExportedMemory e{};
-    if (stage.vk->exportGPUPlane(frame, p, &e, msg, sizeof msg)) {
-      error = msg[0] ? msg : "exportGPUPlane failed";
-      finishImports(stage, out);
-      return false;
-    }
-    vsgpu::PlaneImport imported{};
-    // get 成功时句柄已由它关闭；调用方不得再关（二次关闭会放掉可能已被复用的句柄值）。
-    if (!stage.imports.get(stage.cu, e, imported, error)) {
-      finishImports(stage, out);
-      return false;
-    }
-    addBorrow(out, e);
-    const int height = stage.vsapi->getFrameHeight(frame, p);
-    // 平面基址 = 分配起点 + 平面在分配内的偏移：get 映射的是整块分配（bd.offset=0），
-    // 同一块分配里的 y/u/v 各有自己的 offset（见 vsgpu_cu.h 的 Imports 说明）。
-    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
-    out.plane[p].height = height;
-    out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
-    out.planes = p + 1;
-  }
-  // 借用的映射可能活到下一帧（归还被推迟到内核完成之后）：持一份帧引用，VS 才不会在
-  // cuMemFree 之前把池块收回去。必须放在导出循环之后（planeExportable 要求新帧 refcount 为 1）。
-  if (stage.vsapi && stage.vsapi->addFrameRef) out.held = stage.vsapi->addFrameRef(frame);
-  updateReservation(stage, error);
-  return true;
-}
-
 bool importField(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::string& error) {
-  out = ImportedFrame{};
-  if (!bindContext(stage, error)) return false;
-  char msg[512] = {};
-  if (stage.vk->waitGPUFrame(frame, msg, sizeof msg)) {
-    error = msg[0] ? msg : "waitGPUFrame(motion) failed";
+  if (!importPlanes(stage, frame, 2, "waitGPUFrame(motion) failed",
+                    "the motion frame is not a 2-plane field", "exportGPUPlane(motion) failed", out,
+                    error))
     return false;
-  }
-  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(frame);
-  const int planes = format ? (format->numPlanes < 2 ? format->numPlanes : 2) : 0;
-  if (planes < 2) {
-    error = "the motion frame is not a 2-plane field";
-    return false;
-  }
-  for (int p = 0; p < planes; ++p) {
-    VSVulkanExportedMemory e{};
-    if (stage.vk->exportGPUPlane(frame, p, &e, msg, sizeof msg)) {
-      error = msg[0] ? msg : "exportGPUPlane(motion) failed";
-      finishImports(stage, out);
-      return false;
-    }
-    vsgpu::PlaneImport imported{};
-    // 句柄由 get 关闭（同 importFrame 的注释）。
-    if (!stage.imports.get(stage.cu, e, imported, error)) {
-      finishImports(stage, out);
-      return false;
-    }
-    addBorrow(out, e);
-    const int height = stage.vsapi->getFrameHeight(frame, p);
-    out.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
-    out.plane[p].height = height;
-    out.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
-    out.planes = p + 1;
-  }
   if (stage.fieldWidth == 0) stage.fieldWidth = stage.vsapi->getFrameWidth(frame, 0);
   if (stage.fieldHeight == 0) stage.fieldHeight = out.plane[0].height;
-  if (stage.vsapi && stage.vsapi->addFrameRef) out.held = stage.vsapi->addFrameRef(frame);
-  updateReservation(stage, error);
-  return true;
-}
-
-void finishFrame(Stage& stage, const VSFrame* frame, const ImportedFrame& imported, uint64_t value) {
-  for (int p = 0; p < imported.planes; ++p)
-    stage.vk->setGPUPlaneProducer(frame, p, stage.timeline, value);
-}
-
-bool importOutput(Stage& stage, VSFrame* out, ImportedFrame& planes, std::string& error) {
-  planes = ImportedFrame{};
-  if (!bindContext(stage, error)) return false;
-  char msg[512] = {};
-  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(out);
-  const int count = format ? format->numPlanes : 0;
-  for (int p = 0; p < count; ++p) {
-    VSVulkanExportedMemory e{};
-    if (stage.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {
-      error = msg[0] ? msg : "exportGPUPlane(output) failed";
-      finishImports(stage, planes);
-      return false;
-    }
-    vsgpu::PlaneImport imported{};
-    // 句柄由 get 关闭（同 importFrame 的注释）。
-    if (!stage.imports.get(stage.cu, e, imported, error)) {
-      finishImports(stage, planes);
-      return false;
-    }
-    addBorrow(planes, e);
-    const int height = stage.vsapi->getFrameHeight(out, p);
-    planes.plane[p].base = imported.ptr + static_cast<CUdeviceptr>(e.offset);
-    planes.plane[p].height = height;
-    planes.plane[p].pitch = height > 0 ? int(e.size / size_t(height)) : 0;
-    planes.planes = p + 1;
-  }
-  if (stage.vsapi && stage.vsapi->addFrameRef) planes.held = stage.vsapi->addFrameRef(out);
-  updateReservation(stage, error);
   return true;
 }
 
@@ -874,57 +568,6 @@ bool fromOutputBuffer(Stage& stage, VSFrame* out, const fg::ColorFormat& format,
   // 因此归还映射时内核已经写完输出帧。2026-12-12 之前这里从不归还，借用计数只增不减，
   // 导入表到 kMaxImports 后整批 cuMemFree，上一帧 devPtr 被 VS 池复用 → DOUBLE FREE 家族。
   finishImports(stage, planes);
-  return true;
-}
-
-bool copyFrame(Stage& stage, const ImportedFrame& frame, VSFrame* out, std::string& error) {
-  if (!bindContext(stage, error)) return false;
-  ImportedFrame planes;
-  if (!importOutput(stage, out, planes, error)) return false;
-  if (planes.planes != frame.planes) {
-    error = "the source and output plane counts differ";
-    finishImports(stage, planes);
-    return false;
-  }
-  for (int p = 0; p < frame.planes; ++p) {
-    CUDA_MEMCPY2D cp{};
-    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.srcDevice = frame.plane[p].base;
-    cp.srcPitch = frame.plane[p].pitch;
-    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-    cp.dstDevice = planes.plane[p].base;
-    cp.dstPitch = planes.plane[p].pitch;
-    cp.WidthInBytes = frame.plane[p].pitch < planes.plane[p].pitch ? frame.plane[p].pitch
-                                                                  : planes.plane[p].pitch;
-    cp.Height = size_t(frame.plane[p].height < planes.plane[p].height
-                           ? frame.plane[p].height
-                           : planes.plane[p].height);
-    if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
-      error = "cuMemcpy2DAsync(plane copy) failed";
-      finishImports(stage, planes);
-      return false;
-    }
-  }
-  // 输出帧的导入从这里起就是借用的终点：排空流后归还，映射不跨帧存活。
-  finishImports(stage, planes);
-  return true;
-}
-
-bool publishOutput(Stage& stage, VSFrame* out, std::string& error) {
-  if (!bindContext(stage, error)) return false;
-  stage.value += 1;
-  CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sp{};
-  sp.params.fence.value = stage.value;
-  sp.flags = 0;
-  CUexternalSemaphore list[1] = {stage.sem};
-  if (stage.cu.signalExternalSemaphoresAsync(list, &sp, 1, stage.stream) != CUDA_SUCCESS) {
-    error = "cuSignalExternalSemaphoresAsync failed";
-    return false;
-  }
-  const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(out);
-  const int planes = format ? format->numPlanes : 0;
-  for (int p = 0; p < planes; ++p)
-    stage.vk->setGPUPlaneProducer(out, p, stage.timeline, stage.value);
   return true;
 }
 

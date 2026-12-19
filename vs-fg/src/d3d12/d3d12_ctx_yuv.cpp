@@ -1,4 +1,4 @@
-#include "gpu/d3d12/d3d12_ctx.h"
+#include "d3d12/d3d12_ctx.h"
 
 #include <d3dcompiler.h>
 #include <d3d12sdklayers.h>
@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "common/yuv.h"
-#include "gpu/d3d12/d3d12_internal.h"
-#include "gpu/d3d12/d3d12_shaders.h"
+#include "d3d12/d3d12_internal.h"
+#include "d3d12/d3d12_shaders.h"
 #include "common/fg_log.h"
 // Plane conversion: RGBA16F -> 4:2:0 (8- and 10-bit), and the matching readback mapping.
 // Split out of d3d12_ctx.cpp; the Gpu members are declared in d3d12_ctx.h.

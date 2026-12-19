@@ -26,7 +26,7 @@
 #include "gpu/vsgpu_cu.h"
 #include "gpu/vsgpu_detect.h"
 #include "engines/vfg/vfg_session.h"
-#include "gpu/vfg_measure.h"
+#include "common/vfg_measure.h"
 #include "common/yuv.h"
 #include "common/fg_log.h"
 

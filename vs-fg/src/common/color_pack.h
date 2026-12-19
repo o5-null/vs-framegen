@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-#include "gpu/d3d12/d3d12_ctx.h"  // floatToHalfFast
+#include "d3d12/d3d12_ctx.h"  // floatToHalfFast
 
 namespace vdlssg {
 // Two RGBA half pixels (one 16-byte load) -> r0 g0 b0 a0 r1 g1 b1 a1. The half conversion is the

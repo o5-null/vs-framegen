@@ -6,10 +6,10 @@
 //   2. 两条方法各自拿到「工作场的可读指针 + 行距」；
 //   3. 共用的放大（Upsampler）把工作场写成 Gpu 的 half 场。第 3 段从 nvof_motion.cpp
 //      搬过来，两条方法走同一份代码。
-#include "gpu/d3d12/vector_field.h"
+#include "flow/vector_field.h"
 
-#include "gpu/d3d12/d3d12_ctx.h"
-#include "gpu/d3d12/nvof_motion.h"
+#include "d3d12/d3d12_ctx.h"
+#include "nvof/nvof_motion.h"
 #include "gpu/vsgpu_cu.h"
 #include "common/fg_log.h"
 

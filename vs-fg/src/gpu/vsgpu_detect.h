@@ -11,7 +11,7 @@
 #include "VapourSynth4.h"
 #include "VSVulkan4.h"
 #include "gpu/vsgpu_cu.h"
-#include "gpu/vfg_measure.h"
+#include "common/vfg_measure.h"
 
 namespace vsgpu {
 
