@@ -25,10 +25,6 @@ namespace vfg {
 // Retag the model DLL import slots (vfg_plugin_pin.cpp). Returns the number of rewritten slots.
 int patchIat(HMODULE module);
 
-// One row of float RGB <-> R10G10B10A2 (or RGBA8), w pixels, no padding (vfg_row_pack.cpp).
-void packRow(const float* r, const float* g, const float* b, unsigned* out, unsigned w, bool eightBit);
-void unpackRow(const unsigned* in, float* r, float* g, float* b, unsigned w, bool eightBit);
-
 namespace detail {
 
 // Persistent band workers shared by the pack/unpack row loops. Spawning a fresh set of threads for

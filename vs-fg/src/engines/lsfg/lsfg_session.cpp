@@ -9,6 +9,7 @@
 #include "common/fg_log.h"
 #include "engines/lsfg/lsfg_pipeline.h"
 #include "engines/lsfg/lsfg_vk.h"
+#include "common/row_pack.h"
 #include "common/yuv.h"
 
 #include <windows.h>
@@ -167,14 +168,6 @@ std::string adapterKeyOf(const fg::Config& config) {
   return config.adapterAuto ? "auto" : "#" + std::to_string(config.adapterIndex + 1);
 }
 
-inline uint8_t clampByte(float v) {
-  if (!(v == v)) return 0;  // NaN
-  const float x = v * 255.0f + 0.5f;
-  if (x <= 0.0f) return 0;
-  if (x >= 255.0f) return 255;
-  return uint8_t(x);
-}
-
 // One source frame (RGBS float planes or planar YUV) into RGBA8, alpha opaque. Same packing as the
 // FlyHigh session: HDR transfers are not decoded here, code values go to the 8-bit engine directly.
 void packFrame(const fg::PlaneView& src, const fg::ColorFormat& format, uint32_t w, uint32_t h,
@@ -185,14 +178,7 @@ void packFrame(const fg::PlaneView& src, const fg::ColorFormat& format, uint32_t
       const float* r = reinterpret_cast<const float*>(src.data[0] + ptrdiff_t(y) * src.stride[0]);
       const float* g = reinterpret_cast<const float*>(src.data[1] + ptrdiff_t(y) * src.stride[1]);
       const float* b = reinterpret_cast<const float*>(src.data[2] + ptrdiff_t(y) * src.stride[2]);
-      uint8_t* out = dst + size_t(y) * rowBytes;
-      for (uint32_t x = 0; x < w; x++) {
-        out[0] = clampByte(r[x]);
-        out[1] = clampByte(g[x]);
-        out[2] = clampByte(b[x]);
-        out[3] = 255;
-        out += 4;
-      }
+      fg::packRow(r, g, b, reinterpret_cast<unsigned*>(dst + size_t(y) * rowBytes), w, true);
     }
     return;
   }
@@ -203,14 +189,8 @@ void packFrame(const fg::PlaneView& src, const fg::ColorFormat& format, uint32_t
   std::vector<float> r(w), g(w), b(w);
   for (uint32_t y = 0; y < h; y++) {
     fg::yuvRowToRgb(src, plain, int(w), int(h), int(y), quant, co, r.data(), g.data(), b.data());
-    uint8_t* out = dst + size_t(y) * rowBytes;
-    for (uint32_t x = 0; x < w; x++) {
-      out[0] = clampByte(r[x]);
-      out[1] = clampByte(g[x]);
-      out[2] = clampByte(b[x]);
-      out[3] = 255;
-      out += 4;
-    }
+    fg::packRow(r.data(), g.data(), b.data(), reinterpret_cast<unsigned*>(dst + size_t(y) * rowBytes),
+                w, true);
   }
 }
 
@@ -225,12 +205,7 @@ void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, 
       float* r = reinterpret_cast<float*>(out.data[0] + ptrdiff_t(y) * out.stride[0]);
       float* g = reinterpret_cast<float*>(out.data[1] + ptrdiff_t(y) * out.stride[1]);
       float* b = reinterpret_cast<float*>(out.data[2] + ptrdiff_t(y) * out.stride[2]);
-      for (uint32_t x = 0; x < w; x++) {
-        r[x] = in[0] / 255.0f;
-        g[x] = in[1] / 255.0f;
-        b[x] = in[2] / 255.0f;
-        in += 4;
-      }
+      fg::unpackRow(reinterpret_cast<const unsigned*>(in), r, g, b, w, true);
     }
     return;
   }
@@ -250,12 +225,7 @@ void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, 
       float* r = rgb.data() + size_t(count) * 3 * size_t(w);
       float* g = r + w;
       float* b = r + size_t(w) * 2;
-      for (uint32_t x = 0; x < w; x++) {
-        r[x] = in[0] / 255.0f;
-        g[x] = in[1] / 255.0f;
-        b[x] = in[2] / 255.0f;
-        in += 4;
-      }
+      fg::unpackRow(reinterpret_cast<const unsigned*>(in), r, g, b, w, true);
       rows[count * 3 + 0] = r;
       rows[count * 3 + 1] = g;
       rows[count * 3 + 2] = b;

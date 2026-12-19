@@ -1,20 +1,22 @@
-// The row pack / unpack kernels (float RGB <-> R10G10B10A2 or RGBA8), split out of vfg_session.cpp.
+// row_pack.h - shared float RGB <-> packed RGBA row kernels.
 //
-// Both are declared in vfg_internal.h: the session's upload() and unpack() call them once per row.
+// One row of float RGB in [0, 1] to R10G10B10A2 (or RGBA8 when eightBit), and the inverse.
+// The engines that do not have a GPU-side color converter (vfg upload/readback, lsfg's
+// Vulkan host buffer) all sit on these two passes, so keep them in one place.
+//
+// NaN folds to 0 and values clamp to [0, 1] (matching the scalar path the engines used before).
 
-#include "engines/vfg/vfg_internal.h"
+#pragma once
 
 #include <immintrin.h>
 
-namespace vfg {
+namespace fg {
 
-// ---------------------------------------------------------------- pack / unpack kernels
-// The two passes over a whole frame that sit outside the model. Both were scalar; at 4K the pack
-// alone cost ~5 ms, more than a third of a medium-tier in-between. Eight pixels at a time with AVX2
-// (`/arch:AVX2` is already the build's floor) takes the pack to well under a millisecond.
-//
+#if defined(_M_AVX2) || defined(__AVX2__)
+
 // float RGB -> R10G10B10A2, or RGBA8 when eightBit. One row, `w` pixels, no padding.
-void packRow(const float* r, const float* g, const float* b, unsigned* out, unsigned w, bool eightBit) {
+inline void packRow(const float* r, const float* g, const float* b, unsigned* out, unsigned w,
+                    bool eightBit) {
   const unsigned max = eightBit ? 255u : 1023u;
   const unsigned shift = eightBit ? 8u : 10u;
   const unsigned alpha = eightBit ? 255u : 3u;
@@ -46,12 +48,13 @@ void packRow(const float* r, const float* g, const float* b, unsigned* out, unsi
       return static_cast<unsigned>(v * static_cast<float>(max) + 0.5f);
     };
     for (; x < w; x++)
-      out[x] = scalar(r[x]) | (scalar(g[x]) << shift) | (scalar(b[x]) << (2 * shift)) | (alpha << alphaShift);
+      out[x] = scalar(r[x]) | (scalar(g[x]) << shift) | (scalar(b[x]) << (2 * shift)) |
+               (alpha << alphaShift);
   }
 }
 
 // The inverse: R10G10B10A2 (or RGBA8) -> float RGB.
-void unpackRow(const unsigned* in, float* r, float* g, float* b, unsigned w, bool eightBit) {
+inline void unpackRow(const unsigned* in, float* r, float* g, float* b, unsigned w, bool eightBit) {
   const unsigned mask = eightBit ? 255u : 1023u;
   const unsigned shift = eightBit ? 8u : 10u;
   const __m256i vmask = _mm256_set1_epi32(int(mask));
@@ -75,4 +78,36 @@ void unpackRow(const unsigned* in, float* r, float* g, float* b, unsigned w, boo
   }
 }
 
-}  // namespace vfg
+#else  // scalar fallback for builds without AVX2
+
+inline void packRow(const float* r, const float* g, const float* b, unsigned* out, unsigned w,
+                    bool eightBit) {
+  const unsigned max = eightBit ? 255u : 1023u;
+  const unsigned shift = eightBit ? 8u : 10u;
+  const unsigned alpha = eightBit ? 255u : 3u;
+  const unsigned alphaShift = eightBit ? 24u : 30u;
+  const auto scalar = [&](float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 1.0f) return max;
+    return static_cast<unsigned>(v * static_cast<float>(max) + 0.5f);
+  };
+  for (unsigned x = 0; x < w; x++)
+    out[x] = scalar(r[x]) | (scalar(g[x]) << shift) | (scalar(b[x]) << (2 * shift)) |
+             (alpha << alphaShift);
+}
+
+inline void unpackRow(const unsigned* in, float* r, float* g, float* b, unsigned w, bool eightBit) {
+  const unsigned mask = eightBit ? 255u : 1023u;
+  const unsigned shift = eightBit ? 8u : 10u;
+  const float inv = 1.0f / static_cast<float>(mask);
+  for (unsigned x = 0; x < w; x++) {
+    const unsigned v = in[x];
+    r[x] = static_cast<float>(v & mask) * inv;
+    g[x] = static_cast<float>((v >> shift) & mask) * inv;
+    b[x] = static_cast<float>((v >> (2 * shift)) & mask) * inv;
+  }
+}
+
+#endif
+
+}  // namespace fg

@@ -9,7 +9,7 @@ VapourSynth 帧，不涉及 VS Vulkan API、无 GPU 驻留分支）。
 | --- | --- |
 | `src/lsfg_vk.h/.cpp` | 插件自建 Vulkan 计算设备（`VkDeviceCtx`）；从官方 `lsfg-vk.dll` 的 RT_RCDATA 资源表读取 SPIR-V |
 | `src/lsfg_pipeline.h/.cpp` | 26 个 compute pipeline、全部中间图像/采样器/描述符与预通道、主通道 |
-| `src/lsfg_session.h/.cpp` | 会话复用（`LsfgSession::acquire/release`）、RGBA8 打包/解包、配对缓存，接口与 FlyHigh/ANR 一致 |
+| `src/lsfg_session.h/.cpp` | 会话复用（`LsfgSession::acquire/release`）、帧上传/回读（复用 `common/row_pack.h` 的 AVX2 打包/解包内核）、配对缓存，接口与 FlyHigh/ANR 一致 |
 
 接入点：`profiles.h` 的 `FG_PLUGIN_VLSFG`（`vlsfg` / `lsfg_session.h` / `LsfgSession`）、
 `fg_types.h` 的 `Engine::Lsfg`（`"lsfg"`，`maxMulti=8`）、`fg_create.cpp` 的 `isProxyDir`（识别 `lsfg-vk.dll`）、
@@ -79,10 +79,15 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
 实测（RTX 3080，1080p，multi=2/3）：输出帧数与期望一致，所有中间帧通过判定（blend_err 首对
 0.0010–0.0012、后续 0.0021–0.0027）；quality/fp16/perf/perf+fp16/flow=0.5/hdr10+pq 结果一致，
 会话初始化约 0.5–0.6s（着色器编译后走驱动缓存）。
-`upload≈30ms`（两帧 8-bit 打包）、`pre≈2ms`、`main≈2ms`、`unpack≈23ms`；性能模式下中间层减半，
-但瓶颈在 CPU 打包/解包，整体耗时主要由它们决定。
+打包/解包已改用公共 AVX2 行内核 `common/row_pack.h`（与 `vvfg` 共用，RGBA8 走 `eightBit=true`），
+1080p 下实测 `up_ms≈2.2–2.4`（两帧打包+上传拷贝）、`eval_ms≈2.3–4.6`、`rb_ms≈4.3–4.7`（回读+解包）、
+`wall_ms≈7.6–10.5`（此前标量逐像素实现为 up≈10–13ms、rb≈11ms、wall≈23–25ms）；性能模式下中间层减半。
 
 ## 已知取舍
+
+- LSFG 管线的 SPIR-V 来自官方 `lsfg-vk.dll`，输入/输出图像格式固定为 RGBA8（`VK_FORMAT_R8G8B8A8_UNORM`，
+  导出缓冲按 `w*h*4` 计），不能换成 10-bit/fp16；因此 `vsfg` 无法全局统一为单一 RGB 格式（NGX 需要
+  10-bit/fp16），能共用的是 `common/row_pack.h` 这类同时支持 RGBA8 与 R10G10B10A2 的打包/解包内核。
 
 - 回读 staging 必须用 `HOST_CACHED` 主机可见内存：默认（写合并、未缓存）类型逐字节读取时
   1080p 一帧的解包会从 24ms 退化到约 950ms。

@@ -12,6 +12,7 @@
 
 #include "common/fg_debug_log.h"
 #include "engines/vfg/vfg_session.h"
+#include "common/row_pack.h"
 #include "common/yuv.h"
 #include "engines/vfg/vfg_internal.h"
 #include "common/fg_log.h"
@@ -910,7 +911,7 @@ struct VfgSession::Impl {
           b = reinterpret_cast<const float*>(frame.data[2] + static_cast<ptrdiff_t>(y) * frame.stride[2]);
         }
         // The model reads the words as R, G, B, A bytes.
-        packRow(r, g, b, host + static_cast<size_t>(y) * w, w, eightBit);
+        fg::packRow(r, g, b, host + static_cast<size_t>(y) * w, w, eightBit);
       }
     });
     return ps;
@@ -1221,7 +1222,7 @@ struct VfgSession::Impl {
     const unsigned w = config.width, h = config.height;
     // One output row from the packed surface into float RGB, shared by both paths below.
     const auto unpackRowFn = [&](unsigned y, float* r, float* g, float* b) {
-      unpackRow(host + static_cast<size_t>(y) * w, r, g, b, w, eightBit);
+      fg::unpackRow(host + static_cast<size_t>(y) * w, r, g, b, w, eightBit);
     };
     if (!format.isYuv()) {
       parallelRows(h, [&](uint32_t y0, uint32_t y1) {

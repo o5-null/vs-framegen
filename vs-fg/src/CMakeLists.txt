@@ -94,7 +94,7 @@ set(FG_NGX_GPU
 set(FG_NGX_CPU_EXTRA common/dispatch.cpp gpu/vsgpu_cu.cpp)
 
 set(FG_VFG_CORE
-  engines/vfg/vfg_session.cpp engines/vfg/vfg_plugin_pin.cpp engines/vfg/vfg_row_pack.cpp
+  engines/vfg/vfg_session.cpp engines/vfg/vfg_plugin_pin.cpp
   engines/vfg/vfg_bridge.cpp engines/vfg/vfg_bridge_gpu.cpp common/dispatch.cpp)
 
 set(FG_VFG_GPU gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp engines/vfg/vfg_gpu.cpp engines/vfg/vfg_gpu_filter.cpp)
