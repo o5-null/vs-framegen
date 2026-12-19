@@ -15,7 +15,7 @@ call "%VCVARS%" >nul
 if not exist "%ROOT%..\obj\r82" mkdir "%ROOT%..\obj\r82"
 pushd "%ROOT%"
 
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DFG_PLUGIN_VDLSSG /DVS_USE_LATEST_API /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" /I"%ROOT%..\third_party\nvof" /Fo:"%ROOT%..\obj\r82\\" /Fe:"%ROOT%..\bin\vdlssg_r82.dll" frame_gen.cpp fg_create.cpp fg_filter.cpp fg_props.cpp fg_scene.cpp ngx_session.cpp sr_session.cpp d3d12_ctx.cpp nvof_motion.cpp bridge.cpp bridge_pipeline.cpp dispatch.cpp /link /DLL /SUBSYSTEM:WINDOWS /LIBPATH:"%NGX_SDK%\lib\Windows_x86_64\x64" nvsdk_ngx_d.lib d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib advapi32.lib user32.lib shell32.lib ole32.lib version.lib
+cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /arch:AVX2 /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DFG_PLUGIN_VDLSSG /DVS_USE_LATEST_API /I"%ROOT%." /I"%NGX_SDK%\include" /I"%VS_INCLUDE%" /I"%ROOT%..\third_party\nvof" /Fo:"%ROOT%..\obj\r82\\" /Fe:"%ROOT%..\bin\vdlssg_r82.dll" common\frame_gen.cpp common\fg_create.cpp common\fg_filter.cpp common\fg_props.cpp common\fg_scene.cpp engines\ngx\ngx_session.cpp engines\ngx\sr_session.cpp gpu\d3d12\d3d12_ctx.cpp gpu\d3d12\nvof_motion.cpp engines\ngx\bridge.cpp engines\ngx\bridge_pipeline.cpp common\dispatch.cpp /link /DLL /SUBSYSTEM:WINDOWS /LIBPATH:"%NGX_SDK%\lib\Windows_x86_64\x64" nvsdk_ngx_d.lib d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib advapi32.lib user32.lib shell32.lib ole32.lib version.lib
 
 set RC=%errorlevel%
 popd

@@ -10,7 +10,7 @@ if not exist "%ROOT%..\obj" mkdir "%ROOT%..\obj"
 pushd "%ROOT%"
 
 call "%VCVARS%" >nul
-cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I"%CUDA_ROOT%\include" /Fo:"%ROOT%..\obj\\" /Fe:"%ROOT%..\bin\import_probe.exe" import_probe.cpp /link /LIBPATH:"%CUDA_ROOT%\lib\x64" cuda.lib
+cl /nologo /std:c++17 /utf-8 /EHsc /O2 /MD /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I"%CUDA_ROOT%\include" /Fo:"%ROOT%..\obj\\" /Fe:"%ROOT%..\bin\import_probe.exe" experiments\import_probe.cpp /link /LIBPATH:"%CUDA_ROOT%\lib\x64" cuda.lib
 
 set RC=%errorlevel%
 popd
