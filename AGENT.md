@@ -206,7 +206,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 | 目标 | 命令 | 说明 |
 | --- | --- | --- |
-| vs-fg 插件（vdlssg/vxessfg/vvfg/vfsr4/vanr/vflyhigh…） | `vs-fg\src\build.bat` | MSVC x64 + NGX SDK(`ngxsdk`) + CUDA；`VS_INCLUDE`/`VS_R82_INCLUDE`/`VCVARS` 可覆盖，默认见 `vs-fg\AGENTS.md` |
+| vs-fg 插件（vdlssg/vxessfg/vvfg/vfsr4/vanr/vflyhigh…） | `vs-fg\src\build.bat` | MSVC x64 + CMake/Ninja 并行增量构建 + NGX SDK(`ngxsdk`) + CUDA；`VS_INCLUDE`/`VS_R82_INCLUDE`/`VCVARS` 可覆盖，默认见 `vs-fg\AGENTS.md`；`build.bat <目标>` 可只编单个目标 |
 | vsaji 插件 | `vsaji\scripts\build-plugin.ps1` 或 `vsaji\src\build.bat` | 只链 `cuda.lib`；GPU 驻留需 R82 头 + nvcc + Vulkan 头（否则退回 host 帧版本） |
 | mpv-playkit 包 | `mpv-playkit-build.bat [1|2|3|4|5|a|c|d|p|...]`（根下薄壳 → `mpv_playkit_build.py`） | `1/local`、`2/release`、`3/pack`、`4/smoke`、`5/regress`、`a/all`、`c/config`、`d/dev`、`p/pin`、`6/status`、`8/clean` |
 | mpv-src（playkit 主分支） | **已舍弃**，不参与当前构建 | playkit-pre 的 mpv 改用官方 shinchiro 构建（`sources.lock.json` 的 `mpv` 组件） |

@@ -8,8 +8,9 @@ VapourSynth 帧生成插件组源码：六个引擎、七个发布 DLL（ANR 的
 
 | 路径 | 内容 |
 | --- | --- |
-| `src\*.cpp` `.h` | 共用核心 + 各引擎会话（`dlssg_gpu.cpp`、`vfg_gpu.cpp`、`vfg_bridge*.cpp`、`vsgpu_cu.cpp` 等） |
-| `src\build.bat` | MSVC 构建脚本，一次编出多个 DLL；环境变量可覆盖路径 |
+| `src\common\` `src\gpu\` `src\d3d12\` `src\nvof\` `src\flow\` `src\engines\` `src\experiments\` | 共用核心与 ABI、GPU 驻留调度层、D3D12/CUDA/光流工具、各引擎目录（`ngx` `vfg` `fsr4` `anr` `flyhigh` `lsfg`）；分层说明见 `docs\architecture.md` |
+| `src\CMakeLists.txt` | CMake + Ninja 构建定义，9 个目标（8 个 DLL + `sront`）及 CPU/GPU 分支源清单 |
+| `src\build.bat` | 构建入口（MSVC `vcvars64` + `cmake -G Ninja`），并行且增量；环境变量可覆盖路径，`build.bat <目标>` 只编单个目标 |
 | `bin\` | 编译产物：`vdlssg.dll` `vxessfg.dll` `vvfg.dll` `vfsr4.dll` `vanr.dll` `vanrvk.dll` `vflyhigh.dll` 等，**不入库** |
 | `bin\dlss45\` `bin\xessfg\` `bin\vfg\` `bin\fsr4\` `bin\anr\` `bin\flyhigh\` | 引擎包（随 DLL 同级布局；插件按 `<DLL 目录>\<引擎>` 找） |
 | `docs\` | 架构、日志规范、引擎对比、GPU 驻留笔记（`vdlssg-gpu-resident.md`、`vvfg-gpu-resident.md`） |
@@ -30,10 +31,10 @@ cd E:\code\dlssg-vfi\vs-fg\src
 build.bat
 ```
 
-- GPU 分支自动判定：`VS_R82_INCLUDE\VSVulkan4.h`、cuda.h、nvcc、vulkan_core.h 都在才编
-  `vdlssg`/`vvfg` 的 GPU 驻留分支（`VDLSSG_GPU`/`VFG_GPU`）；缺任一退回 CPU-only 构建。
-- 单独编某个 DLL 用 `build.bat <NAME=...>` 的参数形式？——多 DLL 的构建目标由 `profiles.h`
-  决定，具体见 `src\build.bat` 里 `NAME`/`PROFILE` 的调用列表；不另有独立脚本。
+- GPU 分支自动判定：`VS_R82_INCLUDE\VSVulkan4.h`、cuda.h、nvcc 都在才编
+  `vdlssg`/`vxessfg`/`vvfg` 的 GPU 驻留分支（`FG_RESIDENT_BUILD`）；缺任一退回 CPU-only 构建。
+- 单独编某个目标用 `build.bat <目标>`（如 `build.bat vvfg`，可给多个）；目标清单在
+  `src\CMakeLists.txt`。构建树在 `vs-fg\obj\ninja\`（已忽略），改一个文件只重编它并重新链接。
 - 构建产物在 `bin\`；**不要提交 DLL/引擎包**（.gitignore 已挡）。
 
 ## 两条帧路径（本仓库内）
