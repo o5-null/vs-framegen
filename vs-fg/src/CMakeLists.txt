@@ -67,7 +67,7 @@ endif()
 # ---------------------------------------------------------------- shared source groups
 set(FG_CORE
   common/frame_gen.cpp common/fg_create.cpp common/fg_filter.cpp
-  common/fg_pair.cpp common/fg_props.cpp common/fg_scene.cpp)
+  common/fg_pair.cpp common/fg_props.cpp common/fg_scene.cpp common/fg_schedule.cpp)
 
 set(FG_NGX
   engines/ngx/ngx_session.cpp engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
@@ -88,7 +88,7 @@ set(FG_D3D12
 set(FG_FLOW nvof/nvof_motion.cpp flow/vector_field.cpp)
 
 set(FG_NGX_GPU
-  common/dispatch.cpp gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp
+  common/dispatch.cpp gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp
   engines/ngx/dlssg_gpu.cpp engines/ngx/dlssg_gpu_filter.cpp)
 
 set(FG_NGX_CPU_EXTRA common/dispatch.cpp gpu/vsgpu_cu.cpp)
@@ -97,7 +97,7 @@ set(FG_VFG_CORE
   engines/vfg/vfg_session.cpp engines/vfg/vfg_plugin_pin.cpp engines/vfg/vfg_row_pack.cpp
   engines/vfg/vfg_bridge.cpp engines/vfg/vfg_bridge_gpu.cpp common/dispatch.cpp)
 
-set(FG_VFG_GPU gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp engines/vfg/vfg_gpu.cpp engines/vfg/vfg_gpu_filter.cpp)
+set(FG_VFG_GPU gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp engines/vfg/vfg_gpu.cpp engines/vfg/vfg_gpu_filter.cpp)
 
 # ---------------------------------------------------------------- plugin helper
 # fg_plugin(<name> <profile> <vs_include> SOURCES ... [DEFS ...] [INCS ...] [LIBDIRS ...])

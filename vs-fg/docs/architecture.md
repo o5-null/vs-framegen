@@ -32,12 +32,13 @@
 ```
 宿主（mpv vf_vapoursynth / vspipe / 播放器 playkit）
 │
-├── 宿主边界层
-│   ├ fg_create / fg_filter / fg_props / fg_io      VS 节点：创建、getFrame、帧属性、颜色/运动上传回读
-│   ├ bridge / bridge_pipeline / dispatch           playkit ABI4：C ABI、常驻线程、ticket 队列
-│   └ frame_gen                                     滤镜实例与参数的公共外壳
+├── 宿主边界层（common/）
+│   ├ fg_create / fg_filter / fg_pair / fg_props / fg_scene   VS 节点：创建、getFrame、帧对取用与判定、帧属性、场景测量
+│   ├ fg_schedule                                    CPU/GPU 共用的帧调度：节奏组解析、取帧窗口、repeat/hold 帧、输出收尾、cut/dup trace
+│   ├ bridge / bridge_pipeline / dispatch            playkit ABI4：C ABI、常驻线程、ticket 队列
+│   └ frame_gen                                      滤镜实例与参数的公共外壳
 │
-├── 会话层（每个引擎一个会话类，负责"这一次播放怎么用引擎"）
+├── 会话层（engines/<引擎>/，每个引擎一个会话类，负责"这一次播放怎么用引擎"）
 │   ├ VfgSession        自有 VFG：D3D11/D3D12 输入 → CUDA 转换 → 自有插帧引擎
 │   ├ AnrSession        ANR（D3D12）：NVOF 光流 + 引擎 D3D12 资源
 │   ├ AnrVkSession      ANR（Vulkan）：instance/device/内存全自管
@@ -45,13 +46,15 @@
 │   ├ SrSession         DLSS-SR：独立的 NGX feature，与 NgxSession 共用进程租约
 │   └ Fsr4Session       FSR4：Vulkan 上下文 + 引擎资源
 │
-├── GPU 阶段层（不关心宿主，只关心资源与队列）
+├── GPU 阶段层（gpu/，不关心宿主，只关心资源与队列）
+│   ├ gpu_stage                             StageBase：上下文/流/时间线、导入借用与延迟归还、输出发布、D2D 拷贝
+│   ├ gpu_filter                            GPU 驻留调度（requestResidentFrames / fetchPairForExport / holdResidentFrame）
+│   ├ vsgpu_cu                             CUDA 内核与显存导入/借用
 │   ├ d3d12_ctx::Gpu                       D3D12 设备/队列/围栏/纹理/探针（含 YUV、SR、共享、常驻四组成员）
 │   ├ vfg_gpu / vfg_gpu_stage              自有 VFG 的 D3D12→CUDA 阶段
 │   ├ dlssg_gpu / dlssg_gpu_stage          DLSS-G 的 D3D12→CUDA 阶段
-│   ├ vsgpu_cu                             CUDA 内核与显存导入/借用
 │   ├ fsr4_gpu / fsr4_vk / fsr4_vk_device  FSR4 的 Vulkan 资源与命令
-│   └ vector_field / nvof_motion           光流：NVOF 与 CUDA 两条后端
+│   └ nvof/、flow/                          光流：NVOF 与 CUDA 两条后端
 │
 ├── 运行时资源层
 │   ├ ngx_lease        NGX 的进程级生命周期（Init/Shutdown 只能一次）、引擎槽位占用

@@ -17,6 +17,7 @@
 
 #include "common/fg_props.h"
 #include "common/fg_scene.h"
+#include "common/fg_schedule.h"
 
 #ifdef FG_RESIDENT_BUILD
 #include FG_RESIDENT_STAGE_HEADER
@@ -233,13 +234,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 #if defined(FG_PLUGIN_VVFG) || defined(FG_PLUGIN_VDLSSG)
     // 非驻留节奏检测：组首与组后的下一张可能在 srcA 前后两帧内。
     if (data->cadenceThreshold > 0.0 && !upscaleOnly) {
-      for (int i = srcA - 2; i <= srcA + 3; ++i) {
-        if (i < 0 || i >= data->numFrames) continue;
-        // 一次给帧上下文（a / 组首），一次给测量与配对。
-        vsapi->requestFrameFilter(i, data->node, frameCtx);
-        vsapi->requestFrameFilter(i, data->node, frameCtx);
-        if (data->mvNode) vsapi->requestFrameFilter(i, data->mvNode, frameCtx);
-      }
+      // 一次给帧上下文（a / 组首），一次给测量与配对；与 GPU 路径同一个窗口。
+      fg::requestCadenceWindow(vsapi, data, frameCtx, srcA, 2, data->mvNode != nullptr);
     }
 #endif
     return nullptr;
@@ -484,9 +480,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (srcA + 1 >= data->numFrames || (kFeedAhead && srcA + 2 >= data->numFrames)) {
     resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, a, slot, frameCtx, "held");
+    if (!held) {
+      vsapi->freeFrame(a);
+      return nullptr;
+    }
+    fg::finishOutputFrame(vsapi, data, held, a, slot, 1, FB_TAIL, 0);
     vsapi->freeFrame(a);
-    if (!held) return nullptr;
-    fg::markFrame(held, vsapi, 1, FB_TAIL, 0, slot);
     return held;
   }
 
@@ -507,9 +506,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (format.dolbyVision) {
     resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "dolby-vision");
+    if (!held) {
+      releasePair(vsapi, pair);
+      return nullptr;
+    }
+    fg::finishOutputFrame(vsapi, data, held, pair.a, slot, 1, FB_SUPPRESSED, 0);
     releasePair(vsapi, pair);
-    if (!held) return nullptr;
-    fg::markFrame(held, vsapi, 1, FB_SUPPRESSED, 0, slot);
     return held;
   }
 
@@ -528,21 +530,15 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (decision.sceneCut) {
     // Between two unrelated shots the honest answer is the frame before the cut. The decision comes
     // before the output allocation so a cut costs no extra allocation.
-    // Marker for the timeline: a cut is a one-shot decision, not a duration, and it is worth
-    // seeing on its own axis rather than inferred from a hold's fallback code.
-    if (vtrace::enabled()) {
-      char cutArgs[160];
-      std::snprintf(cutArgs, sizeof(cutArgs),
-                    "{\"n\":%d,\"src\":%d,\"slot\":%d,\"by\":\"%s\",\"hog\":%.4f,\"next\":%d,\"prev\":%d}",
-                    n, srcA, slot, decision.external ? "ext" : "builtin", decision.measure.hog,
-                    int(decision.cutNext), int(decision.cutPrev));
-      vtrace::instant("vfg", "cut", cutArgs);
-    }
+    fg::traceCut("vfg", n, srcA, slot, decision);
     resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "held");
+    if (!held) {
+      releasePair(vsapi, pair);
+      return nullptr;
+    }
+    fg::finishOutputFrame(vsapi, data, held, pair.a, slot, 1, FB_SCENE_CUT, 1);
     releasePair(vsapi, pair);
-    if (!held) return nullptr;
-    fg::markFrame(held, vsapi, 1, FB_SCENE_CUT, 1, slot);
     return held;
   }
 
@@ -553,21 +549,15 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   if (decision.duplicate && !kFeedAhead) {
     // Two frames a code value or two apart everywhere: an interpolated frame would be the same
     // picture, so skip the runtime and copy. Cheap way to serve 24fps holds in 60/120fps output.
-    // Marker for the timeline: an instant on its own axis, so the view can tell a held duplicate
-    // from a generated frame without decoding the fallback code.
-    if (vtrace::enabled()) {
-      char dupArgs[176];
-      std::snprintf(dupArgs, sizeof(dupArgs),
-                    "{\"n\":%d,\"src\":%d,\"slot\":%d,\"by\":\"%s\",\"block_max\":%.5f,\"all\":%d}",
-                    n, srcA, slot, decision.duplicateAll ? "all" : "threshold",
-                    decision.measure.blockMax, decision.duplicateAll ? 1 : 0);
-      vtrace::instant("vfg", "dup", dupArgs);
-    }
+    fg::traceDuplicate("vfg", n, srcA, slot, decision);
     resetHistoryOnHold(data);
     VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "duplicate");
+    if (!held) {
+      releasePair(vsapi, pair);
+      return nullptr;
+    }
+    fg::finishOutputFrame(vsapi, data, held, pair.a, slot, 1, FB_DUPLICATE, 0);
     releasePair(vsapi, pair);
-    if (!held) return nullptr;
-    fg::markFrame(held, vsapi, 1, FB_DUPLICATE, 0, slot);
     return held;
   }
 
@@ -624,9 +614,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     // The runtime decided interpolation would look worse here; keep the previous frame.
     VSFrame* held = makeHold(vsapi, core, data, pair.a, slot, frameCtx, "held");
     vsapi->freeFrame(out);
+    if (!held) {
+      releasePair(vsapi, pair);
+      return nullptr;
+    }
+    fg::finishOutputFrame(vsapi, data, held, pair.a, slot, 1, FB_SUPPRESSED, 0);
     releasePair(vsapi, pair);
-    if (!held) return nullptr;
-    fg::markFrame(held, vsapi, 1, FB_SUPPRESSED, 0, slot);
     return held;
   }
 
@@ -636,8 +629,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // needs nothing here: its engine already ran at the target. srUnavailable means the SR pass was
   // refused at creation (YUV source), so the frame is delivered as it is.
   if (data->srUnavailable) {
+    fg::finishOutputFrame(vsapi, data, out, pair.a, slot, 1, FB_NONE, 0);
     releasePair(vsapi, pair);
-    fg::markFrame(out, vsapi, 1, FB_NONE, 0, slot);
     return out;
   }
   if (data->srDlaa || (data->srWidth && data->srOrder == 1)) {
@@ -652,10 +645,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return upscaled;  // nullptr already carries the filter error
   }
 
-  fg::Timeline timeline = data->timeline;
-  timeline.slot = slot;
-  fg::applyTimelineProps(vsapi, out, pair.a, timeline);
-  fg::markFrame(out, vsapi, 1, FB_NONE, 0, slot);
+  fg::finishOutputFrame(vsapi, data, out, pair.a, slot, 1, FB_NONE, 0);
   if (std::getenv("VFG_TIMING")) {
     const auto tEnd = std::chrono::steady_clock::now();
     const auto ms = [](auto t1, auto t2) {

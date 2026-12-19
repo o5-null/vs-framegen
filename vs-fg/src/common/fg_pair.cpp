@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 
+#include "common/fg_schedule.h"
 #include "common/fg_types.h"
 #include "common/profiles.h"
 #include "common/vtrace.h"
@@ -47,19 +48,15 @@ void releasePair(const VSAPI* vsapi, PairFrames& pair) {
 // of its own because the timeline changed.
 VSFrame* makeSourceFrame(const VSAPI* vsapi, VSCore* core, const FilterData* data,
                          const VSFrame* a, VSFrameContext* frameCtx) {
-  VSFrame* out = nullptr;
   if (data->srWidth == 0) {
-    // Untouched path: one frame holding the source own planes, so no pixel is copied.
-    const VSFrame* planes[3] = {a, a, a};
-    const int indices[3] = {0, 1, 2};
-    out = vsapi->newVideoFrame2(vsapi->getVideoFrameFormat(a), vsapi->getFrameWidth(a, 0),
-                                vsapi->getFrameHeight(a, 0), planes, indices, a, core);
-  } else {
-    // With super resolution the node is at the target size in either order, so the repeat is scaled
-    // here. sr_order 0 could upscale it inside the engine pass instead, but that costs a full SR
-    // evaluation to recreate a picture the source already holds.
-    out = fg::copyScaled(vsapi, a, data->srWidth, data->srHeight, core);
+    // Untouched path: one frame holding the source own planes, so no pixel is copied (shared with
+    // the GPU-resident paths, see fg_schedule.h).
+    return repeatSourceFrame(vsapi, core, data, a, frameCtx);
   }
+  // With super resolution the node is at the target size in either order, so the repeat is scaled
+  // here. sr_order 0 could upscale it inside the engine pass instead, but that costs a full SR
+  // evaluation to recreate a picture the source already holds.
+  VSFrame* out = fg::copyScaled(vsapi, a, data->srWidth, data->srHeight, core);
   if (!out) {
     fgFrameError(vsapi, frameCtx, FG_NS ": failed to allocate the source frame");
     return nullptr;

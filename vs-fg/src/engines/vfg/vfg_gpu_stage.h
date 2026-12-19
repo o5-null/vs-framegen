@@ -73,11 +73,6 @@ struct Stage : StageBase {
 
 // ---- device half (vfg_gpu.cpp) ----
 
-// fg::measureScene's kernel: same grid, same bins, same gates, so a cut and a duplicate pair are
-// decided exactly like the CPU path decides them.
-bool measurePair(Stage& stage, const ImportedFrame& a, const ImportedFrame& b,
-                 const fg::ColorFormat& format, fg::SceneMeasure& out, std::string& error);
-
 // yuv (as exported) -> the VFG packed RGBA source surfaces, one call per frame of the pair.
 bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::ColorFormat& format,
                   std::string& error);
