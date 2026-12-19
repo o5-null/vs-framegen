@@ -88,5 +88,15 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
   1080p 一帧的解包会从 24ms 退化到约 950ms。
 - 会话按选项组合复用：同进程同时存在两个选项/尺寸不同的 vlsfg filter 会在新 filter 创建时报
   "only one frame size per process is supported"（与其它引擎一致）；先释放旧 filter 再创建会重建会话。
-- 尚未做 pipelining/GPU 驻留：每帧同步等 fence，打包/回读走 CPU 拷贝，路径与 FlyHigh 一致；
-  LSFG 自身有跨迭代的流场历史（alphaRes 三组），会话重建后首对帧靠预通道预热。
+- CPU 路径每帧同步等 fence，打包/回读走 CPU 拷贝，路径与 FlyHigh 一致；LSFG 自身有跨迭代的流场
+  历史（alphaRes 三组），会话重建后首对帧靠预通道预热。
+- GPU 驻留路径（`FG_RESIDENT_BUILD` + `resident=0/2` + `std.GPUUpload`）：`vlsfg` 复用 `gpu/gpu_stage`
+  公共层（CUDA context/stream/timeline、帧导入、延迟归还、yuv↔RGBA 转换、场景测量）与
+  `gpu_filter` 调度；会话按 core 的 Vulkan 设备 UUID 建管线（`matchUuid`），把 upload（cur@0、
+  prev@frameBytes）与 readback 两块独占显存以 Win32 句柄导出给 CUDA 导入，`lsfg_gpu.cpp` 负责设备匹配
+  与导入，`lsfg_gpu_filter.cpp` 负责节奏组/切镜/输出帧。当前交接是主机同步版（CUDA 转换后
+  `cuStreamSynchronize` 再跑 Vulkan 预/主通道，主通道完成后 CUDA 读回转换输出），尚未做跨 API
+  时间线信号量异步化；`lanes>1` 在 GPU 路径被拒绝。
+- 验证：R82 python 跑 `vlsfg` CPU vs GPUUpload resident 对比（纯色 8 帧 multi=2 亮度逐帧一致；
+  移动方块 640x360 4 帧 multi=3 输出 12 帧 Y 平面逐像素 mean_diff=0 max=0），resident=1/2 拒绝
+  逻辑通过；R74 python 跑 `test/lsfg_test.py 2` CPU 路径通过（老核心打印退回 CPU warning）。

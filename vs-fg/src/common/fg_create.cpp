@@ -14,6 +14,7 @@
 #include "engines/ngx/sr_preset.h"
 
 #ifdef FG_RESIDENT_BUILD
+#include "VSVulkan4.h"
 #include FG_RESIDENT_HEADER
 #endif
 
@@ -980,6 +981,17 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     // The shared buffers hold packed 10-bit samples, so the engine's colour and output textures
     // have to be R10G10B10A2; the CPU path keeps RGBA16F.
     if (onGpu) config.rgb10Backbuffer = true;
+    // Engines with their own Vulkan device (lsfg) need the core's device identity to pick the same
+    // card; engines that only use CUDA ignore it.
+    if (onGpu) {
+      const VSVULKANAPI* vk = vsapi->getVulkanAPI();
+      VSVulkanCoreInfo info{};
+      char vkMsg[256] = {};
+      if (vk && !vk->getVulkanCoreInfo(core, &info, vkMsg, sizeof vkMsg)) {
+        config.vsVulkan = true;
+        std::memcpy(config.vsVulkanUuid, info.deviceUUID, sizeof config.vsVulkanUuid);
+      }
+    }
 #else
     const bool onGpu = false;
     if (resident != 0) {

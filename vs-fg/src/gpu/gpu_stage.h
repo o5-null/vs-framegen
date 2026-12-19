@@ -7,6 +7,7 @@
 // buffers, kernels and interpolation steps in its own Stage subclass.
 #pragma once
 
+#include "common/fg_scene.h"
 #include "common/fg_types.h"
 #include "gpu/vsgpu_cu.h"
 
@@ -145,6 +146,23 @@ bool copyFrame(StageBase& stage, const ImportedFrame& frame, VSFrame* out, std::
 
 // Signals a value on the stage's stream and publishes it on every plane of `out`.
 bool publishOutput(StageBase& stage, VSFrame* out, std::string& error);
+
+// ---- shared kernels (engines/vfg/yuv_kernels.cu -> vsgpu_kernels.cubin) ----------------------
+
+// YUV planes -> packed RGBA surface at `target` (RGBA8 when eightBit, else R10G10B10A2).
+bool convertYuvToRgba(StageBase& stage, CUfunction kernel, const ImportedFrame& frame,
+                      const fg::ColorFormat& format, CUdeviceptr target, bool eightBit,
+                      std::string& error);
+
+// Packed RGBA surface at `source` -> the planes of an imported output frame (rgba_to_yuv).
+bool convertRgbaToYuv(StageBase& stage, CUfunction kernel, CUdeviceptr source,
+                      const ImportedFrame& planes, const fg::ColorFormat& format, bool eightBit,
+                      std::string& error);
+
+// Scene cut/duplicate measurement of a YUV pair on the GPU (scene_measure + small readback).
+bool measurePair(StageBase& stage, CUfunction sceneMeasure, const ImportedFrame& a,
+                 const ImportedFrame& b, const fg::ColorFormat& format, fg::SceneMeasure& out,
+                 std::string& error);
 
 // ---- lifetime helpers -------------------------------------------------------------------------
 // Creation helpers shared by engine createStage implementations.

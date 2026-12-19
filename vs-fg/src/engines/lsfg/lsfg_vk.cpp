@@ -130,7 +130,8 @@ bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<ui
   return true;
 }
 
-bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision, std::string& error) {
+bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision,
+                       const uint8_t* matchUuid, bool exportMemory, std::string& error) {
   VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   ai.pApplicationName = "vlsfg";
   // 1.2 is needed for VkPhysicalDeviceVulkan12Features::shaderFloat16 (the half-precision shader
@@ -172,7 +173,28 @@ bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision, s
 
   int best = -1;
   int bestScore = -1;
-  if (!adapterAuto && adapterIndex >= 0 && uint32_t(adapterIndex) < count) {
+  if (matchUuid) {
+    // GPU-resident mode: the shared buffers live on the VapourSynth core's Vulkan device, so the
+    // pipeline has to run on that same physical device (matched by deviceUUID, like CUDA does).
+    for (uint32_t i = 0; i < count; i++) {
+      uint32_t fam = 0;
+      if (!findComputeFamily(devs[i], fam)) continue;
+      VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+      VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      p2.pNext = &id;
+      vkGetPhysicalDeviceProperties2(devs[i], &p2);
+      if (std::memcmp(id.deviceUUID, matchUuid, 16) == 0) {
+        best = int(i);
+        break;
+      }
+    }
+    if (best < 0) {
+      error = "no Vulkan physical device matches the VapourSynth core's device UUID; the GPU-resident "
+              "path needs the core and the LSFG pipeline on the same GPU";
+      destroy();
+      return false;
+    }
+  } else if (!adapterAuto && adapterIndex >= 0 && uint32_t(adapterIndex) < count) {
     uint32_t fam = 0;
     if (findComputeFamily(devs[size_t(adapterIndex)], fam)) best = adapterIndex;
   }
@@ -236,26 +258,61 @@ bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision, s
     }
     want12.shaderFloat16 = VK_TRUE;
   }
+  if (exportMemory) {
+    uint32_t extCount = 0;
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, nullptr);
+    std::vector<VkExtensionProperties> exts(extCount);
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, exts.data());
+    bool hasWin32 = false;
+    for (const auto& e : exts)
+      if (std::strcmp(e.extensionName, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) == 0)
+        hasWin32 = true;
+    if (!hasWin32) {
+      error = std::string("Vulkan device '") + props.deviceName +
+              "' lacks " VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME
+              ", needed to share the LSFG buffers with CUDA";
+      destroy();
+      return false;
+    }
+  }
+
   const float priority = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
   qci.queueFamilyIndex = family;
   qci.queueCount = 1;
   qci.pQueuePriorities = &priority;
+  const char* deviceExts[] = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME};
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
   dci.pEnabledFeatures = &want;
   if (halfPrecision) dci.pNext = &want12;
+  if (exportMemory) {
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = deviceExts;
+  }
   if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) {
     error = "vkCreateDevice failed";
     destroy();
     return false;
   }
   vkGetDeviceQueue(device, family, 0, &queue);
+  if (exportMemory) {
+    getMemoryWin32Handle = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(
+        vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandleKHR"));
+    if (!getMemoryWin32Handle) {
+      error = "vkGetMemoryWin32HandleKHR is not available";
+      destroy();
+      return false;
+    }
+  }
+  exportable = exportMemory;
   return true;
 }
 
 void VkDeviceCtx::destroy() {
+  getMemoryWin32Handle = nullptr;
+  exportable = false;
   if (device) {
     vkDestroyDevice(device, nullptr);
     device = VK_NULL_HANDLE;
@@ -339,6 +396,71 @@ bool VkDeviceCtx::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
     return false;
   }
   vkBindBufferMemory(device, buffer, memory, 0);
+  return true;
+}
+
+bool VkDeviceCtx::createExportableBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                                         VkBuffer& buffer, VkDeviceMemory& memory,
+                                         std::string& error) const {
+  VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+  ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+  VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  ci.pNext = &ext;
+  ci.size = size;
+  ci.usage = usage;
+  ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (vkCreateBuffer(device, &ci, nullptr, &buffer) != VK_SUCCESS) {
+    error = "vkCreateBuffer(exportable) failed";
+    return false;
+  }
+  VkMemoryRequirements req{};
+  vkGetBufferMemoryRequirements(device, buffer, &req);
+  uint32_t type = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (type == UINT32_MAX) type = findMemoryType(req.memoryTypeBits, 0);
+  // Exporting a Win32 handle needs a dedicated allocation, and CUDA imports the same allocation.
+  VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+  ded.buffer = buffer;
+  VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+  exp.pNext = &ded;
+  exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.pNext = &exp;
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = type;
+  if (type == UINT32_MAX || vkAllocateMemory(device, &ai, nullptr, &memory) != VK_SUCCESS) {
+    error = "vkAllocateMemory(exportable) failed";
+    vkDestroyBuffer(device, buffer, nullptr);
+    buffer = VK_NULL_HANDLE;
+    return false;
+  }
+  if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) {
+    error = "vkBindBufferMemory(exportable) failed";
+    vkDestroyBuffer(device, buffer, nullptr);
+    vkFreeMemory(device, memory, nullptr);
+    buffer = VK_NULL_HANDLE;
+    memory = VK_NULL_HANDLE;
+    return false;
+  }
+  return true;
+}
+
+bool VkDeviceCtx::exportMemoryHandle(VkDeviceMemory memory, uint64_t& handle,
+                                     std::string& error) const {
+  handle = 0;
+  if (!getMemoryWin32Handle) {
+    error = "vkGetMemoryWin32HandleKHR is not loaded";
+    return false;
+  }
+  VkMemoryGetWin32HandleInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+  info.memory = memory;
+  info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+  HANDLE h = nullptr;
+  const VkResult res = getMemoryWin32Handle(device, &info, &h);
+  if (res != VK_SUCCESS || !h) {
+    error = "vkGetMemoryWin32HandleKHR failed (" + std::to_string(int(res)) + ")";
+    return false;
+  }
+  handle = reinterpret_cast<uint64_t>(h);
   return true;
 }
 

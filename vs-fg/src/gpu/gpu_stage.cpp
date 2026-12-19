@@ -2,8 +2,10 @@
 #include "gpu/gpu_stage.h"
 
 #include "common/vfg_measure.h"
+#include "common/yuv.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -301,6 +303,181 @@ bool publishOutput(StageBase& stage, VSFrame* out, std::string& error) {
   const int planes = format ? format->numPlanes : 0;
   for (int p = 0; p < planes; ++p)
     stage.vk->setGPUPlaneProducer(out, p, stage.timeline, stage.value);
+  return true;
+}
+
+namespace {
+
+// Scene measurement constants, matching fg::measureScene (fg_scene.cpp).
+constexpr int kStep = 4;
+constexpr int kBins = 9;
+constexpr double kMinCoverage = 0.05;
+
+int subShift(int subsample) { return subsample >= 2 ? 1 : 0; }
+
+// The 8-bit-unit chroma neutral level rgba_to_yuv adds: 128 for limited range, 127.5 for full range.
+float chromaOutIn8(const fg::YuvQuant& quant) {
+  return quant.chromaOutOffset * 255.0f / float(quant.maxValue);
+}
+
+}  // namespace
+
+bool convertYuvToRgba(StageBase& stage, CUfunction kernel, const ImportedFrame& frame,
+                      const fg::ColorFormat& format, CUdeviceptr target, bool eightBit,
+                      std::string& error) {
+  if (!bindContext(stage, error)) return false;
+  if (!target) {
+    error = "the RGBA source surface is null";
+    return false;
+  }
+  if (frame.planes < 3) {
+    error = "the source frame is not a 3-plane YUV frame";
+    return false;
+  }
+  const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
+  const fg::YuvCoefficients co = fg::yuvCoefficients(format.matrix);
+  const float kg = 1.0f - co.kr - co.kb;
+  // The kernels work in 8-bit units, so the quant constants are scaled with the same factor the
+  // samples are.
+  const int bytes = format.bytesPerSample();
+  float inTo8 = bytes == 1 ? 1.0f : 255.0f / float(quant.maxValue);
+  float yOff = quant.lumaOffset * inTo8, yScale = quant.lumaScale / inTo8;
+  float cOff = quant.chromaOffset * inTo8, cScale = quant.chromaScale / inTo8;
+  float rv = 2.0f * (1.0f - co.kr);
+  float bu = 2.0f * (1.0f - co.kb);
+  float gu = -2.0f * co.kb * (1.0f - co.kb) / kg;
+  float gv = -2.0f * co.kr * (1.0f - co.kr) / kg;
+
+  const unsigned char* yp = reinterpret_cast<const unsigned char*>(frame.plane[0].base);
+  const unsigned char* up = reinterpret_cast<const unsigned char*>(frame.plane[1].base);
+  const unsigned char* vp = reinterpret_cast<const unsigned char*>(frame.plane[2].base);
+  int ypitch = frame.plane[0].pitch, upitch = frame.plane[1].pitch, vpitch = frame.plane[2].pitch;
+  unsigned int* out = reinterpret_cast<unsigned int*>(target);
+  int outPitch = stage.width;
+  int width = stage.width, height = stage.height;
+  int subX = subShift(format.subW), subY = subShift(format.subH);
+  int inBytes = bytes, eight = eightBit ? 1 : 0;
+  void* args[] = {&yp, &ypitch, &up, &upitch, &vp, &vpitch, &out, &outPitch, &width, &height,
+                  &subX, &subY, &inBytes, &inTo8, &yOff, &yScale, &cOff, &cScale, &rv, &gu, &gv,
+                  &bu, &eight};
+  const unsigned bx = 32, by = 8;
+  const CUresult rc = stage.cu.launchKernel(kernel, unsigned((width + bx - 1) / bx),
+                                            unsigned((height + by - 1) / by), 1, bx, by, 1, 0,
+                                            stage.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(yuv_to_rgba): ") + stage.cu.err(rc);
+    return false;
+  }
+  return true;
+}
+
+bool convertRgbaToYuv(StageBase& stage, CUfunction kernel, CUdeviceptr source,
+                      const ImportedFrame& planes, const fg::ColorFormat& format, bool eightBit,
+                      std::string& error) {
+  if (!bindContext(stage, error)) return false;
+  if (!source) {
+    error = "the RGBA output surface is null";
+    return false;
+  }
+  if (planes.planes < 3) {
+    error = "the output frame is not a 3-plane YUV frame";
+    return false;
+  }
+  const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
+  const fg::YuvCoefficients co = fg::yuvCoefficients(format.matrix);
+  const int bytes = format.bytesPerSample();
+  float outFrom8 = bytes == 1 ? 1.0f : float(quant.maxValue) / 255.0f;
+  float yGain = quant.lumaOutScale * 255.0f / float(quant.maxValue);
+  float yOffset = quant.lumaOutOffset * 255.0f / float(quant.maxValue);
+  float cGain = quant.chromaOutScale * 255.0f / float(quant.maxValue);
+  float cOutOffset = chromaOutIn8(quant);
+
+  const unsigned int* in = reinterpret_cast<const unsigned int*>(source);
+  int inPitch = stage.width;
+  unsigned char* yp = reinterpret_cast<unsigned char*>(planes.plane[0].base);
+  unsigned char* up = reinterpret_cast<unsigned char*>(planes.plane[1].base);
+  unsigned char* vp = reinterpret_cast<unsigned char*>(planes.plane[2].base);
+  int ypitch = planes.plane[0].pitch, upitch = planes.plane[1].pitch, vpitch = planes.plane[2].pitch;
+  int width = stage.width, height = stage.height;
+  int subX = subShift(format.subW), subY = subShift(format.subH);
+  int outBytes = bytes, eight = eightBit ? 1 : 0;
+  float kr = co.kr, kb = co.kb;
+  void* args[] = {&in, &inPitch, &yp, &ypitch, &up, &upitch, &vp, &vpitch, &width, &height,
+                  &subX, &subY, &outBytes, &outFrom8, &kr, &kb, &yGain, &yOffset, &cGain,
+                  &cOutOffset, &eight};
+  const unsigned bx = 32, by = 8;
+  const CUresult rc = stage.cu.launchKernel(kernel, unsigned((width + bx - 1) / bx),
+                                            unsigned((height + by - 1) / by), 1, bx, by, 1, 0,
+                                            stage.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(rgba_to_yuv): ") + stage.cu.err(rc);
+    return false;
+  }
+  return true;
+}
+
+bool measurePair(StageBase& stage, CUfunction sceneMeasure, const ImportedFrame& a,
+                 const ImportedFrame& b, const fg::ColorFormat& format, fg::SceneMeasure& out,
+                 std::string& error) {
+  out = fg::SceneMeasure{};
+  if (!bindContext(stage, error)) return false;
+  int width = stage.width, height = stage.height;
+  const int cols = (width + kStep - 1) / kStep;
+  const int rows = (height + kStep - 1) / kStep;
+  if (cols < 3 || rows < 3) return true;  // too small for a direction histogram, like the CPU path
+
+  const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
+  if (stage.cu.memsetD8Async(stage.measure, 0, sizeof(VfgGpuMeasure), stage.stream) !=
+      CUDA_SUCCESS) {
+    error = "cuMemsetD8Async(measure) failed";
+    return false;
+  }
+  const unsigned char* ya = reinterpret_cast<const unsigned char*>(a.plane[0].base);
+  const unsigned char* yb = reinterpret_cast<const unsigned char*>(b.plane[0].base);
+  int yaPitch = a.plane[0].pitch, ybPitch = b.plane[0].pitch;
+  int step = kStep, bytes = format.bytesPerSample();
+  float lumaOffset = quant.lumaOffset, lumaScale = quant.lumaScale;
+  VfgGpuMeasure* target = reinterpret_cast<VfgGpuMeasure*>(stage.measure);
+  void* args[] = {&ya, &yaPitch, &yb, &ybPitch, &width, &height, &bytes, &step,
+                  &lumaOffset, &lumaScale, &target};
+  const unsigned bx = 16, by = 16;
+  const CUresult rc = stage.cu.launchKernel(
+      sceneMeasure, unsigned((cols + bx - 1) / bx), unsigned((rows + by - 1) / by), 1, bx, by, 1, 0,
+      stage.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(scene_measure): ") + stage.cu.err(rc);
+    return false;
+  }
+  VfgGpuMeasure host{};
+  CUDA_MEMCPY2D cp{};
+  cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+  cp.srcDevice = stage.measure;
+  cp.srcPitch = sizeof(VfgGpuMeasure);
+  cp.dstMemoryType = CU_MEMORYTYPE_HOST;
+  cp.dstHost = &host;
+  cp.dstPitch = sizeof(VfgGpuMeasure);
+  cp.WidthInBytes = sizeof(VfgGpuMeasure);
+  cp.Height = 1;
+  if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
+    error = "cuMemcpy2DAsync(measure) failed";
+    return false;
+  }
+  if (!sync(stage, error)) return false;
+
+  // Same arithmetic as fg::measureScene: the kernel produced the pieces, the host decides with them.
+  out.blockMax = host.blockMax;
+  const int sampleCount = (cols - 1) * (rows - 1);
+  double totalA = 0.0, totalB = 0.0;
+  for (int i = 0; i < kBins; ++i) {
+    totalA += host.histA[i];
+    totalB += host.histB[i];
+  }
+  if (host.coverA < kMinCoverage * sampleCount || host.coverB < kMinCoverage * sampleCount) return true;
+  if (totalA <= 1e-8 || totalB <= 1e-8) return true;
+  double distance = 0.0;
+  for (int i = 0; i < kBins; ++i)
+    distance += std::fabs(host.histA[i] / totalA - host.histB[i] / totalB);
+  out.hog = 0.5 * distance;
   return true;
 }
 

@@ -280,6 +280,12 @@ struct Config {
   // fg_create when the device path will run; the CPU path keeps the float default. A process runs
   // one feature, so a second filter that asks for the other colour model is rejected at acquire.
   bool rgb10Backbuffer = false;
+  // GPU-resident path: the clip's frames live on this core's Vulkan device. vsVulkanUuid is that
+  // device's deviceUUID (VSVulkanCoreInfo). Engines that create their own Vulkan device (lsfg) pick
+  // the matching physical device from it; CUDA-only engines ignore both. Set by fg_create when the
+  // GPU-resident path is chosen.
+  bool vsVulkan = false;
+  uint8_t vsVulkanUuid[16] = {};
 };
 
 // True when SR must hand its result to the engine without a CPU round trip: FG output at the source

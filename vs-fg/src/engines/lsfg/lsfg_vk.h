@@ -12,7 +12,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include <vulkan/vulkan.h>
+#include <vulkan/vulkan_win32.h>
 
 #include <cstdint>
 #include <string>
@@ -28,7 +32,9 @@ constexpr uint32_t kResourceMipmaps = 2147488584u;
 bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<uint32_t>& spirv,
                         std::string& error);
 
-// Vulkan context created by the plugin itself (compute queue only, no extensions).
+// Vulkan context created by the plugin itself (compute queue). In GPU-resident mode it follows the
+// VapourSynth core's Vulkan device by UUID and enables Win32 external-memory export so the CUDA
+// stage can share the pipeline's upload/readback buffers with this device.
 struct VkDeviceCtx {
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -37,10 +43,15 @@ struct VkDeviceCtx {
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t family = 0;
+  bool exportable = false;
+  PFN_vkGetMemoryWin32HandleKHR getMemoryWin32Handle = nullptr;
 
   // halfPrecision enables Vulkan 1.2 shaderFloat16 (the lsfg_fp16 half-precision shader set); the
   // device is rejected with a clear error when it is requested but unsupported.
-  bool init(int adapterIndex, bool adapterAuto, bool halfPrecision, std::string& error);
+  // matchUuid, when non-null, is the 16-byte deviceUUID of the VapourSynth core's Vulkan device: the
+  // physical device is chosen by it and the Win32 external-memory extension is enabled.
+  bool init(int adapterIndex, bool adapterAuto, bool halfPrecision, const uint8_t* matchUuid,
+            bool exportMemory, std::string& error);
   void destroy();
 
   uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags want) const;
@@ -48,6 +59,11 @@ struct VkDeviceCtx {
                    VkImage& image, VkDeviceMemory& memory, std::string& error) const;
   bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
                     VkBuffer& buffer, VkDeviceMemory& memory, std::string& error) const;
+  // Device-local buffer backed by a dedicated exportable allocation (VK_KHR_external_memory_win32).
+  bool createExportableBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buffer,
+                              VkDeviceMemory& memory, std::string& error) const;
+  // Returns a new Win32 NT handle for an exportable allocation; the caller closes it.
+  bool exportMemoryHandle(VkDeviceMemory memory, uint64_t& handle, std::string& error) const;
   VkImageView createView(VkImage image, VkFormat format, uint32_t layers) const;
 };
 

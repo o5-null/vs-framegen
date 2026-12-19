@@ -17,6 +17,7 @@
 | `vdlssg`（第二次链接） | 同上 | 非常驻的 VS 纯滤镜形态 | 否 |
 | `vxessfg` | `FG_PLUGIN_VXESSFG` | XeSS-FG 插帧 | 是/否各一次 |
 | `vvfg` | `FG_PLUGIN_VVFG` | 自有 VFG 引擎（Vulkan/CUDA 转换 + 自有插帧） | 是/否各一次 |
+| `vlsfg` | `FG_PLUGIN_VLSFG` | Lossless Scaling LSFG 3.1（Vulkan compute 管线） | 是/否各一次 |
 | `vfsr4` | `FG_PLUGIN_VFSR4` | FSR4 超分（Vulkan） | 否 |
 | `vanr` | `FG_PLUGIN_VANR` | ANR 插帧（D3D12 路径，NVOF 光流） | 否 |
 | `vanrvk` | `FG_PLUGIN_VANRVK` | ANR 插帧（Vulkan 路径） | 否 |
@@ -176,7 +177,7 @@ D3D12 纹理进 CUDA 是**借用**，不是拷贝：
 |---|---|
 | 宿主边界 | `fg_create.cpp` `fg_filter.cpp` `fg_props.cpp` `fg_io.cpp` `frame_gen.cpp` `bridge.cpp` `bridge_pipeline.cpp` `dispatch.cpp` `vfg_bridge_gpu.cpp`（bridge 自带 D3D11/CUDA 互操作与场景测量，因私有 `Gpu`/`CuApi` 强耦合暂不拆分） |
 | 会话 | `vfg_session.cpp`（+ `vfg_plugin_pin.cpp` `vfg_row_pack.cpp`）`anr_session.cpp` `anr_vk_session.cpp`（+ `vk_device.cpp`）`ngx_session.cpp` `ngx_engine.cpp` `ngx_math.cpp` `ngx_color_io.cpp` `ngx_generate.cpp`（+ `ngx_sr_bridge.cpp` `ngx_resident.cpp`）`sr_session.cpp` `sr_ini.cpp` `fsr4_session.cpp` |
-| GPU 阶段 | `d3d12_ctx.cpp` `d3d12_ctx_yuv.cpp` `d3d12_ctx_sr.cpp` `d3d12_ctx_shared.cpp` `d3d12_ctx_resident.cpp` `d3d12_shaders.cpp` `vfg_gpu.cpp` `dlssg_gpu.cpp` `vsgpu_cu.cpp` `fsr4_gpu.cpp` `fsr4_vk.cpp` `fsr4_vk_device.cpp` `vector_field.cpp` `nvof_motion.cpp` |
+| GPU 阶段 | `d3d12_ctx.cpp` `d3d12_ctx_yuv.cpp` `d3d12_ctx_sr.cpp` `d3d12_ctx_shared.cpp` `d3d12_ctx_resident.cpp` `d3d12_shaders.cpp` `gpu_stage.cpp` `gpu_filter.cpp` `vfg_gpu.cpp` `vfg_gpu_filter.cpp` `dlssg_gpu.cpp` `dlssg_gpu_filter.cpp` `lsfg_gpu.cpp` `lsfg_gpu_filter.cpp` `vsgpu_cu.cpp` `fsr4_gpu.cpp` `fsr4_vk.cpp` `fsr4_vk_device.cpp` `vector_field.cpp` `nvof_motion.cpp` |
 | 运行时资源 | `ngx_lease.cpp` `dispatch.cpp` |
 | 基础 | `fg_types.h` `yuv.h` `color_pack.h` `mat4.h` `row_pool.h` `transfer.h` `fg_log.h` `fg_debug_log.h` `vtrace.h` |
 | 私有接口头 | `d3d12_internal.h` `d3d12_shaders.h` `ngx_internal.h` `ngx_session_impl.h` `vfg_internal.h` `anr_vk_internal.h` `bridge_internal.h` `*_impl.h` |

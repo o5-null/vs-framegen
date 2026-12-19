@@ -40,6 +40,9 @@ struct Options {
   bool halfPrecision = false;
   uint32_t colorSpace = 0;
   uint32_t transferFunction = 0;
+  // GPU-resident mode: the upload and readback buffers are device-local exportable allocations
+  // shared with CUDA (no host mappings); the CUDA stage converts frames into and out of them.
+  bool exportBuffers = false;
 };
 
 class Pipeline {
@@ -56,6 +59,12 @@ class Pipeline {
   uint8_t* uploadPrev();
   uint8_t* uploadCur();
   const uint8_t* readback() const;
+
+  // GPU-resident mode: the upload and readback buffers are exportable allocations instead of host
+  // mappings. exportBufferHandles returns new Win32 NT handles the caller closes.
+  bool exportBuffers() const { return opts_.exportBuffers; }
+  VkDeviceSize frameBytes() const { return frameBytes_; }
+  bool exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHandle, std::string& error);
 
   // Uploads the two packed source frames and runs the pre-pass (iteration = source index).
   bool runPrePass(uint32_t iteration, std::string& error);

@@ -122,6 +122,7 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
   ResolvedOptions r;
   r.dllPath = config.lsfgDllGiven ? config.lsfgDll : wideFromEnv("VFG_LSFG_DLL");
   if (r.dllPath.empty()) r.dllPath = config.proxyDir + L"\\lsfg-vk.dll";
+  r.pipe.exportBuffers = config.vsVulkan;
   const float flow = config.lsfgFlowGiven ? config.lsfgFlow : envFloat("VFG_LSFG_FLOW", 1.0f);
   // lsfg-vk validates flow_scale into 0.25..1.0; the script parameter is range-checked already,
   // environment values are clamped the same way here.
@@ -141,11 +142,29 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
     r.pipe.transferFunction = uint32_t(tf >= 0 ? tf : 0);
   }
   char key[512];
-  _snprintf_s(key, sizeof(key), _TRUNCATE, "flow=%.4f;perf=%d;fp16=%d;cs=%u;tf=%u;",
+  _snprintf_s(key, sizeof(key), _TRUNCATE, "flow=%.4f;perf=%d;fp16=%d;cs=%u;tf=%u;gpu=%d;",
               r.pipe.flow, int(r.pipe.performance), int(r.pipe.halfPrecision), r.pipe.colorSpace,
-              r.pipe.transferFunction);
+              r.pipe.transferFunction, int(config.vsVulkan));
   r.key = wideToUtf8(r.dllPath) + "|" + key;
   return r;
+}
+
+// What a filter must agree on to share the running session (besides the frame size): the adapter
+// choice, or in GPU-resident mode the Vulkan device UUID of the core.
+std::string adapterKeyOf(const fg::Config& config) {
+  if (config.vsVulkan) {
+    char hex[40];
+    _snprintf_s(hex, sizeof(hex), _TRUNCATE,
+                "vs:%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+                config.vsVulkanUuid[0], config.vsVulkanUuid[1], config.vsVulkanUuid[2],
+                config.vsVulkanUuid[3], config.vsVulkanUuid[4], config.vsVulkanUuid[5],
+                config.vsVulkanUuid[6], config.vsVulkanUuid[7], config.vsVulkanUuid[8],
+                config.vsVulkanUuid[9], config.vsVulkanUuid[10], config.vsVulkanUuid[11],
+                config.vsVulkanUuid[12], config.vsVulkanUuid[13], config.vsVulkanUuid[14],
+                config.vsVulkanUuid[15]);
+    return hex;
+  }
+  return config.adapterAuto ? "auto" : "#" + std::to_string(config.adapterIndex + 1);
 }
 
 inline uint8_t clampByte(float v) {
@@ -263,16 +282,21 @@ struct LsfgSession::Impl {
   bool pairValid = false;
   uint64_t pairStream = 0;
   int64_t pairIndex = -1;
+  int64_t pairB = -1;
   uint32_t pairCount = 0;
   fg::ColorFormat pairFormat;
 
   // What a filter must agree on to share this session (besides the frame size).
   std::string adapterKey;
+  bool gpuMode = false;
+  uint8_t uuid[16] = {};
 
   bool init(const fg::Config& config, std::string& error) {
     width = config.width;
     height = config.height;
-    adapterKey = config.adapterAuto ? "auto" : "#" + std::to_string(config.adapterIndex + 1);
+    adapterKey = adapterKeyOf(config);
+    gpuMode = config.vsVulkan;
+    if (gpuMode) std::memcpy(uuid, config.vsVulkanUuid, sizeof uuid);
     if (width < 64 || height < 64) {
       error = "frame size " + std::to_string(width) + "x" + std::to_string(height) +
               " is below the 64x64 minimum of the LSFG engine";
@@ -288,7 +312,8 @@ struct LsfgSession::Impl {
     }
 
     const double t0 = nowMs();
-    if (!ctx.init(config.adapterIndex, config.adapterAuto, options.pipe.halfPrecision, error))
+    if (!ctx.init(config.adapterIndex, config.adapterAuto, options.pipe.halfPrecision,
+                  gpuMode ? uuid : nullptr, gpuMode, error))
       return false;
     if (!pipeline.init(&ctx, options.dllPath, width, height, options.pipe, error)) {
       ctx.destroy();
@@ -298,10 +323,10 @@ struct LsfgSession::Impl {
     if (config.log) {
       FGLOG_I("vlsfg",
               "session: gpu=%s size=%ux%u flow=%.2f perf=%d fp16=%d color=%u transfer=%u "
-              "shaders=26 init_ms=%.1f",
+              "shaders=26 resident=%d init_ms=%.1f",
               ctx.props.deviceName, width, height, options.pipe.flow, int(options.pipe.performance),
               int(options.pipe.halfPrecision), options.pipe.colorSpace,
-              options.pipe.transferFunction, nowMs() - t0);
+              options.pipe.transferFunction, int(gpuMode), nowMs() - t0);
     }
     return true;
   }
@@ -334,6 +359,30 @@ LsfgSession::~LsfgSession() {
 
 uint32_t LsfgSession::width() const { return impl_->width; }
 uint32_t LsfgSession::height() const { return impl_->height; }
+bool LsfgSession::gpuResident() const { return impl_->gpuMode; }
+const uint8_t* LsfgSession::deviceUuid() const { return impl_->uuid; }
+
+bool LsfgSession::exportGpuBuffers(GpuBufferHandles& out, std::string& error) {
+  out = GpuBufferHandles{};
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.ready) {
+    error = "lsfg session is not initialised";
+    return false;
+  }
+  if (!s.options.pipe.exportBuffers) {
+    error = "the lsfg session was not created in GPU-resident mode";
+    return false;
+  }
+  uint64_t up = 0, rb = 0;
+  if (!s.pipeline.exportBufferHandles(up, rb, error)) return false;
+  out.upload = up;
+  out.readback = rb;
+  out.frameBytes = s.pipeline.frameBytes();
+  out.uploadBytes = out.frameBytes * 2;
+  out.readbackBytes = out.frameBytes;
+  return true;
+}
 
 uint64_t LsfgSession::newStream() {
   std::lock_guard<std::mutex> guard(impl_->lock);
@@ -348,8 +397,8 @@ LsfgSession* LsfgSession::acquire(const fg::Config& config, std::string& error) 
   if (g_session) {
     Impl* old = g_session->impl_;
     const bool same = old->width == config.width && old->height == config.height &&
-                      old->adapterKey == (config.adapterAuto ? "auto" : "#" + std::to_string(config.adapterIndex + 1)) &&
-                      old->options.key == wanted.key && old->ready;
+                      old->adapterKey == adapterKeyOf(config) && old->options.key == wanted.key &&
+                      old->ready;
     if (same) {
       ++g_refs;
       return g_session;
@@ -397,9 +446,14 @@ bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
     error = "lsfg session is not initialised";
     return false;
   }
-  // multiFrameCount = 1 is the midpoint, 2 gives thirds, 3 quarters, and so on (up to 8x output).
+  if (s.options.pipe.exportBuffers) {
+    error = "the lsfg session is GPU-resident; use generateDevice";
+    return false;
+  }
+  // multiFrameCount = 1 is the midpoint, 2 gives thirds, 3 quarters, ...: a cadence group asks for
+  // run_k * multi - 1 in-betweens (up to 17).
   if (multiFrameCount < 1 || multiFrameIndex < 1 || multiFrameIndex > multiFrameCount ||
-      multiFrameCount > 7) {
+      multiFrameCount > 17) {
     error = "frame index " + std::to_string(multiFrameIndex) + "/" + std::to_string(multiFrameCount) +
             " is out of range";
     return false;
@@ -407,7 +461,7 @@ bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
   const float t = float(multiFrameIndex) / float(multiFrameCount + 1);
   const double tStart = nowMs();
 
-  double uploadMs = 0.0, pairMs = 0.0, mainMs = 0.0, readMs = 0.0, unpackMs = 0.0;
+  double uploadMs = 0.0, pairMs = 0.0, mainMs = 0.0, readbackMs = 0.0, unpackMs = 0.0;
   const bool needPair = !s.pairValid || s.pairStream != streamId || s.pairIndex != pairIndex ||
                         s.pairCount != multiFrameCount || !s.pairFormat.matches(format);
   if (needPair) {
@@ -440,6 +494,7 @@ bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
     s.pairValid = true;
     s.pairStream = streamId;
     s.pairIndex = pairIndex;
+    s.pairB = -1;  // the CPU path overwrote the upload buffer, so the next device pair is new
     s.pairCount = multiFrameCount;
     s.pairFormat = format;
   }
@@ -461,6 +516,76 @@ bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
   result.valid = true;
   result.uploadMs = uploadMs;
   result.readbackMs = mainMs + unpackMs;
+  result.evaluateMs = pairMs + mainMs;
+  result.gpuMs = pairMs + mainMs;  // submitAndWait() inside the pipeline waits for the GPU
+  result.wallMs = nowMs() - tStart;
+  return true;
+}
+
+bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t pairB,
+                                 uint32_t multiFrameCount, uint32_t multiFrameIndex,
+                                 const fg::ColorFormat& format, fg::GenerateResult& result,
+                                 std::string& error) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.ready) {
+    error = "lsfg session is not initialised";
+    return false;
+  }
+  if (!s.options.pipe.exportBuffers) {
+    error = "the lsfg session was not created in GPU-resident mode";
+    return false;
+  }
+  if (multiFrameCount < 1 || multiFrameIndex < 1 || multiFrameIndex > multiFrameCount ||
+      multiFrameCount > 17) {
+    error = "frame index " + std::to_string(multiFrameIndex) + "/" + std::to_string(multiFrameCount) +
+            " is out of range";
+    return false;
+  }
+  const float t = float(multiFrameIndex) / float(multiFrameCount + 1);
+  const double tStart = nowMs();
+
+  double pairMs = 0.0, mainMs = 0.0;
+  const bool needPair = !s.pairValid || s.pairStream != streamId || s.pairIndex != pairIndex ||
+                        s.pairB != pairB || s.pairCount != multiFrameCount ||
+                        !s.pairFormat.matches(format);
+  if (needPair) {
+    const double p0 = nowMs();
+    std::string pipeError;
+    if (s.iteration == 0) {
+      if (!s.pipeline.runPrePass(2, pipeError) || !s.pipeline.runPrePass(1, pipeError)) {
+        s.pairValid = false;
+        error = "LSFG pre-pass (priming) failed: " + pipeError;
+        return false;
+      }
+    }
+    if (!s.pipeline.runPrePass(s.iteration, pipeError)) {
+      s.pairValid = false;
+      error = "LSFG pre-pass failed: " + pipeError;
+      return false;
+    }
+    pairMs = nowMs() - p0;
+    ++s.iteration;
+    s.pairValid = true;
+    s.pairStream = streamId;
+    s.pairIndex = pairIndex;
+    s.pairB = pairB;
+    s.pairCount = multiFrameCount;
+    s.pairFormat = format;
+  }
+
+  const double m0 = nowMs();
+  std::string pipeError;
+  if (!s.pipeline.runMain(t, pipeError)) {
+    error = "LSFG main pass failed: " + pipeError;
+    return false;
+  }
+  mainMs = nowMs() - m0;
+
+  FGLOG_D("vlsfg", "gpu timing: pre=%.2f main=%.2f", pairMs, mainMs);
+  result.valid = true;
+  result.uploadMs = 0.0;
+  result.readbackMs = mainMs;
   result.evaluateMs = pairMs + mainMs;
   result.gpuMs = pairMs + mainMs;  // submitAndWait() inside the pipeline waits for the GPU
   result.wallMs = nowMs() - tStart;

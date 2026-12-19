@@ -178,19 +178,23 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   PairDecision decision;
   const bool holdOnly = format.dolbyVision || cutEnd;
   // With a cadence stage the cut flags are the only host-side decision left; the built-in
-  // duplicate/cut measurement only runs when the properties are absent.
-  // 2026-12-11：这里原来走 GPU 侧 measurePair（回读一个小结构体），3 秒内必报
-  // cuMemcpy2DAsync(measure) failed。测量本身只读两帧亮度平面的稀疏网格，直接复用
-  // 引擎里那把已经在用的主机侧度量（fg::measureScene），不再经 CUDA 映射。
+  // duplicate/cut measurement only runs when the properties are absent. On the GPU path it runs on
+  // the device (gpu::measurePair): the host cannot read GPU frame planes.
   const bool needsMeasure =
       !holdOnly && !haveCadence && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
-  fg::SceneMeasure hostMeasure;
+  fg::SceneMeasure measure;
   if (needsMeasure) {
-    hostMeasure = fg::measureScene(stage->vsapi, a, b, stage->width, stage->height, format);
+    if (!fg::gpu::measurePair(*stage, stage->kernels.sceneMeasure, ia, ib, format, measure,
+                              error)) {
+      releaseImports();
+      fg::releasePair(vsapi, pair);
+      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+      return nullptr;
+    }
   }
   if (!holdOnly && !haveCadence) {
     decision = fg::decidePairFromMeasure(vsapi, data, a, b, stage->width, stage->height,
-                                         needsMeasure ? &hostMeasure : nullptr, core);
+                                         needsMeasure ? &measure : nullptr, core);
   }
   if (cutEnd) decision.sceneCut = true;
 

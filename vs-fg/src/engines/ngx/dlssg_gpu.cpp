@@ -33,11 +33,6 @@ namespace gpu {
 
 namespace {
 
-constexpr int kStep = 4;       // source pixels between two samples, like fg::measureScene
-constexpr int kBins = 9;
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kMinMag = 0.02;
-constexpr double kMinCoverage = 0.05;
 
 int subShift(int subsample) { return subsample >= 2 ? 1 : 0; }
 
@@ -380,66 +375,7 @@ bool importField(Stage& stage, const VSFrame* frame, ImportedFrame& out, std::st
 
 bool measurePair(Stage& stage, const ImportedFrame& a, const ImportedFrame& b,
                  const fg::ColorFormat& format, fg::SceneMeasure& out, std::string& error) {
-  out = fg::SceneMeasure{};
-  if (!bindContext(stage, error)) return false;
-  int width = stage.width, height = stage.height;
-  const int cols = (width + kStep - 1) / kStep;
-  const int rows = (height + kStep - 1) / kStep;
-  if (cols < 3 || rows < 3) return true;  // too small for a direction histogram, like the CPU path
-
-  const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
-  if (stage.cu.memsetD8Async(stage.measure, 0, sizeof(VfgGpuMeasure), stage.stream) !=
-      CUDA_SUCCESS) {
-    error = "cuMemsetD8Async(measure) failed";
-    return false;
-  }
-  const unsigned char* ya = reinterpret_cast<const unsigned char*>(a.plane[0].base);
-  const unsigned char* yb = reinterpret_cast<const unsigned char*>(b.plane[0].base);
-  int yaPitch = a.plane[0].pitch, ybPitch = b.plane[0].pitch;
-  int step = kStep, bytes = format.bytesPerSample();
-  float lumaOffset = quant.lumaOffset, lumaScale = quant.lumaScale;
-  VfgGpuMeasure* target = reinterpret_cast<VfgGpuMeasure*>(stage.measure);
-  void* args[] = {&ya, &yaPitch, &yb, &ybPitch, &width, &height, &bytes, &step,
-                  &lumaOffset, &lumaScale, &target};
-  const unsigned bx = 16, by = 16;
-  const CUresult rc = stage.cu.launchKernel(
-      stage.sceneMeasure, unsigned((cols + bx - 1) / bx), unsigned((rows + by - 1) / by), 1, bx,
-      by, 1, 0, stage.stream, args, nullptr);
-  if (rc != CUDA_SUCCESS) {
-    error = "cuLaunchKernel(scene_measure): " + cudaError(stage.cu, rc);
-    return false;
-  }
-  VfgGpuMeasure host{};
-  CUDA_MEMCPY2D cp{};
-  cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-  cp.srcDevice = stage.measure;
-  cp.srcPitch = sizeof(VfgGpuMeasure);
-  cp.dstMemoryType = CU_MEMORYTYPE_HOST;
-  cp.dstHost = &host;
-  cp.dstPitch = sizeof(VfgGpuMeasure);
-  cp.WidthInBytes = sizeof(VfgGpuMeasure);
-  cp.Height = 1;
-  if (stage.cu.memcpy2DAsync(&cp, stage.stream) != CUDA_SUCCESS) {
-    error = "cuMemcpy2DAsync(measure) failed";
-    return false;
-  }
-  if (!sync(stage, error)) return false;
-
-  // Same arithmetic as fg::measureScene: the kernel produced the pieces, the host decides with them.
-  out.blockMax = host.blockMax;
-  const int sampleCount = (cols - 1) * (rows - 1);
-  double totalA = 0.0, totalB = 0.0;
-  for (int i = 0; i < kBins; ++i) {
-    totalA += host.histA[i];
-    totalB += host.histB[i];
-  }
-  if (host.coverA < kMinCoverage * sampleCount || host.coverB < kMinCoverage * sampleCount) return true;
-  if (totalA <= 1e-8 || totalB <= 1e-8) return true;
-  double distance = 0.0;
-  for (int i = 0; i < kBins; ++i)
-    distance += std::fabs(host.histA[i] / totalA - host.histB[i] / totalB);
-  out.hog = 0.5 * distance;
-  return true;
+  return fg::gpu::measurePair(stage, stage.sceneMeasure, a, b, format, out, error);
 }
 
 bool toColorBuffer(Stage& stage, const ImportedFrame& frame, int slot, const fg::ColorFormat& format,

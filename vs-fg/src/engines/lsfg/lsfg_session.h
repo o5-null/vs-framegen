@@ -12,6 +12,16 @@
 
 namespace lsfg {
 
+// The session's shared RGBA8 buffers, exported as Win32 handles for the CUDA stage to import.
+// upload holds cur at offset 0 and prev at frameBytes; readback holds the generated frame.
+struct GpuBufferHandles {
+  uint64_t upload = 0;
+  uint64_t readback = 0;
+  uint64_t uploadBytes = 0;
+  uint64_t readbackBytes = 0;
+  uint64_t frameBytes = 0;
+};
+
 class LsfgSession {
  public:
   // One session per process (frame size, package directory and adapter are fixed for its lifetime);
@@ -25,11 +35,24 @@ class LsfgSession {
   uint32_t width() const;
   uint32_t height() const;
 
+  // GPU-resident mode (config.vsVulkan): the session runs on the core's Vulkan device and exports
+  // its upload/readback buffers to CUDA instead of mapping them on the host.
+  bool gpuResident() const;
+  const uint8_t* deviceUuid() const;
+  bool exportGpuBuffers(GpuBufferHandles& out, std::string& error);
+
   // Interpolates one in-between frame at phase multiFrameIndex / (multiFrameCount + 1).
   bool generate(const fg::PlaneView& prev, const fg::PlaneView& cur, const fg::PlaneView* prevMv,
                 const fg::PlaneView* curMv, uint64_t streamId, int64_t pairIndex,
                 uint32_t multiFrameCount, uint32_t multiFrameIndex, const fg::ColorFormat& format,
                 const fg::PlaneSink& out, fg::GenerateResult& result, std::string& error);
+
+  // GPU-resident variant: the caller has already converted the pair into the exported upload
+  // buffer (and synchronised its CUDA stream). Runs the passes and leaves the generated RGBA8 frame
+  // in the exported readback buffer; the caller converts it into the output frame.
+  bool generateDevice(uint64_t streamId, int64_t pairIndex, int64_t pairB, uint32_t multiFrameCount,
+                      uint32_t multiFrameIndex, const fg::ColorFormat& format,
+                      fg::GenerateResult& result, std::string& error);
 
  private:
   struct Impl;

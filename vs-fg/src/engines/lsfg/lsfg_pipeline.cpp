@@ -360,36 +360,48 @@ bool Pipeline::createResources(std::string& error) {
                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                         uboBuf_, uboMem_, error))
     return false;
-  if (!c_->createBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        uploadBuf_, uploadMem_, error))
-    return false;
-  // Readback is consumed by the CPU as fast as possible: a write-combined (uncached) staging
-  // mapping costs ~1 s per 1080p frame, so prefer a cached host type and fall back if absent.
-  if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        readbackBuf_, readbackMem_, error) &&
-      !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        readbackBuf_, readbackMem_, error))
-    return false;
+  if (opts_.exportBuffers) {
+    // GPU-resident mode: CUDA imports these allocations and writes/reads them; no host mapping.
+    if (!c_->createExportableBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, uploadBuf_,
+                                    uploadMem_, error))
+      return false;
+    if (!c_->createExportableBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readbackBuf_,
+                                    readbackMem_, error))
+      return false;
+  } else {
+    if (!c_->createBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          uploadBuf_, uploadMem_, error))
+      return false;
+    // Readback is consumed by the CPU as fast as possible: a write-combined (uncached) staging
+    // mapping costs ~1 s per 1080p frame, so prefer a cached host type and fall back if absent.
+    if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          readbackBuf_, readbackMem_, error) &&
+        !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          readbackBuf_, readbackMem_, error))
+      return false;
+  }
   void* ptr = nullptr;
   if (vkMapMemory(c_->device, uboMem_, 0, sizeof(UniformBuffer), 0, &ptr) != VK_SUCCESS) {
     error = "map UBO failed";
     return false;
   }
   ubo_ = static_cast<UniformBuffer*>(ptr);
-  if (vkMapMemory(c_->device, uploadMem_, 0, frameBytes_ * 2, 0, &ptr) != VK_SUCCESS) {
-    error = "map upload buffer failed";
-    return false;
+  if (!opts_.exportBuffers) {
+    if (vkMapMemory(c_->device, uploadMem_, 0, frameBytes_ * 2, 0, &ptr) != VK_SUCCESS) {
+      error = "map upload buffer failed";
+      return false;
+    }
+    upload_ = static_cast<uint8_t*>(ptr);
+    if (vkMapMemory(c_->device, readbackMem_, 0, frameBytes_, 0, &ptr) != VK_SUCCESS) {
+      error = "map readback buffer failed";
+      return false;
+    }
+    readback_ = static_cast<uint8_t*>(ptr);
   }
-  upload_ = static_cast<uint8_t*>(ptr);
-  if (vkMapMemory(c_->device, readbackMem_, 0, frameBytes_, 0, &ptr) != VK_SUCCESS) {
-    error = "map readback buffer failed";
-    return false;
-  }
-  readback_ = static_cast<uint8_t*>(ptr);
   return true;
 }
 
@@ -601,9 +613,26 @@ bool Pipeline::transitionAll(std::string& error) {
   return submitAndWait(cmdPre_, error);
 }
 
-uint8_t* Pipeline::uploadPrev() { return upload_ + frameBytes_; }
+uint8_t* Pipeline::uploadPrev() { return upload_ ? upload_ + frameBytes_ : nullptr; }
 uint8_t* Pipeline::uploadCur() { return upload_; }
 const uint8_t* Pipeline::readback() const { return readback_; }
+
+bool Pipeline::exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHandle,
+                                   std::string& error) {
+  uploadHandle = 0;
+  readbackHandle = 0;
+  if (!opts_.exportBuffers) {
+    error = "the LSFG pipeline was not created in GPU-resident mode";
+    return false;
+  }
+  if (!c_->exportMemoryHandle(uploadMem_, uploadHandle, error)) return false;
+  if (!c_->exportMemoryHandle(readbackMem_, readbackHandle, error)) {
+    CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(uploadHandle)));
+    uploadHandle = 0;
+    return false;
+  }
+  return true;
+}
 
 void Pipeline::writeUbo(uint32_t iteration, float timestamp) {
   ubo_->timestamp = timestamp;
@@ -774,8 +803,10 @@ bool Pipeline::runMain(float timestamp, std::string& error) {
   vkEndCommandBuffer(cmdMain_);
   if (!submitAndWait(cmdMain_, error)) return false;
 
-  range.memory = readbackMem_;
-  vkInvalidateMappedMemoryRanges(c_->device, 1, &range);
+  if (readback_) {
+    range.memory = readbackMem_;
+    vkInvalidateMappedMemoryRanges(c_->device, 1, &range);
+  }
   return true;
 }
 

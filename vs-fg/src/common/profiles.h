@@ -124,7 +124,8 @@
 
 // Lossless Scaling's LSFG 3.1 engine: the SPIR-V shaders are read out of the official lsfg-vk.dll
 // (the Vulkan addon in the Lossless Scaling folder) and run on a Vulkan compute device the plugin
-// creates itself. Output is a plain CPU VapourSynth frame, so no VS Vulkan API is involved.
+// creates itself. The CPU path transfers frames through host-mapped buffers; with the GPU-resident
+// build the session runs on the core's Vulkan device and shares its buffers with CUDA.
 #define FG_NS "vlsfg"
 #define FG_DESC "Lossless Scaling (LSFG 3.1) frame interpolation"
 #define FG_ENGINE fg::Engine::Lsfg
@@ -133,6 +134,10 @@
 #define FG_SESSION_CLASS LsfgSession
 // A staged package holds lsfg-vk.dll here; proxy_dir= may instead point at the Steam install folder.
 #define FG_PROXY_DIR L"lsfg"
+#define FG_RESIDENT 1
+#define FG_RESIDENT_NS lsfg::gpu
+#define FG_RESIDENT_HEADER "engines/lsfg/lsfg_gpu.h"
+#define FG_RESIDENT_STAGE_HEADER "engines/lsfg/lsfg_gpu_stage.h"
 
 #else
 #error "select a plugin profile: FG_PLUGIN_VDLSSG, FG_PLUGIN_VXESSFG, FG_PLUGIN_VVFG, FG_PLUGIN_VFSR4, FG_PLUGIN_VANR, FG_PLUGIN_VANRVK, FG_PLUGIN_VFLYHIGH or FG_PLUGIN_VLSFG"

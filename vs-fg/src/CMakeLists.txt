@@ -99,6 +99,11 @@ set(FG_VFG_CORE
 
 set(FG_VFG_GPU gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp engines/vfg/vfg_gpu.cpp engines/vfg/vfg_gpu_filter.cpp)
 
+# vlsfg's CPU and GPU builds share the session/Vulkan pipeline; the GPU build adds the shared
+# GPU-resident stage and its own stage/filter halves (plus the shared vsgpu conversion kernels).
+set(FG_VLSFG_CORE
+  engines/lsfg/lsfg_session.cpp engines/lsfg/lsfg_vk.cpp engines/lsfg/lsfg_pipeline.cpp)
+
 # ---------------------------------------------------------------- plugin helper
 # fg_plugin(<name> <profile> <vs_include> SOURCES ... [DEFS ...] [INCS ...] [LIBDIRS ...])
 function(fg_plugin NAME PROFILE VS_INC)
@@ -185,7 +190,6 @@ if(FG_HAVE_RESIDENT)
     SOURCES ${FG_CORE} ${FG_VFG_CORE} ${FG_VFG_GPU}
     DEFS FG_RESIDENT_BUILD
     INCS "${CUDA_PATH}/include")
-  fg_cubin(vsgpu vsgpu_kernels.cubin engines/vfg/yuv_kernels.cu)
   add_dependencies(vvfg vsgpu_kernels)
 else()
   fg_plugin(vvfg FG_PLUGIN_VVFG "${VS_INCLUDE}"
@@ -216,11 +220,23 @@ fg_plugin(vflyhigh FG_PLUGIN_VFLYHIGH "${VS_INCLUDE}"
   SOURCES ${FG_CORE} engines/flyhigh/flyhigh_session.cpp
   INCS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/flyhigh")
 
-fg_plugin(vlsfg FG_PLUGIN_VLSFG "${VS_INCLUDE}"
-  SOURCES ${FG_CORE}
-          engines/lsfg/lsfg_session.cpp engines/lsfg/lsfg_vk.cpp engines/lsfg/lsfg_pipeline.cpp
-  INCS "${VULKAN_SDK}/Include"
-  LIBDIRS "${VULKAN_SDK}/Lib")
+if(FG_HAVE_RESIDENT)
+  # The shared yuv <-> RGBA8 conversion cubin: vvfg and vlsfg both load it.
+  fg_cubin(vsgpu vsgpu_kernels.cubin engines/vfg/yuv_kernels.cu)
+  fg_plugin(vlsfg FG_PLUGIN_VLSFG "${VS_R82_INCLUDE}"
+    SOURCES ${FG_CORE} ${FG_VLSFG_CORE}
+            gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp
+            engines/lsfg/lsfg_gpu.cpp engines/lsfg/lsfg_gpu_filter.cpp
+    DEFS FG_RESIDENT_BUILD
+    INCS "${VULKAN_SDK}/Include" "${CUDA_PATH}/include"
+    LIBDIRS "${VULKAN_SDK}/Lib")
+  add_dependencies(vlsfg vsgpu_kernels)
+else()
+  fg_plugin(vlsfg FG_PLUGIN_VLSFG "${VS_INCLUDE}"
+    SOURCES ${FG_CORE} ${FG_VLSFG_CORE}
+    INCS "${VULKAN_SDK}/Include"
+    LIBDIRS "${VULKAN_SDK}/Lib")
+endif()
 
 # sront: DLSS super resolution session alone, for the SR repro (no frame generation).
 fg_plugin(sront FG_PLUGIN_VDLSSG "${VS_INCLUDE}"
