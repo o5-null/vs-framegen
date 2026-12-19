@@ -9,6 +9,7 @@ extern const char* kYuv420Shader;
 extern const char* kYuv420Shader8;
 extern const char* kResampleShader;
 extern const char* kYuvToRgbShader;
+extern const char* kYuvBufferToRgbShader;
 extern const char* kRgbToSharedShader;
 extern const char* kRgbToYuv420Shader;
 extern const char* kLumaShader;

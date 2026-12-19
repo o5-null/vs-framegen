@@ -146,10 +146,10 @@ def k7sfunc_src() -> Path | None:
 
 
 def sample_video() -> Path | None:
-    """默认测试片：``VFI_VIDEO`` → media\\sintel_trailer_1080p.mp4。"""
+    """默认测试片：``VFI_VIDEO`` → ``测试数据\\test.mp4``（1080p HEVC 25fps 270s，统一用 ``测试数据\\`）。"""
     raw = os.environ.get("VFI_VIDEO")
     cand = [Path(raw).expanduser()] if raw else []
-    cand.append(repo_root() / "media" / "sintel_trailer_1080p.mp4")
+    cand.append(data_dir() / "test.mp4")
     return next((p for p in cand if p.exists()), None)
 
 

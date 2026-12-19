@@ -19,6 +19,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cctype>
 #include <cstdio>
@@ -50,12 +51,16 @@ std::wstring wideFromUtf8(const char* text) {
 
 bool isProxyDir(const std::wstring& dir) {
   // One runtime file stands for each package: version.dll for dlss45/xessfg (the sm_86 proxy),
-  // nvVFXVideoFrameGeneration.dll for vfg, the bridge for fsr4, nr_fg.ini for the ANR pack.
+  // nvVFXVideoFrameGeneration.dll for vfg, the bridge for fsr4, nr_fg.ini for the ANR pack,
+  // flyhigh.dll (in the package root or its lib\ folder) for flyhigh, lsfg-vk.dll for lsfg.
   return GetFileAttributesW((dir + L"\\version.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
          GetFileAttributesW((dir + L"\\nvVFXVideoFrameGeneration.dll").c_str()) !=
              INVALID_FILE_ATTRIBUTES ||
          GetFileAttributesW((dir + L"\\smv_fsrfg_bridge.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
-         GetFileAttributesW((dir + L"\\nr_fg.ini").c_str()) != INVALID_FILE_ATTRIBUTES;
+         GetFileAttributesW((dir + L"\\nr_fg.ini").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\flyhigh.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\lib\\flyhigh.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((dir + L"\\lsfg-vk.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 // Where the engine's runtime package lives: proxy_dir when the script named one, otherwise the
@@ -192,6 +197,36 @@ bool readMode(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config
     return false;
   }
   config.mode = int(modeArg);
+  return true;
+}
+
+// lanes: number of VFG lanes on the CPU interpolation path (generate()/tween()). 1 is the default
+// single context/stream/effect the session has always been; a larger value asks for that many CUDA
+// contexts/effects to split a pair's in-betweens. Only vvfg carries that path, so naming it on
+// another engine is an error rather than a value that is silently ignored. The upper bound is
+// multi-1 (at most 7: each lane runs one in-between and there are at most 7), and each lane costs
+// its own CUDA context/effect (measured on the official VapourSynth CPU path: about +0.6 GB VRAM
+// per lane at 1080p, +1.5-1.9 GB at 4K, plus jitter when the lanes share the GPU).
+bool readLanes(const VSAPI* vsapi, const VSMap* in, Engine engine, int multi, Config& config,
+               std::string& error) {
+  int err = 0;
+  const int64_t lanesArg = vsapi->mapGetInt(in, "lanes", 0, &err);
+  if (err != 0) return true;
+  if (engine != Engine::Vfg) {
+    error = std::string("lanes only applies to vvfg (VFG), which can split its CPU interpolation "
+                        "path across several lanes; this plugin is ") + engineName(engine);
+    return false;
+  }
+  const int maxByMulti = multi > 1 ? multi - 1 : 1;  // parenthesised: windows.h defines min/max
+  const int engineMax = engineMaxMulti(Engine::Vfg) - 1;
+  const int maxLanes = engineMax < maxByMulti ? engineMax : maxByMulti;
+  if (lanesArg < 1 || lanesArg > maxLanes) {
+    error = "lanes must be between 1 (single lane, the default) and " + std::to_string(maxLanes) +
+            " (lanes <= multi-1, one CUDA context/effect per lane, roughly 0.6 GB VRAM per lane at "
+            "1080p and 1.5-1.9 GB at 4K), got " + std::to_string(lanesArg);
+    return false;
+  }
+  config.lanes = int(lanesArg);
   return true;
 }
 
@@ -455,6 +490,127 @@ bool readSharpness(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& c
   return true;
 }
 
+std::string lowerText(const char* text) {
+  std::string out(text ? text : "");
+  for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+// LSFG (vlsfg) knobs, mirroring lsfg-vk's global/profile configuration:
+//   lsfg_perf         -> performance_mode: the +24 shader set with fewer intermediate layers
+//   lsfg_fp16         -> allow_fp16: the +48 half-precision shader set (Vulkan 1.2 shaderFloat16)
+//   lsfg_flow         -> flow_scale, 0.25..1.0
+//   lsfg_color_space  -> color_space: srgb | hdr10 | scrgb | dcip3
+//   lsfg_transfer     -> transfer_function: srgb | linear | pq | hlg | scrgbnl | dcip3
+//   lsfg_dll          -> path to lsfg-vk.dll (otherwise <proxy_dir>\lsfg-vk.dll or VFG_LSFG_DLL)
+// Only vlsfg has these switches, so naming any of them on another engine is an error rather than a
+// silently ignored value. Unset values stay unresolved here: the session applies the VFG_LSFG_*
+// environment fallbacks and then the defaults.
+bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+                     std::string& error) {
+  // Presence has to be probed with each key's own type: mapGetData on an int key reports an error.
+  auto hasInt = [&](const char* key) {
+    int keyErr = 0;
+    vsapi->mapGetInt(in, key, 0, &keyErr);
+    return keyErr == 0;
+  };
+  auto hasFloat = [&](const char* key) {
+    int keyErr = 0;
+    vsapi->mapGetFloat(in, key, 0, &keyErr);
+    return keyErr == 0;
+  };
+  auto hasData = [&](const char* key) {
+    int keyErr = 0;
+    vsapi->mapGetData(in, key, 0, &keyErr);
+    return keyErr == 0;
+  };
+  const bool any = hasInt("lsfg_perf") || hasInt("lsfg_fp16") || hasFloat("lsfg_flow") ||
+                   hasData("lsfg_color_space") || hasData("lsfg_transfer") ||
+                   hasData("lsfg_dll");
+  if (!any) return true;
+  if (engine != Engine::Lsfg) {
+    error = std::string("lsfg_* options only apply to vlsfg (LSFG); this plugin is ") +
+            engineName(engine);
+    return false;
+  }
+
+  int err = 0;
+  int64_t value = vsapi->mapGetInt(in, "lsfg_perf", 0, &err);
+  if (err == 0) {
+    if (value != 0 && value != 1) {
+      error = "lsfg_perf must be 0 (quality shaders, default) or 1 (performance shaders), got " +
+              std::to_string(value);
+      return false;
+    }
+    config.lsfgPerf = value == 1;
+    config.lsfgPerfGiven = true;
+  }
+  err = 0;
+  value = vsapi->mapGetInt(in, "lsfg_fp16", 0, &err);
+  if (err == 0) {
+    if (value != 0 && value != 1) {
+      error = "lsfg_fp16 must be 0 (fp32 shaders, default) or 1 (half-precision shaders), got " +
+              std::to_string(value);
+      return false;
+    }
+    config.lsfgFp16 = value == 1;
+    config.lsfgFp16Given = true;
+  }
+  err = 0;
+  const double flow = vsapi->mapGetFloat(in, "lsfg_flow", 0, &err);
+  if (err == 0) {
+    if (!(flow >= 0.25 && flow <= 1.0)) {
+      error = "lsfg_flow must be between 0.25 and 1.0 (lsfg-vk flow_scale range), got " +
+              std::to_string(flow);
+      return false;
+    }
+    config.lsfgFlow = float(flow);
+    config.lsfgFlowGiven = true;
+  }
+  err = 0;
+  const char* cs = vsapi->mapGetData(in, "lsfg_color_space", 0, &err);
+  if (err == 0 && cs && *cs) {
+    const std::string text = lowerText(cs);
+    int index = -1;
+    if (text == "srgb") index = 0;
+    else if (text == "hdr10") index = 1;
+    else if (text == "scrgb") index = 2;
+    else if (text == "dcip3") index = 3;
+    if (index < 0) {
+      error = std::string("lsfg_color_space must be srgb, hdr10, scrgb or dcip3, got \"") + cs + "\"";
+      return false;
+    }
+    config.lsfgColorSpace = uint32_t(index);
+    config.lsfgColorSpaceGiven = true;
+  }
+  err = 0;
+  const char* tf = vsapi->mapGetData(in, "lsfg_transfer", 0, &err);
+  if (err == 0 && tf && *tf) {
+    const std::string text = lowerText(tf);
+    int index = -1;
+    if (text == "srgb") index = 0;
+    else if (text == "linear") index = 1;
+    else if (text == "pq") index = 2;
+    else if (text == "hlg") index = 3;
+    else if (text == "scrgbnl") index = 4;
+    else if (text == "dcip3") index = 5;
+    if (index < 0) {
+      error = std::string("lsfg_transfer must be srgb, linear, pq, hlg, scrgbnl or dcip3, got \"") +
+              tf + "\"";
+      return false;
+    }
+    config.lsfgTransfer = uint32_t(index);
+    config.lsfgTransferGiven = true;
+  }
+  err = 0;
+  const char* dll = vsapi->mapGetData(in, "lsfg_dll", 0, &err);
+  if (err == 0 && dll && *dll) {
+    config.lsfgDll = wideFromUtf8(dll);
+    config.lsfgDllGiven = !config.lsfgDll.empty();
+  }
+  return true;
+}
+
 // True when the caller named `sr` at all, with or without a target. An explicit sr is what asks for
 // the SR pass; DLAA is the case where it names no target, and then only sharpness does anything.
 bool srRequested(const VSAPI* vsapi, const VSMap* in) {
@@ -672,8 +828,10 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     std::string error;
     if (!readPreset(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
+        !readLanes(vsapi, in, engine, multi, config, error) ||
         !readSharpness(vsapi, in, engine, config, error) ||
         !readSrPreset(vsapi, in, engine, config, error) ||
+        !readLsfgOptions(vsapi, in, engine, config, error) ||
         !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -683,6 +841,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     }
   }
   data->camera = config.camera;
+  if (data->log) FGLOG_I(FG_NS, "lanes=%d", config.lanes);
   // resident: where the frames live. 0 = follow the clip (device if it is already on the GPU),
   // 1 = CPU path only, 2 = require the device path. Whether this plugin's engine has a bridge at all
   // is the profile's FG_RESIDENT; whether this build compiled it in is FG_RESIDENT_BUILD. An engine

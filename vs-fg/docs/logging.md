@@ -1,9 +1,9 @@
 # Logging: how to write a line in vs-fg
 
-The contract lives in the workspace `AGENT.md`, section **"Logging (global)"**. This file only
+The contract lives in `docs\logging.md` (the full "Logging (global)" spec; the root `AGENT.md` keeps only a summary). This file only
 maps that contract onto the plugin code: what to call, which sink, and what is still legacy.
 
-If this file and `AGENT.md` ever disagree, `AGENT.md` wins.
+If this file and `docs\logging.md` ever disagree, `docs\logging.md` wins.
 
 ## 1. Line shape
 
@@ -15,7 +15,7 @@ If this file and `AGENT.md` ever disagree, `AGENT.md` wins.
 
 - ASCII English only, no Chinese, no emoji, no colour, one trailing newline.
 - `tag` is one of the registered tags: `vdlssg`, `vdlssg sr`, `vvfg`, `vfsr4`, `vanr`, `vanrvk`,
-  `vsgpu`. A new component adds its tag to `AGENT.md` first.
+  `vflyhigh`, `vsgpu`. A new component adds its tag to `AGENT.md` first.
 - Severity is a keyword right after the tag: `error:` or `warn:`. Absence of a keyword means
   "not a failure" (info/debug).
 - Units are fixed: time `ms` with 2 decimals, memory `MiB`, resolution `1920x1080`, counts plain

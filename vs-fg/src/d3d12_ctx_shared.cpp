@@ -294,12 +294,7 @@ bool Gpu::copySharedInputToOutputs(void* in, const std::vector<void*>& outs,
 
 void Gpu::dropSharedResources() {
   // 先等在飞 pass 落地，避免在命令列表仍引用这些资源时释放它们。
-  if (fence_ && queue_) {
-    const uint64_t value = ++fenceValue_;
-    if (SUCCEEDED(queue_->Signal(fence_.Get(), value)) && fenceEvent_) {
-      WaitForSingleObject(fenceEvent_, 5000);
-    }
-  }
+  drain();
   shareInputCache_.clear();
   shareOutputCache_.clear();
   shareIn_[0].Reset();
@@ -317,10 +312,10 @@ void Gpu::dropSharedResources() {
 
 
 void Gpu::recordOutputProbe() {
-  if (!readback_ || !output_) return;
+  if (!readback_[activeSlot_] || !output_) return;
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
   D3D12_TEXTURE_COPY_LOCATION dst{};
-  dst.pResource = readback_.Get();
+  dst.pResource = readback_[activeSlot_].Get();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   dst.PlacedFootprint = colorFootprint_;
   D3D12_TEXTURE_COPY_LOCATION src{};
@@ -329,6 +324,41 @@ void Gpu::recordOutputProbe() {
   src.SubresourceIndex = 0;
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+
+void Gpu::recordColorProbe() {
+  if (!colorProbe_ || !color_) return;
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION dst{};
+  dst.pResource = colorProbe_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint = colorFootprint_;
+  D3D12_TEXTURE_COPY_LOCATION src{};
+  src.pResource = color_.Get();
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  src.SubresourceIndex = 0;
+  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+
+void Gpu::readColorProbe() {
+  const char* dir = std::getenv("VDLSSG_COLOR_PROBE");
+  if (!colorProbe_ || !dir) return;
+  const uint32_t pitch = colorFootprint_.Footprint.RowPitch;
+  const UINT64 bytes = UINT64(pitch) * height_;
+  void* p = nullptr;
+  D3D12_RANGE read{0, size_t(bytes)};
+  if (FAILED(colorProbe_->Map(0, &read, &p))) return;
+  char path[512];
+  std::snprintf(path, sizeof(path), "%s/color_%03u.raw", dir, colorProbeCount_++);
+  if (FILE* f = std::fopen(path, "wb")) {
+    std::fwrite(p, 1, size_t(bytes), f);
+    std::fclose(f);
+  }
+  D3D12_RANGE none{0, 0};
+  colorProbe_->Unmap(0, &none);
 }
 
 }  // namespace vdlssg

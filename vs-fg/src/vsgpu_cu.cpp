@@ -30,10 +30,16 @@ bool Cu::load() {
   ok &= sym(ctxGetDevice, "cuCtxGetDevice");
   ok &= sym(memAlloc, "cuMemAlloc_v2", "cuMemAlloc");
   ok &= sym(memFree, "cuMemFree_v2", "cuMemFree");
+  ok &= sym(memHostAlloc, "cuMemHostAlloc");
+  ok &= sym(memFreeHost, "cuMemFreeHost");
   ok &= sym(memsetD8Async, "cuMemsetD8Async");
   ok &= sym(streamCreate, "cuStreamCreate");
   ok &= sym(streamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
   ok &= sym(streamSynchronize, "cuStreamSynchronize");
+  ok &= sym(eventCreate, "cuEventCreate");
+  ok &= sym(eventRecord, "cuEventRecord");
+  ok &= sym(eventSynchronize, "cuEventSynchronize");
+  ok &= sym(eventDestroy, "cuEventDestroy_v2", "cuEventDestroy");
   ok &= sym(importExternalMemory, "cuImportExternalMemory");
   ok &= sym(externalMemoryGetMappedBuffer, "cuExternalMemoryGetMappedBuffer");
   ok &= sym(destroyExternalMemory, "cuDestroyExternalMemory");

@@ -2,8 +2,9 @@
 // configuration, and the plane views the filter hands in and out.
 //
 // A session (NgxSession for DLSS-G / XeSS-FG, VfgSession for NVIDIA VFG, FsrSession for AMD FSR,
-// AnrSession for Apex Neural Rendering) implements the same four calls (acquire, release,
-// newStream, generate), so the filter code in frame_gen.cpp does not know which backend it drives.
+// AnrSession for Apex Neural Rendering, FlyHighSession for FlyHigh Engine) implements the same four
+// calls (acquire, release, newStream, generate), so the filter code in frame_gen.cpp does not know
+// which backend it drives.
 
 #pragma once
 
@@ -20,6 +21,8 @@ enum class Engine {
   Vfg,    // NVIDIA Video Frame Generation (nvVFX), RGBA8, any t
   Fsr4,   // AMD FidelityFX FSR frame generation (ML, FSR SDK 2.x), RGBA16F
   Anr,    // Apex Neural Rendering frame generation, RGBA16F, 2x..6x
+  FlyHigh,  // FlyHigh Engine (wgpu-based neural interpolation), RGBA8, 2x..8x
+  Lsfg,     // Lossless Scaling LSFG 3.1 (Vulkan compute, shaders from lsfg-vk.dll), RGBA8, 2x..8x
 };
 
 inline const char* engineName(Engine engine) {
@@ -34,6 +37,10 @@ inline const char* engineName(Engine engine) {
       return "fsr4";
     case Engine::Anr:
       return "anr";
+    case Engine::FlyHigh:
+      return "flyhigh";
+    case Engine::Lsfg:
+      return "lsfg";
   }
   return "unknown";
 }
@@ -58,6 +65,13 @@ inline int engineMaxMulti(Engine engine) {
       // left the pack with almost no motion. The runtime still enforces MultiFrameCountMax from
       // the provider (anr_session.cpp), so an older pack cannot be forced past its own limit.
       return 6;
+    case Engine::FlyHigh:
+      // fh_session_mid(t) takes any phase and the pair stage is shared by every in-between of the
+      // pair, so the same 7 in-betweens as VFG (8x output) fit without engine limits.
+      return 8;
+    case Engine::Lsfg:
+      // One pre-pass per source pair and a main pass per timestamp, so any phase 1..7 works.
+      return 8;
   }
   return 2;
 }
@@ -204,6 +218,12 @@ struct Config {
   // 0.4 dB PSNR-Y (softer, 0.41 vs 0.51 sharpness against ground truth on the 4K PV set). High is
   // ~1.7x faster than low yet half a dB better, so low is only worth it when VRAM is the limit.
   int mode = 1;
+  // VFG lane count (only VFG's own CPU/interpolation path: generate()/tween()). 1 = the default
+  // single context/stream/effect; explicit `lanes=N` asks for N lanes (1..engineMaxMulti(Vfg)-1,
+  // i.e. 1..7: a pair produces at most count <= 7 in-betweens, lanes <= multi-1). Each lane is one
+  // CUDA context/effect (roughly 0.7-1.4 GB VRAM per lane at 1080p). The GPU-resident bridge path
+  // (tweenDevice) keeps lane[0] only.
+  int lanes = 1;
   // Scene-cut and duplicate detection thresholds in 0..1. sceneThreshold 0 disables the cut check;
   // duplicateThreshold 0 disables the duplicate shortcut. The VS plugin keeps its own values in
   // fg_filter.cpp, so these only matter for the bridge (native filter) path.
@@ -234,6 +254,27 @@ struct Config {
   // sharpens, negative softens; the SDK documents -1..1). Carried into InSharpness of every SR
   // evaluation, which is the only place it can be applied.
   float sharpness = 0.0f;
+  // LSFG (vlsfg) engine options, mirroring lsfg-vk's global/profile configuration. `*Given` records
+  // whether the script named the parameter: unset values fall back to the VFG_LSFG_* environment
+  // variables and then to the defaults (quality shaders, fp32, flow 1.0, sRGB/sRGB).
+  //   lsfgPerf     -> performance_mode: the +24 shader set (fewer intermediate layers, mul=1)
+  //   lsfgFp16     -> allow_fp16: the +48 half-precision shader set (needs Vulkan 1.2 shaderFloat16)
+  //   lsfgFlow     -> flow_scale, 0.25..1.0
+  //   lsfgColorSpace -> color_space: 0 sRGB, 1 HDR10, 2 scRGB, 3 DCI-P3
+  //   lsfgTransfer -> transfer_function: 0 sRGB, 1 Linear, 2 HDR10-PQ, 3 HDR10-HLG, 4 scRGB-nl, 5 DCI-P3
+  //   lsfgDll      -> global dll path override (empty = <proxy_dir>\lsfg-vk.dll)
+  bool lsfgPerf = false;
+  bool lsfgPerfGiven = false;
+  bool lsfgFp16 = false;
+  bool lsfgFp16Given = false;
+  float lsfgFlow = 1.0f;
+  bool lsfgFlowGiven = false;
+  uint32_t lsfgColorSpace = 0;
+  bool lsfgColorSpaceGiven = false;
+  uint32_t lsfgTransfer = 0;
+  bool lsfgTransferGiven = false;
+  std::wstring lsfgDll;
+  bool lsfgDllGiven = false;
   // GPU-resident path: the engine's colour and output textures are R10G10B10A2 instead of RGBA16F,
   // which is what the shared mid-buffers hold (4 bytes per pixel, 10 bits per channel). Set by
   // fg_create when the device path will run; the CPU path keeps the float default. A process runs

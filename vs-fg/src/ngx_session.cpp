@@ -216,6 +216,16 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
               gpu->yuvBits(), static_cast<unsigned long long>(gpu->yuv420Bytes()),
               config.force8Bit ? " (forced)" : "");
     }
+    // GPU-side YUV upload (VDLSSG_GPU_UPLOAD=1): CPU memcpys the planes to a staging buffer and
+    // the GPU converts them into the colour texture (same math as the host yuvRowToRgb).
+    if (!format.isYuv() || format.subW != 2 || format.subH != 2) {
+      if (config.log) FGLOG_I("vdlssg", "GPU YUV upload: not 4:2:0, keeping the CPU path");
+    } else if (!gpu->enableGpuYuvUpload(format, yuvError)) {
+      if (config.log) FGLOG_I("vdlssg", "GPU YUV upload disabled: %s", yuvError.c_str());
+    } else if (config.log) {
+      FGLOG_I("vdlssg", "GPU YUV upload: %llu bytes/frame",
+              static_cast<unsigned long long>(gpu->yuvInBytes()));
+    }
   }
   gpu->setProfiling(true);
 
@@ -350,9 +360,11 @@ void NgxSession::Impl::shutdown() {
 
 bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
                                uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
-                               std::string& error, bool captureTexture) {
+                               std::string& error, bool captureTexture, int slot, bool async) {
+  const uint32_t ringSlot = slot < 0 ? 0u : uint32_t(slot);
+  if (slot < 0) async = false;
   const auto tRec = std::chrono::steady_clock::now();
-  if (!gpu->begin(error)) return false;
+  if (!gpu->beginSlot(ringSlot, error)) return false;
   gpu->recordDisableReset();
   // recordPreEvaluate no longer refreshes the colour texture by itself (the super resolution pass
   // writes that texture directly), so a pass whose picture came in through uploadColor has to put it
@@ -361,6 +373,7 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   // Callers that fill the colour texture themselves (recordConvertInput on the shared-texture
   // bridge, borrowSrOutput for sr_order 0) leave copyColor false.
   if (copyColor) gpu->recordUploadColor();
+  gpu->recordColorProbe();
   gpu->recordPreEvaluate(copyColor, copyMotion);
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
@@ -412,12 +425,21 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   passRecMs = msBetween(tRec, tEval);
   passEvalMs = msBetween(tEval, tEvalEnd);
   passPostMs = msBetween(tEvalEnd, tSync);
-  if (!gpu->endAndWait(error)) return false;
-  passSyncMs = std::chrono::duration<double, std::milli>(
-                   std::chrono::steady_clock::now() - tSync)
-                   .count();
-  passGpuEvalMs = gpu->timings().evaluateMs;
-  passGpuTotalMs = gpu->timings().totalMs;
+  if (!gpu->submit(error)) return false;
+  if (!async) {
+    if (!gpu->waitSlot(ringSlot, error)) return false;
+    gpu->readColorProbe();
+    passSyncMs = std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - tSync)
+                     .count();
+    passGpuEvalMs = gpu->timings().evaluateMs;
+    passGpuTotalMs = gpu->timings().totalMs;
+  } else {
+    // Timings of a deferred pass are resolved when its fence is waited (Gpu::slotTimings).
+    passSyncMs = 0.0;
+    passGpuEvalMs = 0.0;
+    passGpuTotalMs = 0.0;
+  }
   if (NVSDK_NGX_FAILED(r)) {
     error = describe("EvaluateDlssg", r);
     return false;

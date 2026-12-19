@@ -73,6 +73,8 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     s.pairSeeded = false;
     s.lastPairIndex = -1;
     s.seededPairIndex = -1;
+    // The prefetched pass belongs to the old clip; its slot is waited when the ring reuses it.
+    s.prefetch.valid = false;
   }
 
   // Two kinds of reuse, both saving an upload: the next pair (the colour texture still holds this
@@ -112,6 +114,25 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   double uploadMs = 0.0;
   double readbackMs = 0.0;
 
+  // Async pass ring (see Gpu::beginSlot/submit/waitSlot): the reset pass and the output pass of a
+  // pair are submitted back to back, the next in-between is submitted before the host unpacks the
+  // current one, and the host readback overlaps the GPU work of the next frame. VDLSSG_ASYNC=0
+  // restores the old submit-and-wait-every-pass shape (also the reference for output comparisons).
+  static const bool asyncEnv = [] {
+    const char* v = std::getenv("VDLSSG_ASYNC");
+    return !(v && *v && *v == '0');
+  }();
+  const auto allocSlot = [&s]() -> int {
+    const int slot = int(s.nextRingSlot);
+    s.nextRingSlot = (s.nextRingSlot + 1) % Gpu::kRingSlots;
+    return slot;
+  };
+#if defined(FG_PLUGIN_VDLSSG)
+  const bool upscaling = s.srSession != nullptr;
+#else
+  const bool upscaling = false;
+#endif
+
   // sr_order 0: the engine works at the target size, so each picture the filter hands in has to be
   // reconstructed through DLSS SR first, and the motion field the filter supplies goes to the SR
   // session with it (stageUpscale). This session keeps its own motion texture too: uploadMotion
@@ -121,11 +142,6 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // and leaves the command list invalid at Close (0x80070057).
   //
   // The SR session is not compiled into the other engines (see FG_PLUGIN_VDLSSG).
-#if defined(FG_PLUGIN_VDLSSG)
-  const bool upscaling = s.srSession != nullptr;
-#else
-  const bool upscaling = false;
-#endif
   // `fromPlanes` copies the caller's planes in first; otherwise the frame is already in this
   // session's colour texture and only has to be handed to the SR side. Either way the SR result ends
   // up in this session's colour texture, ready for the pass that follows. An empty result means no
@@ -177,8 +193,27 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // is only meaningful while that picture is the same chain of frames. A pair the engine starts over
   // (a new clip, a seek, or any pair that is not the immediate successor of the last one) starts the
   // SR history over as well; dropping it mid-chain is what produced the first NVSDK_NGX_Result_Fail.
+  // The SR session's hand-off (upscaleOnce) records on slot 0 through begin(), so the ring stays
+  // off while super resolution is active.
+  const bool asyncRing = asyncEnv && !upscaling;
   const bool srReset = !nextPair && !samePair;
 
+  // A prefetched pass only serves the call it was recorded for; anything else (out-of-order slot
+  // request, a cut, a different clip or a changed count) waits it out and drops it.
+  int prefetchedSlot = -1;
+  if (s.prefetch.valid) {
+    const Impl::PrefetchPass& pf = s.prefetch;
+    if (asyncRing && samePair && pf.pairIndex == pairIndex && pf.mfIndex == multiFrameIndex &&
+        pf.mfCount == multiFrameCount && pf.format.matches(format)) {
+      prefetchedSlot = int(pf.slot);
+    } else if (!s.gpu->waitSlot(pf.slot, error)) {
+      return false;
+    }
+    s.prefetch.valid = false;
+  }
+
+  // Slot holding this pair's reset pass (pair start only), and the slot holding the output pass.
+  int resetSlot = -1;
   if (!samePair) {
     // Pass 1: previous frame. It resets the temporal history; its output is thrown away. Its picture
     // is upscaled here too when this is not the pair that pass 2 just left behind (`nextPair`).
@@ -201,16 +236,25 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
         uploadMs += sinceMs(m);
       }
     }
-    if (!s.runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, s.affinePrev,
-                  error)) {
-      return false;
+    if (asyncRing) {
+      resetSlot = allocSlot();
+      if (!s.runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, s.affinePrev,
+                     error, false, resetSlot, true)) {
+        return false;
+      }
+    } else {
+      if (!s.runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, s.affinePrev,
+                     error)) {
+        return false;
+      }
+      spent += s.gpu->timings().evaluateMs;
+      gpuSpent += s.gpu->timings().totalMs;
+      copySpent += s.gpu->timings().copyMs;
     }
-    spent += s.gpu->timings().evaluateMs;
-    gpuSpent += s.gpu->timings().totalMs;
-    copySpent += s.gpu->timings().copyMs;
 
     // The current frame. With SR on it is already in the colour texture from the shared-texture
-    // host; otherwise it has to be uploaded.
+    // host; otherwise it has to be uploaded. With the ring on this packing runs while pass 1 is on
+    // the GPU (its staging stage is the other one, so the copy in flight reads untouched memory).
     const auto t = clockNow();
     if (!stageUpscale(cur, true, curMv, s.mvWidth, s.mvHeight, upResult, srReset)) return false;
     uploadMs += sinceMs(t);
@@ -232,13 +276,45 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   }
   // With SR the picture reached the colour texture through borrowSrOutput, so there is no upload to
   // put on it; only the plain path (uploadColor above) has to copy its staging buffer in.
-  if (!s.runPass(false, true, !samePair && !upscaling, uploadCurMv, multiFrameCount, multiFrameIndex,
-                 s.affineCur, error)) {
-    return false;
+  if (!asyncRing) {
+    if (!s.runPass(false, true, !samePair && !upscaling, uploadCurMv, multiFrameCount,
+                   multiFrameIndex, s.affineCur, error)) {
+      return false;
+    }
+    spent += s.gpu->timings().evaluateMs;
+    gpuSpent += s.gpu->timings().totalMs;
+    copySpent += s.gpu->timings().copyMs;
+  } else {
+    int outSlot = prefetchedSlot;
+    if (!samePair) {
+      outSlot = allocSlot();
+      if (!s.runPass(false, true, !samePair && !upscaling, uploadCurMv, multiFrameCount,
+                     multiFrameIndex, s.affineCur, error, false, outSlot, true)) {
+        return false;
+      }
+    } else if (outSlot < 0) {
+      // No prefetched pass matched: record this slot now and wait for it below.
+      outSlot = allocSlot();
+      if (!s.runPass(false, true, false, false, multiFrameCount, multiFrameIndex, s.affineCur,
+                     error, false, outSlot, true)) {
+        return false;
+      }
+    }
+    if (!s.gpu->waitSlot(uint32_t(outSlot), error)) return false;
+    const GpuTimings outTimings = s.gpu->slotTimings(uint32_t(outSlot));
+    spent += outTimings.evaluateMs;
+    gpuSpent += outTimings.totalMs;
+    copySpent += outTimings.copyMs;
+    if (resetSlot >= 0) {
+      // The queue runs in order, so this pass completed before the output pass above did; its
+      // timestamps only need to be read out.
+      s.gpu->resolveSlot(uint32_t(resetSlot));
+      const GpuTimings resetTimings = s.gpu->slotTimings(uint32_t(resetSlot));
+      spent += resetTimings.evaluateMs;
+      gpuSpent += resetTimings.totalMs;
+      copySpent += resetTimings.copyMs;
+    }
   }
-  spent += s.gpu->timings().evaluateMs;
-  gpuSpent += s.gpu->timings().totalMs;
-  copySpent += s.gpu->timings().copyMs;
   s.lastPairIndex = pairIndex;
   s.lastPairValid = true;
   s.seededPairIndex = pairIndex;
@@ -261,6 +337,22 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   if (result.suppressed) {
     result.wallMs = sinceMs(wallStart);
     return true;
+  }
+
+  // Submit the next in-between of this pair before unpacking this one so the GPU works while the
+  // host converts the readback. Skipped for the last slot (and for the 2x path, count == 1).
+  if (asyncRing && multiFrameIndex < multiFrameCount) {
+    const int nextSlot = allocSlot();
+    if (!s.runPass(false, true, false, false, multiFrameCount, multiFrameIndex + 1, s.affineCur,
+                   error, false, nextSlot, true)) {
+      return false;
+    }
+    s.prefetch.valid = true;
+    s.prefetch.slot = uint32_t(nextSlot);
+    s.prefetch.pairIndex = pairIndex;
+    s.prefetch.mfIndex = multiFrameIndex + 1;
+    s.prefetch.mfCount = multiFrameCount;
+    s.prefetch.format = format;
   }
 
   const auto rb = clockNow();

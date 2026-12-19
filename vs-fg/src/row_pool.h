@@ -28,7 +28,7 @@ class RowPool {
     if (cores == 0) cores = 4;
     const uint32_t threads = std::min<uint32_t>(cores, 16);
     const uint32_t band = (height + threads - 1) / threads;
-    if (threads <= 1 || band < 16) {
+    if (threads <= 1 || band < 4) {
       fn(0u, height);
       return;
     }

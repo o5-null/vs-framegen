@@ -99,6 +99,12 @@ rem vanrvk drives the same ANR package through its Vulkan exports on a device it
 rem one command buffer for all multi-frame slots and one staging readback. Output is still a CPU
 rem frame, so it needs the Vulkan loader but not the VS Vulkan API.
 call :build_one vanrvk FG_PLUGIN_VANRVK "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp anr_vk_session.cpp vk_device.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" || goto build_failed
+rem FlyHigh Engine runs on wgpu (Vulkan or DX12) behind a prebuilt flyhigh.dll loaded at run time
+rem from the proxy dir, so the plugin needs no SDK beyond the C ABI header in third_party\flyhigh.
+call :build_one vflyhigh FG_PLUGIN_VFLYHIGH "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp flyhigh_session.cpp" "%ROOT%..\third_party\flyhigh" "" "" || goto build_failed
+rem LSFG 3.1 reads its SPIR-V shaders out of lsfg-vk.dll at run time and runs them on a Vulkan
+rem compute device of its own; the plugin links only the Vulkan loader.
+call :build_one vlsfg FG_PLUGIN_VLSFG "frame_gen.cpp fg_create.cpp fg_filter.cpp fg_pair.cpp fg_props.cpp fg_scene.cpp lsfg_session.cpp lsfg_vk.cpp lsfg_pipeline.cpp" "%VULKAN_SDK%\Include" "%VULKAN_SDK%\Lib" "" || goto build_failed
 rem sront: the DLSS super resolution session alone (sr_session.cpp sr_ini.cpp needs d3d12_ctx and the plane
 rem helpers in ngx_session.cpp ngx_engine.cpp ngx_math.cpp ngx_color_io.cpp ngx_generate.cpp), with no frame generation feature in the process. It is the control
 rem for the supersampling repro: same source, same plugin code, only without DLSS-G in the same

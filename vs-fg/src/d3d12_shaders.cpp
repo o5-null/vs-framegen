@@ -280,6 +280,106 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+// CPU->GPU upload: the caller's planar YUV is memcpy'd into one buffer as raw samples
+// [Y | U | V], each plane tightly packed at `bytes` per sample, and this shader does the work
+// yuvRowToRgb would have done on the host (bilinear chroma, left/center siting from the shift
+// constants, matrix, limited/full range, PQ/HLG decode). One thread per luma pixel.
+const char* kYuvBufferToRgbShader = R"(
+cbuffer Params : register(b0) {
+  uint W, H, CW, CH;
+  uint bytes, transfer;
+  float lumaOff, lumaScale, chromaOff, chromaScale;
+  float kr, kg, kb, shiftX, shiftY;
+  uint pad;
+};
+
+ByteAddressBuffer Src : register(t0);
+RWTexture2D<float4> Dst : register(u0);
+
+// Round a float to the nearest half-precision value (ties to even) and return it as float.
+// R16G16B16A16_FLOAT UAV stores truncate (and f32tof16 does too here), while the CPU pack uses
+// _MM_FROUND_TO_NEAREST_INT; pre-rounding in the shader makes the stored value match the CPU one.
+float toHalfRne(float x) {
+  uint u = asuint(x);
+  uint sign = u & 0x80000000u;
+  uint mag = u & 0x7FFFFFFFu;
+  if (mag < 0x38800000u)  // |x| < 2^-14: the half subnormal grid has a 2^-24 step
+    return round(x * 16777216.0) / 16777216.0;
+  mag += 0x0FFFu + ((mag >> 13) & 1u);
+  mag &= ~0x1FFFu;
+  return asfloat(sign | mag);
+}
+
+float pqToLinear(float n) {
+  n = saturate(n);
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  const float p = pow(n, 1.0 / m2);
+  return pow(max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+float hlgToLinear(float n) {
+  n = saturate(n);
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  return n <= 0.5 ? (n * n / 3.0) : ((exp((n - c) / a) + b) / 12.0);
+}
+
+// One raw code value from the tightly packed plane buffer. Addresses are byte offsets into the
+// 8- or 16-bit samples; a 16-bit read never straddles a 32-bit word for even sample addresses.
+float readCode(uint addr) {
+  uint word = Src.Load(addr & ~3u);
+  if (bytes == 2u)
+    return float((addr & 2u) ? (word >> 16) : (word & 0xFFFFu));
+  return float((word >> ((addr & 3u) * 8u)) & 0xFFu);
+}
+
+// Bilinear chroma at the luma pixel, matching yuvRowToRgb's clamp-to-edge weights.
+float bilinear(uint base, uint pitch, int x0, int x1, int y0, int y1, float fx, float fy) {
+  float top = readCode(base + uint(y0) * pitch + uint(x0) * bytes) * (1.0 - fx) +
+              readCode(base + uint(y0) * pitch + uint(x1) * bytes) * fx;
+  float bot = readCode(base + uint(y1) * pitch + uint(x0) * bytes) * (1.0 - fx) +
+              readCode(base + uint(y1) * pitch + uint(x1) * bytes) * fx;
+  return top * (1.0 - fy) + bot * fy;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= W || id.y >= H) return;
+  const uint cw = CW, ch = CH;
+  const uint yOff = 0u;
+  const uint uOff = W * H * bytes;
+  const uint vOff = uOff + cw * ch * bytes;
+  float y = (readCode(yOff + (id.y * W + id.x) * bytes) - lumaOff) * lumaScale;
+  float cx = (float(id.x) - shiftX) * 0.5;
+  float cy = (float(id.y) - shiftY) * 0.5;
+  int cx0 = int(floor(cx));
+  int cy0 = int(floor(cy));
+  float fx = cx - float(cx0);
+  float fy = cy - float(cy0);
+  int x0 = clamp(cx0, 0, int(cw) - 1);
+  int x1 = clamp(cx0 + 1, 0, int(cw) - 1);
+  int y0 = clamp(cy0, 0, int(ch) - 1);
+  int y1 = clamp(cy0 + 1, 0, int(ch) - 1);
+  const uint cwBytes = cw * bytes;
+  float u = (bilinear(uOff, cwBytes, x0, x1, y0, y1, fx, fy) - chromaOff) * chromaScale;
+  float v = (bilinear(vOff, cwBytes, x0, x1, y0, y1, fx, fy) - chromaOff) * chromaScale;
+  float bv = y + 2.0 * (1.0 - kb) * u;
+  float rv = y + 2.0 * (1.0 - kr) * v;
+  float gv = (y - kr * rv - kb * bv) / kg;
+  float3 rgb = float3(rv, gv, bv);
+  if (transfer == 16u) rgb = float3(pqToLinear(rgb.r), pqToLinear(rgb.g), pqToLinear(rgb.b));
+  else if (transfer == 18u) rgb = float3(hlgToLinear(rgb.r), hlgToLinear(rgb.g), hlgToLinear(rgb.b));
+  // R16G16B16A16_FLOAT UAV stores round toward zero and the CPU pack uses round-to-nearest-even,
+  // so round through toHalfRne here to reproduce the CPU's half values.
+  Dst[id.xy] = float4(toHalfRne(rgb.r), toHalfRne(rgb.g), toHalfRne(rgb.b), 1.0);
+}
+)";
+
 // RGBA16F -> RGBA8 for the shared output. D3D11's video processor consumes this and converts to
 // NV12/P010 for the VO; keeping the crossing texture RGBA8 avoids FP16 format-support surprises.
 const char* kRgbToSharedShader = R"(

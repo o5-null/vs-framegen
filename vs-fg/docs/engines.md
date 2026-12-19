@@ -1,6 +1,6 @@
-# 补帧引擎：XeSS-FG、NVIDIA VFG、AMD FSR4、ANR
+# 补帧引擎：XeSS-FG、NVIDIA VFG、AMD FSR4、ANR、FlyHigh Engine
 
-`vs-fg` 现在是六个独立插件，一个 DLL 一个引擎，互不影响：装哪个用哪个，`multi` 上限与引擎包目录各自不同。
+`vs-fg` 现在是七个独立插件，一个 DLL 一个引擎，互不影响：装哪个用哪个，`multi` 上限与引擎包目录各自不同。
 
 | 插件 | 引擎 | 产物 | 引擎包目录 | `multi` | 输入纹理 |
 |---|---|---|---|---|---|
@@ -10,8 +10,9 @@
 | `vfsr4.FrameGen` | AMD FSR 4 帧生成（SmoothMyVideo 桥 + FSR runtime） | `bin\vfsr4.dll` | `fsr4\` | 2（固定） | RGBA16F（可退 RGBA8） |
 | `vanr.FrameGen` | Apex Neural Rendering（D3D12） | `bin\vanr.dll` | `anr\` | 2–6 | RGBA16F |
 | `vanrvk.FrameGen` | Apex Neural Rendering（Vulkan） | `bin\vanrvk.dll` | `anr\` | 2–6 | RGBA16F |
+| `vflyhigh.FrameGen` | FlyHigh Engine（wgpu，Vulkan/DX12） | `bin\vflyhigh.dll` | `flyhigh\` | 2–8 | RGBA8（CPU 路径） |
 
-六个插件共用同一份核心（`frame_gen.cpp` 入口 + `fg_create/fg_filter/fg_props/fg_scene.cpp`：帧映射、切镜检测、属性输出）与同一套参数，只有 `profiles.h` 的宏与 `*_session.cpp` 不同。想加新引擎，只需再写一个 session 类并加一个 profile。
+七个插件共用同一份核心（`frame_gen.cpp` 入口 + `fg_create/fg_filter/fg_props/fg_scene.cpp`：帧映射、切镜检测、属性输出）与同一套参数，只有 `profiles.h` 的宏与 `*_session.cpp` 不同。想加新引擎，只需再写一个 session 类并加一个 profile。
 
 同一段源（1080p sintel `Trim 90..113` = 24 源帧，RTX 3080，`test\engine_bench.py`，已排除引擎装载的预热帧）：
 
@@ -25,7 +26,7 @@
 
 VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 context/single effect，见下文更正），FSR4 受桥的语义限制只能 2×。
 
-参数（六个插件完全一致）：
+参数（所有插件完全一致）：
 
 | 参数 | 缺省 | 说明 |
 |---|---|---|
@@ -250,6 +251,41 @@ multi=6 时 5 条 lane 原本各持有一份相同的两帧（1080p 每 lane 80 
   四组逐帧 md5 与共享前完全一致（顺带证明引擎只读 `SrcImage0/1`，不把它当草稿区）。
 
 
+### lanes：多 lane CPU 路径（2026-12-17）
+
+`lanes=`（默认 1，仅 vvfg）把一对 in-between 分给 L 条 lane（各自独立的 CUDA context、stream、
+effect、`src[2]`/`dst[8]`），按 `index % L` 分配，L = min(lanes, multi − 1, count)。`lanes > 1` 且
+batch 时走 `tweenMulti`：每对开始时所有 lane 各自上传源帧、绑对并发出第一条 in-between，之后每个
+serve 是「等本 lane 的事件 → 发本 lane 的下一条 → 解包」。`lanes` 只在 CPU 路径（`tween`）生效，
+GPU 驻留路径（`tweenDevice`）始终用 lane 0。CPU 打包缓冲为会话共享的 2 槽 pinned 内存（`packShared`），
+覆写前对读过该槽的所有 lane 逐个 `eventSynchronize`。
+
+- 上限 `lanes <= multi-1`（`fg_create.cpp` 的 `readLanes` 校验，multi=2 时只能是 1）；`VFG_LANES`
+  环境变量可覆盖做 A/B。
+- 显存守卫：`ensureLane` 建每条 lane 前后用 `cuMemGetInfo` 测实际成本；下一条前若
+  `free < 上一条成本 + 256 MiB` 就停，`lanes` 回落到已建条数（不报错）。实测每 lane 成本：
+  1080p medium ≈ 546 MiB（free 8248 → 7702）、4K ≈ 1574 MiB（6756 → 5182）。
+- 官方路径实测（`dev\mpv` 副本：官方 mpv v0.42.0-269-gafd386480 + 官方 VapourSynth R82 轮子，
+  `--untimed`，`VFG_TIMING=1` 取 `frame:` 中位，`nvidia-smi` 0.5 s 采样；媒体 1920×816 / 3840×1632，
+  medium，1080p 150 帧、4K 60 帧；全部正常退出）：
+
+| 分辨率 | multi | lanes(有效) | median total_ms | mean | p90 | fps_est | 显存峰值增量 |
+|---|---|---|---|---|---|---|---|
+| 1080p | 4 | 1 | 3.28 | 5.39 | 10.3 | 305 | +1.3 GB |
+| 1080p | 4 | 2 | 2.89 | 6.77 | 15.2 | 346 | +1.9 GB |
+| 1080p | 4 | 3 | 2.95 | 8.45 | 18.5 | 339 | +2.6 GB |
+| 1080p | 6 | 1 | 3.31 | 4.60 | 9.4 | 302 | +1.3 GB |
+| 1080p | 6 | 2 | 3.15 | 5.86 | 14.6 | 318 | +1.9 GB |
+| 1080p | 6 | 3 | 2.98 | 6.93 | 18.7 | 336 | +2.6 GB |
+| 4K | 4 | 1 | 4.66 | 7.44 | 13.2 | 215 | +3.1 GB |
+| 4K | 4 | 2 | 4.32 | 9.75 | 20.9 | 232 | +4.9 GB |
+| 4K | 4 | 3 | 4.26 | 11.64 | 26.4 | 235 | +6.8 GB（峰值 8.3 GB / 10 GB） |
+
+- 结论：**默认保持 1**。1080p multi≥4 可试 `lanes=2`（中位约 −10%，代价是 p90 抖动接近翻倍、
+  显存每 lane +~0.6 GB）；4K 多 lane 几乎无收益（−9% 中位）且显存 +1.5–1.9 GB/lane、lanes=3 峰值
+  8.3 GB 接近 10 GB 卡上限，不建议多 lane。显存不足时卫兵会自动回落，不会 OOM 崩溃。
+
+
 ### GPU 驻留路径：Vulkan ↔ CUDA 零拷贝（2026-12-09）
 
 VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeResidency`、
@@ -312,6 +348,17 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
   - 日志（`log=1`）：`[vfsr4] FSR 4.0.2 on vkd3d-proton over Vulkan, 1920x1080 RGBA16F`、`[vfsr4] frame 5 from 2/3 slot 1/1: 12.07 ms`。
 - 已复核：整帧都写满 —— 纯色 1920x1080 的 2 帧测试里 `out` 第 1079 行均值 0.3000，与第 0 行一致。此前「最底 3 行 FSR 不写」的结论是 sintel 自带黑边造成的误判。真正能看到的只是黑边区的极淡溢出：`Trim 90..92` 那对的中间帧在 963–1016 行有 mean≈0.004 的内容（正常黑边是 0），属 FSR 在低对比边缘的正常行为。探针里用竖条纹验证过 tiling 与 fence 语义正确（中点相位准，连续行无条带）。
 
+## FlyHigh Engine
+
+`vflyhigh` 封装 [getflyhigh/flyhigh-engine](https://github.com/getflyhigh/flyhigh-engine)（Rust + wgpu，Vulkan/DX12 后端）：纯 CPU 路径，把 `RGBS` 或平面 YUV 打包成 RGBA8 经 C ABI 喂给 `flyhigh.dll`，`multi` 2–8 的任意相位由 `fh_session_mid(t)` 生成（同一对的多个 slot 共享一次 pair 阶段）。目前没有 GPU 驻留桥（不定义 `FG_RESIDENT`，`resident=` 会被核心拒绝）。
+
+- 引擎包：`flyhigh\flyhigh.dll`、`dxcompiler.dll`、`dxil.dll` 与 `flyhigh\models\flyhighfg2\`（`graph.json`、`flyhighfg.json`、`flyhighfg.bin`）；也认 `flyhigh\lib\flyhigh.dll`、`flyhigh\flyhighfg2\`、`flyhigh\models\` 等布局。插件默认找 `<DLL 目录>\flyhigh\`，`isProxyDir` 以 `flyhigh.dll` 为标记。
+- 加载：`LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` 动态加载，首次使用时校验 ABI（需 major=1、minor≥15）；不链接任何 GPU SDK。`tune_cache` 指向 `proxy_dir\tune_cache`，自动调优结果跨进程复用。
+- 视频默认选项（对齐上游 Stream 的 video mode）：`fast_render=1 linear_t=1 repair=1 keep_static=1 blend=2 skip_pin=1 contrail=2`，RGBA8 sRGB 码值直接插入（不拆 PQ/HLG 传递函数，避免 8bit 线性压缩动态范围）。环境变量可覆盖：`VFG_FLYHIGH_FAST`、`_LINEAR`、`_REPAIR`、`_KEEP_STATIC`、`_BLEND`、`_SKIP_PIN`、`_CONTRAIL`、`_SKIP_REFINE`、`_PRECISE`、`_NEAREST`、`_STATIC_ANCHOR`、`_RENDER`、`_WARMUP`；`VFG_FLYHIGH_MODEL` 指定模型目录（或包内名称，如 `flyhighfg2s`、`models`）；`VFG_FLYHIGH_ADAPTER` 直接传 flyhigh 的 adapter 选择串（`gpu=` 显式指定时按 DXGI 索引映射为 `#<N+1>`，默认自动选高性能 GPU）。
+- 会话单例：尺寸/包目录/adapter 相同则跨滤镜复用（seek 不重建，保留引擎与模型），尺寸不同且无持有者时重建，仍有持有者时报错；pair 缓存按 `(streamId, pairIndex, multiFrameCount, format)` 记，同一对只跑一次 pair。
+- 实测（R82 核，RTX 3080 Vulkan，1080p sintel `Trim 90..92`，`multi=4`，`log=1`）：初始化约 1.1–1.5 s（含 autotune 与 warm-up，进程内一次）；每个 pair 的第一个 slot 约 35–42 ms（打包+上传 20–28 ms、pair+mid 1–2 ms、回读+解包 13–15 ms），同对后续 slot 约 13–20 ms。日志标签 `vflyhigh`，`log=1` 时输出 `[vflyhigh] session: ...` 与 `[vflyhigh] frame: ...`。
+- 许可：引擎代码 Apache-2.0；模型权重（`models\flyhighfg2`）为 CC BY-NC 4.0，仅限非商业使用；`dxcompiler.dll`/`dxil.dll` 为 Microsoft 许可（见发布包 LICENSE）。
+
 ## 每帧开销分解（1080p，RTX 3080）
 
 `test\engine_bench.py` 的 `LOG=1` 把插件自报的毫秒数（stderr）和墙钟一起抓出来，宿主时间 = 墙钟 − 自报：
@@ -331,7 +378,7 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
 
 ## 已知限制
 
-1. 四个插件各自单进程单尺寸：换分辨率要重启进程。
+1. 各插件各自单进程单尺寸：换分辨率要重启进程。
 2. 输入接受平面 YUV（8..16bit，4:2:0/4:2:2/4:4:4，无色度子采样超过 2 倍）或 `RGBS`（`cfRGB` + `stFloat` + 32 bit + 3 平面）；其它格式报 `clip must be RGBS (float32 RGB) or planar 8..16-bit YUV`。
 3. 插件把输出帧率乘上 `multi` 并逐帧写 `_Duration`/`_AbsoluteTime`，不要再自己 `AssumeFPS`。
 4. `camera` 只对 DLSS 有效。

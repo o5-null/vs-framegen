@@ -172,6 +172,7 @@ vf_playkit_create video/filter/vf_playkit.c:484
 ## 7. 环境限制与替代手段
 
 - 本机非管理员，无 gflags / cdb / windbg / procdump：page heap 与调试器路线不可用；
+  （**2026-12-15 已过时**：WinDbg 已装好，`cdb.exe` 可用，见 `docs\windbg-debug-tools-2026-12-15.md`。）
 - `winget install Microsoft.WinDbg` 下载 403；`HKLM\...\LocalDumps` 需管理员被拒；
 - 替代：WER 事件日志（Application Id=1000）拿到"模块+偏移"→ `llvm-symbolizer` 符号化 → 建 `build-asan` 用 ASan 拿到精确 UAF 与分配/释放栈；
 - ASan 构建注意：`meson setup` 时 PATH 必须去掉 `C:\msys64\usr\bin`（否则 meson 命中 GNU `link.exe`）；产物只有 `mpv.exe`，从 `build-msys` 拷 `mpv.com` 才能接 stdout。

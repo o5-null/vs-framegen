@@ -5,6 +5,23 @@
 `vk-interop/` 已 gitignore，不入库）。本地测试包：`vk-interop/dev/mpv-playkit-resident/`，
 归档与 sha256：`vk-interop/dist/`。
 
+## 路径速查（与根 `..\AGENT.md`「两份本地播放器」一致）
+
+| 概念 | 路径 |
+|---|---|
+| 本工作区（互操作 mpv 源码 `mpv-src/` 用，注意与根 `..\mpv-src` 不是同一棵源码树） | `E:\code\dlssg-vfi\vk-interop\` |
+| **GPU 驻留 / VK 互操作测试包**（interop mpv + R82 驻留补丁 + FFmpeg PR #24316） | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident\` |
+| GPU 驻留 vpy 模板（只保留两个，默认 `Resident=2`） | `...\portable_config\vs\MEMC_DLSSG_NV.vpy`、`MEMC_VFG_NV.vpy` |
+| 一键构建（同步进上面的包） | `vk-interop\build.ps1 [-Target list|all|engines|mpv|vsxexport|ffmpeg|vs]` |
+| 插件源码（vsxexport） | `vk-interop\vs-plugin\vsxexport.c`、`vsx_ring.h` |
+| interop mpv 滤镜源码 | `vk-interop\mpv-src\video\filter\vf_vapoursynth*.c`、`vf_vsgpu*.c` |
+| 引擎源码（不在本目录） | `..\vs-fg\src\`（`build.bat`）；产物同步进 `dev\mpv-playkit-resident\vs-plugins\` |
+| 对比：playkit-pre 主线 CPU 驻留包（**不是这里的**） | `..\dev\mpv\`（`vsdlssg` 档位，`Resident=0`；由 `mpv-playkit-build.bat d vsdlssg --no-archive` + `dev\sync.cmd` 更新） |
+
+不要把这里的 `dev\mpv-playkit-resident` 与 `..\dev\mpv` 混用：前者是实验性 GPU 驻留（`Resident=2` 默认），
+后者是 playkit-pre 主线 CPU 驻留（`Resident=0`）。报告结果须写明宿主、`Resident` 值、脚本名。
+
+
 ## 0. 编程前必须查阅规范（硬性要求）
 
 **动手写或改任何代码之前，先按下表找到对应规范并核对；不要凭记忆写 Vulkan/CUDA 的结构体字段、
@@ -146,6 +163,7 @@ grep 不到时改查 `docs/cuda-extres-interop.html`、`docs/vkspec.html`。
   - 需要 VO 渲染或截图（Vulkan 路径）→ `--focus-on=never --geometry=4000:3000 --no-border`；
   - 不要对 Vulkan 测试加 `--window-minimized=yes`；确实需要最小化且不关心后端时才用（配 opengl）。
 - 这条对主代理和所有子代理都生效：测试期间反复抢焦点会打断用户操作。
+- **绝不准全局终止 mpv**：用户随时可能正在用 mpv 播放。排查/调试时只为本次测试启动的 mpv 记录 PID，收尾只按该 PID（或该测试启动的进程树）结束，禁止 `taskkill /im mpv.exe`、`Stop-Process -Name mpv`、`killall mpv` 这类全局操作（2026-12-16 用户明确要求）。
 
 
 ## 6. 相关文档

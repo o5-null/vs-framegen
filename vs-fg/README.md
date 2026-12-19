@@ -1,6 +1,6 @@
 # vs-fg
 
-VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带一个自包含的 **DLSS 4.5（310.9.16）引擎包**，在 RTX 30 系列上通过 sm86 解锁跑 2×–6× 整数倍补帧。同一份源码还编译出三个独立插件，一个引擎一个 DLL：`vxessfg`（Intel XeSS-FG）、`vvfg`（NVIDIA Video Frame Generation）、`vfsr4`（AMD FSR 4 帧生成）。引擎差异、部署与限制见 `docs\engines.md`。
+VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带一个自包含的 **DLSS 4.5（310.9.16）引擎包**，在 RTX 30 系列上通过 sm86 解锁跑 2×–6× 整数倍补帧。同一份源码还编译出其它独立插件，一个引擎一个 DLL：`vxessfg`（Intel XeSS-FG）、`vvfg`（NVIDIA Video Frame Generation）、`vfsr4`（AMD FSR 4 帧生成）、`vanr`/`vanrvk`（Apex Neural Rendering）、`vflyhigh`（FlyHigh Engine）。引擎差异、部署与限制见 `docs\engines.md`。
 
 - 直接吃平面 YUV（8/10/16 bit，4:2:0 / 4:2:2 / 4:4:4）或 `RGBS`，输出同格式、`multi` 倍帧数、`multi` 倍帧率
 - YUV 进出：不再需要 `resize` 到 RGBS 再转回来，省掉两趟全帧转换（1080p `multi=3` 实测每源帧省 1–3 ms，见下文）
@@ -11,14 +11,15 @@ VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带�
 
 | 路径 | 内容 |
 |---|---|
-| `bin\vdlssg.dll` `bin\vxessfg.dll` `bin\vvfg.dll` `bin\vfsr4.dll` | 编译产物（x64），一个引擎一个插件 |
-| `src\*.cpp` `src\*.h` | 共用核心（四个引擎同一份）：`frame_gen.cpp`（模块入口）、`fg_create.cpp`（参数解析与会话）、`fg_filter.cpp`（逐帧流水线）、`fg_props.cpp`（帧属性）、`fg_scene.cpp`（切镜/重复测量）+ `d3d12_ctx.cpp`（D3D12 上下文）+ 各引擎的 `*_session.cpp`；`profiles.h` 决定一个 DLL 用哪套，文件图见 `src\fg_filter.h` 顶部注释 |
-| `src\build.bat` | MSVC 构建脚本，一次编四个 DLL，`NGX_SDK` / `VS_INCLUDE` / `VCVARS` 可用环境变量覆盖 |
+| `bin\vdlssg.dll` `bin\vxessfg.dll` `bin\vvfg.dll` `bin\vfsr4.dll` `bin\vflyhigh.dll` | 编译产物（x64），一个引擎一个插件 |
+| `src\*.cpp` `src\*.h` | 共用核心（所有引擎同一份）：`frame_gen.cpp`（模块入口）、`fg_create.cpp`（参数解析与会话）、`fg_filter.cpp`（逐帧流水线）、`fg_props.cpp`（帧属性）、`fg_scene.cpp`（切镜/重复测量）+ `d3d12_ctx.cpp`（D3D12 上下文）+ 各引擎的 `*_session.cpp`；`profiles.h` 决定一个 DLL 用哪套，文件图见 `src\fg_filter.h` 顶部注释 |
+| `src\build.bat` | MSVC 构建脚本，一次编出多个 DLL，`NGX_SDK` / `VS_INCLUDE` / `VCVARS` 可用环境变量覆盖 |
 | `bin\dlss45\` | DLSS 4.5 引擎包：`version.dll` 解锁代理 + `dlssg_sm86\`（backend/kernels/runtime/xefg）+ `dlssg_sm86.ini`（`MaxGeneratedFrames=5`，即单趟 6×） |
 | `bin\xessfg\` | 同一引擎包，`Engine=XeSS`、`MaxGeneratedFrames=3`（XeSS-FG，4×） |
 | `bin\vfg\` | NVIDIA Video Effects SDK 四文件（VFG，进程内 IAT 解锁 sm_89 内核） |
 | `bin\fsr4\` | FSR 4 桥：`smv_fsrfg_bridge.dll` + AMD 签名 DLL + vkd3d-proton |
-| `test\` | `mf6.vpy`（DLSS 6×）、`xess4.vpy`、`vfg4.vpy`、`fsr4.vpy`、`all_engines.py`（四引擎各起子进程跑一遍）、`smoke.py` |
+| `bin\flyhigh\` | FlyHigh Engine 运行库（`flyhigh.dll`、`dxcompiler.dll`、`dxil.dll`）+ `models\flyhighfg2\`（模型权重为 CC BY-NC 4.0，非商用） |
+| `test\` | `mf6.vpy`（DLSS 6×）、`xess4.vpy`、`vfg4.vpy`、`fsr4.vpy`、`all_engines.py`（各引擎起子进程跑一遍）、`smoke.py` |
 | `mpv\MEMC_DLSSG_NV.vpy` | mpv-lazy 用的一键补帧脚本 |
 | `docs\` | 架构（`architecture.md`）、日志规范（`logging.md`）、引擎对比（`engines.md`）、mpv 接入、插件参数、多帧语义、4K 实测 |
 
@@ -98,6 +99,7 @@ YUV 的颜色编码不做成参数，而是每对从源帧属性里取（mpv 的
 out = core.vxessfg.FrameGen(src, multi=4, proxy_dir=r"...\xessfg")  # Intel XeSS-FG，2×–4×
 out = core.vvfg.FrameGen(src, multi=6, proxy_dir=r"...\vfg")      # NVIDIA VFG，2×–6×
 out = core.vfsr4.FrameGen(src, multi=2, proxy_dir=r"...\fsr4")     # AMD FSR 4
+out = core.vflyhigh.FrameGen(src, multi=4, proxy_dir=r"...\flyhigh")  # FlyHigh Engine，2×–8×
 ```
 
 VFG 每个中间帧要一条独立 CUDA context（模型把「上一帧」状态存在 context 里），1080p 默认 medium 档约 0.7 GB 显存（high 档 1.4 GB）+ 1.5–2.5 s 建 lane（high 0.4–0.75 s），6× 在 10 GB 卡上可行、4K 不可行，细节见 `docs\engines.md`。

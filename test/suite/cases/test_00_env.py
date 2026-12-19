@@ -74,7 +74,7 @@ def test_ffmpeg():
 
 
 def test_sample_media(media):
-    path = require(media, "没有默认测试片（放 media\\sintel_trailer_1080p.mp4 或设 VFI_VIDEO）")
+    path = require(media, "没有默认测试片（放 测试数据\\test.mp4 或设 VFI_VIDEO）")
     assert path.stat().st_size > 1 << 20
 
 

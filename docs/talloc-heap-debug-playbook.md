@@ -1,5 +1,9 @@
 # talloc/ta 堆崩溃定位手册（mpv / Windows）
 
+> 2026-12-15 更新：本机已装 WinDbg，`cdb.exe` 实际路径见 `docs\windbg-debug-tools-2026-12-15.md`
+> （`C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2612.1001.0_x64__8wekyb3d8bbwe\amd64\cdb.exe`）。
+> 下文旧路径 `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\` 在本机不存在，用新路径替换。
+
 适用症状：`Assertion failed! File: ../ta/ta.c Line: 291 Expression: h->canary == CANARY`，MSYS2/clang64 构建的 mpv.exe，D3D11/D3D12 硬解滤镜场景。行号均指 `mpv-src/`。
 
 ## 1. canary 机制与故障判定

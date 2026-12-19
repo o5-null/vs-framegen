@@ -45,7 +45,9 @@ bool NgxSession::prepareResident(ResidentLayout& layout, std::string& error) {
 }
 
 bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
-                             uint64_t& signalValue, std::string& error) {
+                             uint64_t& signalValue, std::string& error, int slot, bool async) {
+  const uint32_t ringSlot = slot < 0 ? 0u : uint32_t(slot);
+  if (slot < 0) async = false;
   std::lock_guard<std::mutex> guard(g_lock);
   Impl& s = *impl_;
   signalValue = 0;
@@ -73,7 +75,10 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
     return false;
   }
   const auto wallStart = std::chrono::steady_clock::now();
-  if (!s.gpu->begin(error)) return false;
+  s.residentMultiBound = mfCount;
+  // A pass that will not be waited right away uses its own recording slot, so the previous pass's
+  // allocator stays in flight while this one records. Both ring slots are visited in turn.
+  if (!s.gpu->beginSlot(ringSlot, error)) return false;
   // The kernels that filled the shared buffers signalled this value on the exported fence; the
   // queue must not read the buffers before it. 0 = the caller synchronised its stream by itself.
   s.gpu->recordResidentWait(pass.cudaValue);
@@ -109,12 +114,24 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
     s.gpu->recordResidentCopyOut(signalValue);
   }
   s.gpu->recordDisableReadback();
+  if (async) {
+    // Submit and return: the queue works through this pass while the caller records the next one.
+    if (!s.gpu->submit(error)) return false;
+    if (NVSDK_NGX_FAILED(r)) {
+      error = describe("EvaluateDlssg", r);
+      return false;
+    }
+    result.wallMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - wallStart)
+                        .count();
+    return true;
+  }
   if (!s.gpu->endAndWait(error)) return false;
   if (NVSDK_NGX_FAILED(r)) {
     error = describe("EvaluateDlssg", r);
     return false;
   }
-  const bool suppressed = s.gpu->readDisable(error);
+  const bool suppressed = s.gpu->readDisable(error, int(ringSlot));
   if (!error.empty()) return false;
   result.suppressed = suppressed && mfCount <= 1;
   result.evaluateMs = s.gpu->timings().evaluateMs;
@@ -123,6 +140,23 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   result.wallMs = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - wallStart)
                       .count();
+  return true;
+}
+
+bool NgxSession::waitResident(GenerateResult& result, std::string& error, int slot) {
+  std::lock_guard<std::mutex> guard(g_lock);
+  Impl& s = *impl_;
+  if (!s.gpu || slot < 0) return true;
+  if (!s.gpu->waitSlot(uint32_t(slot), error)) return false;
+  s.gpu->readColorProbe();
+  const bool suppressed = s.gpu->readDisable(error, slot);
+  if (!error.empty()) return false;
+  // The multi-frame bound the pass ran with is the one residentRun was given; only the 2x path
+  // obeys the suppression hint (see ngx_generate.cpp: a later slot of a pair sets it too).
+  result.suppressed = suppressed && s.residentMultiBound <= 1;
+  result.evaluateMs = s.gpu->slotTimings(uint32_t(slot)).evaluateMs;
+  result.gpuMs = s.gpu->slotTimings(uint32_t(slot)).totalMs;
+  result.copyMs = s.gpu->slotTimings(uint32_t(slot)).copyMs;
   return true;
 }
 

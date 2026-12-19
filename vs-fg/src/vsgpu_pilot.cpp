@@ -24,6 +24,7 @@
 #include "VSHelper4.h"
 #include "VSVulkan4.h"
 #include "vsgpu_cu.h"
+#include "vsgpu_detect.h"
 #include "vfg_session.h"
 #include "vfg_measure.h"
 #include "yuv.h"
@@ -73,12 +74,15 @@ struct Data {
   std::mutex lock;  // 插帧要在同一对源面/插值面上串行执行
 
   // Scene 模式：一次测量只回读一个小结构体，像素不落主机。
-  CUdeviceptr measure = 0;
   float sceneThreshold = 0.12f;
 
   // Cadence 模式：一拍二 / 一拍三检测。边界是否重复按 pair 缓存，避免每帧重复测量。
   float cadenceThreshold = 0.005f;
   std::map<int, bool> repeatCache;
+
+  // Scene/Cadence 共用的单槽异步测量：GPU 写测量块 + 异步 D2H + CUDA event，
+  // 下一次取该 pair 结果时再等事件，而不是每次同步 streamSynchronize。
+  vsgpu::DetectAsync detect;
 
   bool ready = false;
   char initError[512] = {};
@@ -117,10 +121,7 @@ bool cudaDeviceFor(Data& d, VkPhysicalDevice phys, CUdevice& out, std::string& e
  * 2026-12-11 修：原来任何一步失败都直接 return，primaryCtxRetain 的引用计数留在那儿，
  * 每次重建 VS core 都会多钉一份上下文——显存账目随 seek 次数虚高。 */
 static void undoInitCuda(Data& d, CUdevice dev, bool ctxRetained) {
-  if (d.measure) {
-    d.cu.memFree(d.measure);
-    d.measure = 0;
-  }
+  d.detect.destroy(d.cu, d.imports, d.vsapi);
   if (d.kernels.module) d.kernels.unload(d.cu);
   if (d.outSem) {
     d.cu.destroyExternalSemaphore(d.outSem);
@@ -211,8 +212,8 @@ bool initCuda(Data& d, std::string& error) {
       undoInitCuda(d, dev, true);
       return false;
     }
-    if (d.cu.memAlloc(&d.measure, sizeof(VfgGpuMeasure)) != CUDA_SUCCESS) {
-      error = "cuMemAlloc(measure) failed";
+    if (!d.detect.init(d.cu, d.imports, d.sems, d.kernels, d.stream, d.vsapi, d.vk, d.core,
+                       d.srcVi, d.sceneThreshold, d.cadenceThreshold, error)) {
       undoInitCuda(d, dev, true);
       return false;
     }
@@ -796,128 +797,28 @@ const VSFrame* VS_CC getFrameInterp(int n, int activationReason, void* instanceD
   return out;
 }
 
-/* 一对帧的切镜/重复帧测量：与插件内建检测同口径，只回读 88 字节的测量块。 */
-bool measureScenePair(Data& d, const VSFrame* a, const VSFrame* b, int planeHeight, bool& cut,
-                      float& blockMax, std::string& error) {
-  cut = false;
-  blockMax = 0.0f;
-  const VSVideoInfo& vi = d.srcVi;
-  const int w = vi.width;
-  const int h = planeHeight;
-  const int step = 4;  // 与 fg_scene.cpp / scene_measure 的网格一致
-  const int cols = (w + step - 1) / step;
-  const int rows = (h + step - 1) / step;
-  if (w <= 0 || h <= 0 || cols < 3 || rows < 3) return true;  // 太小，没东西可判
-
-  char msg[512] = {};
-  VSVulkanExportedMemory ea{}, eb{};
-  if (d.vk->exportGPUPlane(a, 0, &ea, msg, sizeof msg)) {
-    error = msg[0] ? msg : "exportGPUPlane(a) failed";
-    return false;
-  }
-  if (d.vk->exportGPUPlane(b, 0, &eb, msg, sizeof msg)) {
-    CloseHandle(reinterpret_cast<HANDLE>(ea.handle));  // planeRef 没拿到，句柄仍归我们
-    error = msg[0] ? msg : "exportGPUPlane(b) failed";
-    return false;
-  }
-  PlaneRef pa{}, pb{};
-  const bool ok = planeRef(d, ea, h, pa, error) && planeRef(d, eb, h, pb, error);
-  if (!ok) {
-    PlaneRef* both[2] = {&pa, &pb};
-    frameReleaseAllRef(d, both, 2);
-    return false;
-  }
-  // 保守释放：测量做完（流已排空）后归还两帧的导入。
-  auto releaseBoth = [&] {
-    PlaneRef* both[2] = {&pa, &pb};
-    frameReleaseAllRef(d, both, 2);
-  };
-
-  // 亮度归一化口径与 fg_scene.cpp 一致：full 用峰值，limited 用 16~235 这段。
-  int err = 0;
-  const bool full =
-      d.vsapi->mapGetInt(d.vsapi->getFramePropertiesRO(a), "_Range", 0, &err) == 1 && err == 0;
-  const fg::YuvQuant quant = fg::yuvQuant(vi.format.bitsPerSample, full);
-
-  if (d.cu.memsetD8Async(d.measure, 0, sizeof(VfgGpuMeasure), d.stream) != CUDA_SUCCESS) {
-    error = "cuMemsetD8Async(measure) failed";
-    releaseBoth();
-    return false;
-  }
-  // 平面基址已是本平面首字节（planeRef 恒置 offset=0）。
-  const unsigned char* ya = reinterpret_cast<const unsigned char*>(pa.base);
-  const unsigned char* yb = reinterpret_cast<const unsigned char*>(pb.base);
-  int yaPitch = pa.pitch, ybPitch = pb.pitch;
-  int wi = w, hi = h, bytesv = vi.format.bytesPerSample, stepv = step;
-  float lumaOffset = quant.lumaOffset, lumaScale = quant.lumaScale;
-  VfgGpuMeasure* target = reinterpret_cast<VfgGpuMeasure*>(d.measure);
-  void* args[] = {(void*)&ya,   (void*)&yaPitch, (void*)&yb,        (void*)&ybPitch,
-                  (void*)&wi,   (void*)&hi,      (void*)&bytesv,    (void*)&stepv,
-                  (void*)&lumaOffset, (void*)&lumaScale, (void*)&target};
-  const unsigned bx = 16, by = 16;
-  const CUresult rc = d.cu.launchKernel(d.kernels.sceneMeasure, unsigned((cols + bx - 1) / bx),
-                                        unsigned((rows + by - 1) / by), 1, bx, by, 1, 0,
-                                        d.stream, args, nullptr);
-  if (rc != CUDA_SUCCESS) {
-    error = std::string("cuLaunchKernel(scene_measure): ") + d.cu.err(rc);
-    releaseBoth();
-    return false;
-  }
-  VfgGpuMeasure host{};
-  CUDA_MEMCPY2D cp{};
-  cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-  cp.srcDevice = d.measure;
-  cp.srcPitch = sizeof(VfgGpuMeasure);
-  cp.dstMemoryType = CU_MEMORYTYPE_HOST;
-  cp.dstHost = &host;
-  cp.dstPitch = sizeof(VfgGpuMeasure);
-  cp.WidthInBytes = sizeof(VfgGpuMeasure);
-  cp.Height = 1;
-  if (d.cu.memcpy2DAsync(&cp, d.stream) != CUDA_SUCCESS) {
-    error = "cuMemcpy2DAsync(measure) failed";
-    releaseBoth();
-    return false;
-  }
-  if (d.cu.streamSynchronize(d.stream) != CUDA_SUCCESS) {
-    error = "cuStreamSynchronize(measure) failed";
-    releaseBoth();
-    return false;
-  }
-  releaseBoth();
-
-  // 与 vfg_gpu.cpp 的 host 归约逐句一致。
-  const int sampleCount = (cols - 1) * (rows - 1);
-  double totalA = 0.0, totalB = 0.0;
-  for (int i = 0; i < 9; ++i) {
-    totalA += host.histA[i];
-    totalB += host.histB[i];
-  }
-  double hog = 0.0;
-  if (sampleCount > 0 && host.coverA >= 0.05 * sampleCount &&
-      host.coverB >= 0.05 * sampleCount && totalA > 1e-8 && totalB > 1e-8) {
-    double distance = 0.0;
-    for (int i = 0; i < 9; ++i)
-      distance += std::fabs(host.histA[i] / totalA - host.histB[i] / totalB);
-    hog = 0.5 * distance;
-  }
-  cut = d.sceneThreshold > 0.0f && hog >= d.sceneThreshold;
-  blockMax = host.blockMax;
-  return true;
-}
-
-/* 切镜/重复帧检测：相邻两帧在 GPU 上测一次，把 flags 写进一帧共享原帧平面的新帧。 */
+/* 切镜/重复帧检测：相邻两帧在 GPU 上测一次，把 flags 写进一帧共享原帧平面的新帧。
+   测量走单槽异步流水：本帧先取回上一帧提交的 pair 结果，再提交下一 pair 的 GPU 测量，
+   让 D2H 回读与下一帧的上游上传/CPU 调度重叠。 */
 const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceData, void** frameData,
                                    VSFrameContext* frameCtx, VSCore* core, const VSAPI* vsapi) {
   auto* d = static_cast<Data*>(instanceData);
   (void)frameData;
   const int last = d->srcVi.numFrames > 0 ? d->srcVi.numFrames - 1 : -1;
   const bool wantNext = last < 0 || n + 1 <= last;
+  const bool wantPrefetch = last < 0 || n + 2 <= last;
+  auto requestN = [&](int idx, int count) {
+    if (idx < 0 || (last >= 0 && idx > last)) return;
+    for (int i = 0; i < count; ++i) vsapi->requestFrameFilter(idx, d->src, frameCtx);
+  };
 
   if (activationReason == arInitial) {
-    // 对 n 请求两次：一次留给返回的原帧，一次给导出版（导出会做一次共享的 D2D 复制）。
-    vsapi->requestFrameFilter(n, d->src, frameCtx);
-    vsapi->requestFrameFilter(n, d->src, frameCtx);
-    if (wantNext) vsapi->requestFrameFilter(n + 1, d->src, frameCtx);
+    // 每个被 getExportableFrameFilter 取走的帧都必须还剩另一条 request 记录；
+    // 否则 VS 会把源帧原地交权（HandOff::Input），上游缓存就无法再复用它。
+    // 因此 N 次导出需要 N+1 条请求记录（输出帧自身持有的引用可充当一条）。
+    requestN(n, 2);  // 输出原帧 + 本帧同步回退导出
+    if (wantNext) requestN(n + 1, 3);  // 回退 pair n + 预取 pair n+1 各一次导出
+    if (wantPrefetch) requestN(n + 2, 2);  // 预取 pair n+1 的第二次导出
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
@@ -933,46 +834,69 @@ const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceDa
   // 缓冲/流。加锁串行化（与 Interp 同一做法）。
   std::lock_guard<std::mutex> guard(d->lock);
 
-  char msg[512] = {};
   const VSFrame* a = vsapi->getFrameFilter(n, d->src, frameCtx);
   if (!a) {
     vsapi->setFilterError("getFrameFilter(n) failed", frameCtx);
     return nullptr;
   }
-  const VSFrame* aExp = d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
-  if (!aExp) {
-    vsapi->freeFrame(a);
-    vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter(n) failed", frameCtx);
-    return nullptr;
-  }
-  const VSFrame* bExp = nullptr;
-  if (wantNext) {
-    bExp = d->vk->getExportableFrameFilter(n + 1, d->src, frameCtx, msg, sizeof msg);
-    if (!bExp) {
-      vsapi->freeFrame(aExp);
-      vsapi->freeFrame(a);
-      vsapi->setFilterError(msg[0] ? msg : "getExportableFrameFilter(n+1) failed", frameCtx);
-      return nullptr;
-    }
-  }
 
   bool cut = false;
-  float blockMax = 0.0f;
   std::string error;
   bool ok = true;
   if (wantNext) {
-    ok = waitInput(*d, aExp, 1, error) && waitInput(*d, bExp, 1, error) &&
-         measureScenePair(*d, aExp, bExp, vsapi->getFrameHeight(aExp, 0), cut, blockMax, error);
-  }
-  // 归还 take 帧前排空本流：measureScenePair 用的是这条流，freeFrame 之后平面就回核心了。
-  if (d->stream)
-    d->cu.streamSynchronize(d->stream);
-  if (bExp) vsapi->freeFrame(bExp);
-  vsapi->freeFrame(aExp);
-  if (!ok) {
-    vsapi->freeFrame(a);
-    vsapi->setFilterError(error.c_str(), frameCtx);
-    return nullptr;
+    // 首次调用/随机 seek/乱序请求：pair n 尚未提交时先补测它，保证它在流里的顺序。
+    if (!d->detect.hasOutcome(n) && !d->detect.hasPendingFor(n)) {
+      char msg[512] = {};
+      const VSFrame* ea = d->vk->getExportableFrameFilter(n, d->src, frameCtx, msg, sizeof msg);
+      const VSFrame* eb = nullptr;
+      if (!ea) {
+        error = msg[0] ? msg : "getExportableFrameFilter(n) failed";
+        ok = false;
+      } else {
+        eb = d->vk->getExportableFrameFilter(n + 1, d->src, frameCtx, msg, sizeof msg);
+        if (!eb) {
+          error = msg[0] ? msg : "getExportableFrameFilter(n+1) failed";
+          ok = false;
+        }
+      }
+      if (ok && !d->detect.launch(n, ea, eb, error)) ok = false;
+      if (eb) vsapi->freeFrame(eb);
+      if (ea) vsapi->freeFrame(ea);
+    }
+
+    // 双槽：先把下一对 n+1 排进另一个槽（排在 pair n 之后的同一流上），再去等 pair n；
+    // 失败只放弃预取，本帧结果仍然有效。
+    if (ok && wantPrefetch && !d->detect.hasOutcome(n + 1) && !d->detect.hasPendingFor(n + 1)) {
+      char pmsg[512] = {};
+      const VSFrame* p1 =
+          d->vk->getExportableFrameFilter(n + 1, d->src, frameCtx, pmsg, sizeof pmsg);
+      if (p1) {
+        const VSFrame* p2 =
+            d->vk->getExportableFrameFilter(n + 2, d->src, frameCtx, pmsg, sizeof pmsg);
+        if (p2) {
+          std::string perr;
+          d->detect.launch(n + 1, p1, p2, perr);
+          vsapi->freeFrame(p2);
+        }
+        vsapi->freeFrame(p1);
+      }
+    }
+
+    vsgpu::DetectOutcome outcome{};
+    if (ok && !d->detect.getOutcome(n, outcome)) {
+      if (!d->detect.finishIndex(n, error)) {
+        ok = false;
+      } else if (!d->detect.getOutcome(n, outcome)) {
+        error = "scene measure outcome missing";
+        ok = false;
+      }
+    }
+    if (!ok) {
+      vsapi->freeFrame(a);
+      vsapi->setFilterError(error.c_str(), frameCtx);
+      return nullptr;
+    }
+    cut = outcome.cut;
   }
 
   // 共享原帧平面、只换属性：像素零拷贝，帧仍是 GPU 驻留帧（与 vfg_gpu_filter 的 repeatSource 同法）。
@@ -988,6 +912,7 @@ const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceDa
   VSMap* props = vsapi->getFramePropertiesRW(out);
   // 每帧都写（含 0）：“有 props 就说明由外部检测接管”，插件据此不再自己测切镜。
   vsapi->mapSetInt(props, "_SceneChangeNext", cut ? 1 : 0, maReplace);
+  d->detect.pruneBefore(n - 8);
   vsapi->freeFrame(a);
   return out;
 }
@@ -995,8 +920,8 @@ const VSFrame* VS_CC getFrameScene(int n, int activationReason, void* instanceDa
 /* 一拍二 / 一拍三检测：找出本帧所在重复组 [g, g+k-1]，写 _CadenceStart / _CadenceRun。
 
    判据与重复帧阈值同口径（blockMax < cadenceThreshold），但结果按"组"表达，插件据此
-   跳过整组、拿组首与组后的真正下一张做插值。边界是否重复按对缓存，顺序取帧时每帧
-   只需要新测一条边界。
+   跳过整组、拿组首与组后的真正下一张做插值。边界是否重复按对缓存；热稳态下每帧只等
+   上一帧预取的边界结果，并异步提交再下一条边界。
 */
 const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instanceData,
                                      void** frameData, VSFrameContext* frameCtx, VSCore* core,
@@ -1009,11 +934,26 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
   if (w0 < 0) w0 = 0;
   int w1 = n + (maxRun - 1);
   if (last >= 0 && w1 > last) w1 = last;
+  auto valid = [&](int idx) { return idx >= 0 && (last < 0 || idx <= last); };
 
   if (activationReason == arInitial) {
-    vsapi->requestFrameFilter(n, d->src, frameCtx);  // 返回帧（共享平面用）
-    for (int i = w0 - 1; i <= w1; ++i)
-      if (i >= 0 && (last < 0 || i <= last)) vsapi->requestFrameFilter(i, d->src, frameCtx);
+    // 最坏情况下本帧要同步补测 w0..w1 的所有缺失边界，再预取 p=n+3：
+    // 每条边界消耗两个导出帧，所以逐帧统计可能被 getExportableFrameFilter 取走的次数，
+    // 并按「对方仍需要一条请求记录防止原地交权」准备 N+1 条请求。
+    const int p = n + 3;
+    for (int f = n - 3; f <= n + 3; ++f) {
+      if (!valid(f)) continue;
+      int takes = 0;
+      for (int i = w0; i <= w1; ++i) {
+        if (i <= 0) continue;
+        if (f == i - 1 || f == i) ++takes;
+      }
+      if (valid(p) && p > 0 && (f == p - 1 || f == p)) ++takes;
+      // 输出帧 n 的普通引用在导出期间仍活着，可作为最后一条 keep-alive 记录。
+      int entries = takes + (f == n ? 0 : 1);
+      if (entries == 0) entries = 1;  // 至少请求一次（例如单帧片源）
+      for (int k = 0; k < entries; ++k) vsapi->requestFrameFilter(f, d->src, frameCtx);
+    }
     return nullptr;
   }
   if (activationReason != arAllFramesReady) return nullptr;
@@ -1045,38 +985,66 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
 
   bool ok = true;
   std::string error;
+
+  // 阶段 1：先把窗口中尚未缓存/结果/在飞的边界提交进槽位（冷启动或 seek 时可能多条）。
   for (int i = w0; i <= w1 && ok; ++i) {
     if (i <= 0) {
       d->repeatCache[i] = false;
       continue;
     }
     if (d->repeatCache.find(i) != d->repeatCache.end()) continue;
+    if (d->detect.hasOutcome(i) || d->detect.hasPendingFor(i)) continue;
     const VSFrame* pa = getExp(i - 1);
+    if (!pa) {
+      error = "getExportableFrameFilter(cadence i-1) failed";
+      ok = false;
+      break;
+    }
     const VSFrame* pb = getExp(i);
-    if (!pa || !pb) {
-      error = "getExportableFrameFilter(cadence window) failed";
+    if (!pb) {
+      error = "getExportableFrameFilter(cadence i) failed";
       ok = false;
       break;
     }
-    if (!waitInput(*d, pa, 1, error) || !waitInput(*d, pb, 1, error)) {
+    if (!d->detect.launch(i, pa, pb, error)) {
       ok = false;
       break;
     }
-    bool cut = false;
-    float blockMax = 0.0f;
-    if (!measureScenePair(*d, pa, pb, vsapi->getFrameHeight(pa, 0), cut, blockMax, error)) {
-      ok = false;
-      break;
-    }
-    d->repeatCache[i] = blockMax < d->cadenceThreshold;
   }
-  /* 2026-12-13：take 帧（getExportableFrameFilter）的平面已交给 CUDA，但严格的
-     归还顺序是「宿主/内核读完 → 发布完成 → freeFrame」。这里 measureScenePair 返回前
-     已经 streamSynchronize（见其实现），所以此刻归还安全；但它必须是最后一个引用：
-     fin 里 fg 引擎拿 a 当 newGPUVideoFrame 的属性源，按 VS 的约定属性帧是加引用而非借用，
-     所以这里 freeFrame 不会打断它。释放前再同步一次，防 measure 走的是另一条流。 */
-  if (!exported.empty() && d->stream)
-    d->cu.streamSynchronize(d->stream);
+
+  // 阶段 2：在等待窗口内待决边界之前先提交下一条预取边界（n+3），让它排在后面同一流上。
+  const int p = n + 3;
+  if (ok && valid(p) && p > 0 && d->repeatCache.find(p) == d->repeatCache.end() &&
+      !d->detect.hasOutcome(p) && !d->detect.hasPendingFor(p)) {
+    const VSFrame* pa = getExp(p - 1);
+    const VSFrame* pb = getExp(p);
+    if (pa && pb) {
+      std::string perr;
+      d->detect.launch(p, pa, pb, perr);  // 预取失败不提升为当前帧错误
+    }
+  }
+
+  // 阶段 3：再按顺序解析窗口边界结果（阻塞只发生在当前帧真正需要的结果上）。
+  for (int i = w0; i <= w1 && ok; ++i) {
+    if (i <= 0) {
+      d->repeatCache[i] = false;
+      continue;
+    }
+    if (d->repeatCache.find(i) != d->repeatCache.end()) continue;
+    vsgpu::DetectOutcome out{};
+    if (!d->detect.getOutcome(i, out)) {
+      if (!d->detect.finishIndex(i, error)) {
+        ok = false;
+        break;
+      }
+      if (!d->detect.getOutcome(i, out)) {
+        error = "cadence measure outcome missing";
+        ok = false;
+        break;
+      }
+    }
+    d->repeatCache[i] = out.blockMax < d->cadenceThreshold;
+  }
   for (auto& kv : exported) vsapi->freeFrame(kv.second);
   if (!ok) {
     vsapi->freeFrame(a);
@@ -1096,6 +1064,7 @@ const VSFrame* VS_CC getFrameCadence(int n, int activationReason, void* instance
     else
       ++it;
   }
+  d->detect.pruneBefore(n - 8);
 
   const VSFrame* planes[3] = {a, a, a};
   const int indices[3] = {0, 1, 2};
@@ -1124,12 +1093,12 @@ void VS_CC freeFilter(void* instanceData, VSCore* core, const VSAPI* vsapi) {
                    d->imports.map.size(), double(d->imports.totalBytes()) / 1048576.0);
     // 保守顺序：cuMemFree 要求映射上没有在飞访问，先把这条流排空，再拆导入/信号量。
     if (d->stream) d->cu.streamSynchronize(d->stream);
+    d->detect.destroy(d->cu, d->imports, d->vsapi);
     d->imports.clear(d->cu);
     d->sems.clear(d->cu);
     if (d->outSem) d->cu.destroyExternalSemaphore(d->outSem);
     if (d->stream) d->cu.streamDestroy(d->stream);
     if (d->timeline) d->vk->freeGPUTimeline(d->timeline);
-    if (d->measure) d->cu.memFree(d->measure);
     d->kernels.unload(d->cu);
   }
   if (d->ctx && d->dev >= 0) {

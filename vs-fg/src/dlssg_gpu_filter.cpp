@@ -197,6 +197,22 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   std::lock_guard<std::mutex> guard(s->lock);
 
   const auto t0 = std::chrono::steady_clock::now();
+  // Segment stamps for VDLSSG_TIMING: where the wall time of a resident frame goes (imports, the
+  // two passes' host waits, the readback). Handy to compare against the CPU path's log line.
+  const bool timing = std::getenv("VDLSSG_TIMING") != nullptr;
+  std::string seg;
+  auto stamp = [&](const char* name, std::chrono::steady_clock::time_point& from) {
+    if (!timing) return;
+    const auto now = std::chrono::steady_clock::now();
+    seg += " ";
+    seg += name;
+    seg += "=";
+    char b[32];
+    std::snprintf(b, sizeof(b), "%.2f", std::chrono::duration<double, std::milli>(now - from).count());
+    seg += b;
+    from = now;
+  };
+  std::chrono::steady_clock::time_point segAt = t0;
   char pairArgs[96];
   std::snprintf(pairArgs, sizeof(pairArgs), "{\"n\":%d,\"slot\":%d,\"mult\":%d}", n, slot, mult);
   const vtrace::Span pairSpan("dlssg", "pair", pairArgs);
@@ -265,6 +281,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const int pairB = int(run > 1 ? groupStart + run : srcA + 1);
   PairFrames pair;
   if (!fetchPairForExport(*s, data, pairA, pairB, frameCtx, pair)) return nullptr;
+  stamp("fetch", segAt);
 
   // The colour encoding is a frame property and may change mid-stream.
   const fg::ColorFormat format = fg::applySourceColor(vsapi, pair.a, data->format);
@@ -298,6 +315,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // Cut flags from an outside detector (k7's GPU_SCENE stage) own the cut decision; the device
   // measurement only runs when neither side supplied them. A cadence stage makes the pair a group
   // span, so the built-in duplicate measurement is skipped entirely.
+  stamp("import", segAt);
   int64_t probe = 0;
   const bool haveExternal =
       fg::framePropInt(vsapi, pair.a, "_SceneChangeNext", probe) ||
@@ -340,6 +358,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     // 归还本帧的导入借用：hold 用读 prev 的 copyFrame 之后就结束了，不归还会把 prev/cur 的
     // 映射钉在 VS 池块上，Imports 借用计数不归零，每帧泄漏一份，内存/显存稳定增长。
     releaseImports();
+    stamp("release", segAt);
+    if (timing && data->log) FGLOG_I(FG_NS, "timing held n=%d:%s", n, seg.c_str());
     return out;
   };
 
@@ -390,13 +410,18 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   pass1.copyMotion = sendMotion;
   pass1.multiFrameCount = uint32_t(mult - 1);
   pass1.multiFrameIndex = 0;
+  // Slot 0 records pass 1, slot 1 pass 2. Pass 1 is submitted without waiting: the queue works
+  // through it while the host prepares the current frame's shared buffers and records pass 2, so
+  // only pass 2's wait remains on the host. Both slots are reused on the next pair, when
+  // beginSlot() waits for the previous submission on that slot (completed long ago by then).
   pass1.cudaValue = cudaValue;
-  if (!s->session->residentRun(pass1, result, signal1, error)) {
+  if (!s->session->residentRun(pass1, result, signal1, error, 0, true)) {
     releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
+  stamp("toColor", segAt);
 
   if (!toColorBuffer(*s, cur, kColor1, format, error) ||
       (sendMotion && !packMotion(*s, curField, kMotion1, error)) || !signalFence(*s, error)) {
@@ -417,12 +442,13 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   pass2.multiFrameCount = uint32_t(mult - 1);
   pass2.multiFrameIndex = uint32_t(haveCadence ? pos : slot);
   pass2.cudaValue = cudaValue;
-  if (!s->session->residentRun(pass2, result, signal2, error)) {
+  if (!s->session->residentRun(pass2, result, signal2, error, 1, false)) {
     releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
+  stamp("pass2", segAt);
 
   if (result.suppressed) {
     resetHistoryOnHold(data);
@@ -449,6 +475,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
   }
+  stamp("readback", segAt);
 
   fg::Timeline timeline = data->timeline;
   timeline.slot = slot;
@@ -463,7 +490,15 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                  wall);
   }
   releaseImports();
+  stamp("release", segAt);
   releasePair(vsapi, pair);
+  if (timing && data->log) {
+    const double wall =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    char b[128];
+    std::snprintf(b, sizeof(b), "%.2f", wall);
+    FGLOG_I(FG_NS, "timing gen n=%d: wall=%s%s", n, b, seg.c_str());
+  }
   return out;
 }
 

@@ -1,0 +1,470 @@
+// lsfg_session.cpp - LSFG 3.1 session behind the shared frame-generation core.
+//
+// The official lsfg-vk.dll is loaded only as a data source: its RT_RCDATA section carries the
+// LSFG 3.1 SPIR-V shaders. Everything else (device, descriptors, passes) lives in
+// lsfg_vk.cpp / lsfg_pipeline.cpp, so the plugin links the Vulkan loader and nothing else.
+
+#include "lsfg_session.h"
+
+#include "fg_log.h"
+#include "lsfg_pipeline.h"
+#include "lsfg_vk.h"
+#include "yuv.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace lsfg {
+namespace {
+
+double nowMs() {
+  using clock = std::chrono::steady_clock;
+  return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+std::string wideToUtf8(const std::wstring& wide) {
+  if (wide.empty()) return std::string();
+  const int need =
+      WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), int(wide.size()), nullptr, 0, nullptr, nullptr);
+  if (need <= 0) return std::string();
+  std::string text(size_t(need), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), int(wide.size()), &text[0], need, nullptr, nullptr);
+  return text;
+}
+
+bool fileExists(const std::wstring& path) {
+  return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::wstring wideFromEnv(const char* name) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return std::wstring();
+  const int need = MultiByteToWideChar(CP_UTF8, 0, v, -1, nullptr, 0);
+  if (need <= 0) return std::wstring();
+  std::wstring wide(size_t(need), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, v, -1, &wide[0], need);
+  while (!wide.empty() && wide.back() == L'\0') wide.pop_back();
+  return wide;
+}
+
+uint32_t envU32(const char* name, uint32_t fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  char* end = nullptr;
+  const unsigned long n = std::strtoul(v, &end, 10);
+  if (end == v) return fallback;
+  return uint32_t(n);
+}
+
+float envFloat(const char* name, float fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  char* end = nullptr;
+  const float f = std::strtof(v, &end);
+  if (end == v || !(f > 0.0f)) return fallback;
+  return f;
+}
+
+int envInt(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  char* end = nullptr;
+  const long n = std::strtol(v, &end, 10);
+  if (end == v) return fallback;
+  return int(n);
+}
+
+std::string lowerText(const char* text) {
+  std::string out(text ? text : "");
+  for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+int parseColorSpace(const std::string& text) {
+  if (text == "srgb") return 0;
+  if (text == "hdr10") return 1;
+  if (text == "scrgb") return 2;
+  if (text == "dcip3") return 3;
+  return -1;
+}
+
+int parseTransferFunction(const std::string& text) {
+  if (text == "srgb") return 0;
+  if (text == "linear") return 1;
+  if (text == "pq") return 2;
+  if (text == "hlg") return 3;
+  if (text == "scrgbnl") return 4;
+  if (text == "dcip3") return 5;
+  return -1;
+}
+
+// Everything the pipeline variant depends on, resolved from the script's lsfg_* parameters (explicit
+// wins), then the VFG_LSFG_* environment fallbacks, then the lsfg-vk defaults: quality shaders,
+// fp32, flow 1.0, sRGB/sRGB, <proxyDir>\lsfg-vk.dll.
+struct ResolvedOptions {
+  std::wstring dllPath;
+  Options pipe;
+  std::string key;
+};
+
+ResolvedOptions resolveOptions(const fg::Config& config) {
+  ResolvedOptions r;
+  r.dllPath = config.lsfgDllGiven ? config.lsfgDll : wideFromEnv("VFG_LSFG_DLL");
+  if (r.dllPath.empty()) r.dllPath = config.proxyDir + L"\\lsfg-vk.dll";
+  const float flow = config.lsfgFlowGiven ? config.lsfgFlow : envFloat("VFG_LSFG_FLOW", 1.0f);
+  // lsfg-vk validates flow_scale into 0.25..1.0; the script parameter is range-checked already,
+  // environment values are clamped the same way here.
+  r.pipe.flow = std::min(1.0f, std::max(0.25f, flow));
+  r.pipe.performance = config.lsfgPerfGiven ? config.lsfgPerf : envInt("VFG_LSFG_PERF", 0) != 0;
+  r.pipe.halfPrecision = config.lsfgFp16Given ? config.lsfgFp16 : envInt("VFG_LSFG_FP16", 0) != 0;
+  if (config.lsfgColorSpaceGiven) {
+    r.pipe.colorSpace = config.lsfgColorSpace;
+  } else {
+    const int cs = parseColorSpace(lowerText(std::getenv("VFG_LSFG_COLOR_SPACE")));
+    r.pipe.colorSpace = uint32_t(cs >= 0 ? cs : 0);
+  }
+  if (config.lsfgTransferGiven) {
+    r.pipe.transferFunction = config.lsfgTransfer;
+  } else {
+    const int tf = parseTransferFunction(lowerText(std::getenv("VFG_LSFG_TRANSFER")));
+    r.pipe.transferFunction = uint32_t(tf >= 0 ? tf : 0);
+  }
+  char key[512];
+  _snprintf_s(key, sizeof(key), _TRUNCATE, "flow=%.4f;perf=%d;fp16=%d;cs=%u;tf=%u;",
+              r.pipe.flow, int(r.pipe.performance), int(r.pipe.halfPrecision), r.pipe.colorSpace,
+              r.pipe.transferFunction);
+  r.key = wideToUtf8(r.dllPath) + "|" + key;
+  return r;
+}
+
+inline uint8_t clampByte(float v) {
+  if (!(v == v)) return 0;  // NaN
+  const float x = v * 255.0f + 0.5f;
+  if (x <= 0.0f) return 0;
+  if (x >= 255.0f) return 255;
+  return uint8_t(x);
+}
+
+// One source frame (RGBS float planes or planar YUV) into RGBA8, alpha opaque. Same packing as the
+// FlyHigh session: HDR transfers are not decoded here, code values go to the 8-bit engine directly.
+void packFrame(const fg::PlaneView& src, const fg::ColorFormat& format, uint32_t w, uint32_t h,
+               uint8_t* dst) {
+  const size_t rowBytes = size_t(w) * 4;
+  if (!format.isYuv()) {
+    for (uint32_t y = 0; y < h; y++) {
+      const float* r = reinterpret_cast<const float*>(src.data[0] + ptrdiff_t(y) * src.stride[0]);
+      const float* g = reinterpret_cast<const float*>(src.data[1] + ptrdiff_t(y) * src.stride[1]);
+      const float* b = reinterpret_cast<const float*>(src.data[2] + ptrdiff_t(y) * src.stride[2]);
+      uint8_t* out = dst + size_t(y) * rowBytes;
+      for (uint32_t x = 0; x < w; x++) {
+        out[0] = clampByte(r[x]);
+        out[1] = clampByte(g[x]);
+        out[2] = clampByte(b[x]);
+        out[3] = 255;
+        out += 4;
+      }
+    }
+    return;
+  }
+  fg::ColorFormat plain = format;
+  plain.transfer = 2;
+  const fg::YuvQuant quant = fg::yuvQuant(plain.bits, plain.fullRange);
+  const fg::YuvCoefficients co = fg::yuvCoefficients(plain.matrix);
+  std::vector<float> r(w), g(w), b(w);
+  for (uint32_t y = 0; y < h; y++) {
+    fg::yuvRowToRgb(src, plain, int(w), int(h), int(y), quant, co, r.data(), g.data(), b.data());
+    uint8_t* out = dst + size_t(y) * rowBytes;
+    for (uint32_t x = 0; x < w; x++) {
+      out[0] = clampByte(r[x]);
+      out[1] = clampByte(g[x]);
+      out[2] = clampByte(b[x]);
+      out[3] = 255;
+      out += 4;
+    }
+  }
+}
+
+// One RGBA8 frame from the engine into the caller's planes (float RGBS, or planar YUV through the
+// shared YUV row writer; chroma is averaged over each subW x subH block as in the other engines).
+void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, uint32_t h,
+                 const fg::PlaneSink& out) {
+  const size_t rowBytes = size_t(w) * 4;
+  if (!format.isYuv()) {
+    for (uint32_t y = 0; y < h; y++) {
+      const uint8_t* in = src + size_t(y) * rowBytes;
+      float* r = reinterpret_cast<float*>(out.data[0] + ptrdiff_t(y) * out.stride[0]);
+      float* g = reinterpret_cast<float*>(out.data[1] + ptrdiff_t(y) * out.stride[1]);
+      float* b = reinterpret_cast<float*>(out.data[2] + ptrdiff_t(y) * out.stride[2]);
+      for (uint32_t x = 0; x < w; x++) {
+        r[x] = in[0] / 255.0f;
+        g[x] = in[1] / 255.0f;
+        b[x] = in[2] / 255.0f;
+        in += 4;
+      }
+    }
+    return;
+  }
+  fg::ColorFormat plain = format;
+  plain.transfer = 2;
+  fg::YuvRowWriter writer;
+  writer.bind(out, plain, int(w), int(h));
+  const int subH = format.subH;
+  std::vector<float> rgb(size_t(w) * 3 * size_t(subH));
+  const float* rows[6] = {};
+  for (int cy = 0; cy < writer.chromaRows(); cy++) {
+    int count = 0;
+    for (int dy = 0; dy < subH; dy++) {
+      const uint32_t y = uint32_t(cy) * uint32_t(subH) + uint32_t(dy);
+      if (y >= h) break;
+      const uint8_t* in = src + size_t(y) * rowBytes;
+      float* r = rgb.data() + size_t(count) * 3 * size_t(w);
+      float* g = r + w;
+      float* b = r + size_t(w) * 2;
+      for (uint32_t x = 0; x < w; x++) {
+        r[x] = in[0] / 255.0f;
+        g[x] = in[1] / 255.0f;
+        b[x] = in[2] / 255.0f;
+        in += 4;
+      }
+      rows[count * 3 + 0] = r;
+      rows[count * 3 + 1] = g;
+      rows[count * 3 + 2] = b;
+      count++;
+    }
+    writer.writeBlock(cy, rows, count);
+  }
+}
+
+}  // namespace
+
+struct LsfgSession::Impl {
+  VkDeviceCtx ctx;
+  Pipeline pipeline;
+  bool ready = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  ResolvedOptions options;
+  uint64_t streamCounter = 0;
+  uint32_t iteration = 0;  // pre-pass counter: source layer index of the next pair
+  std::mutex lock;
+
+  // The pair currently held by the pre-pass; other slots of the same pair only run the main pass.
+  bool pairValid = false;
+  uint64_t pairStream = 0;
+  int64_t pairIndex = -1;
+  uint32_t pairCount = 0;
+  fg::ColorFormat pairFormat;
+
+  // What a filter must agree on to share this session (besides the frame size).
+  std::string adapterKey;
+
+  bool init(const fg::Config& config, std::string& error) {
+    width = config.width;
+    height = config.height;
+    adapterKey = config.adapterAuto ? "auto" : "#" + std::to_string(config.adapterIndex + 1);
+    if (width < 64 || height < 64) {
+      error = "frame size " + std::to_string(width) + "x" + std::to_string(height) +
+              " is below the 64x64 minimum of the LSFG engine";
+      return false;
+    }
+    // The DLL is both the package marker and the shader container; lsfg_dll=, then VFG_LSFG_DLL,
+    // then <proxyDir>\lsfg-vk.dll.
+    options = resolveOptions(config);
+    if (!fileExists(options.dllPath)) {
+      error = "lsfg-vk.dll not found at " + wideToUtf8(options.dllPath) +
+              " (point proxy_dir or lsfg_dll at the Lossless Scaling folder, or set VFG_LSFG_DLL)";
+      return false;
+    }
+
+    const double t0 = nowMs();
+    if (!ctx.init(config.adapterIndex, config.adapterAuto, options.pipe.halfPrecision, error))
+      return false;
+    if (!pipeline.init(&ctx, options.dllPath, width, height, options.pipe, error)) {
+      ctx.destroy();
+      return false;
+    }
+    ready = true;
+    if (config.log) {
+      FGLOG_I("vlsfg",
+              "session: gpu=%s size=%ux%u flow=%.2f perf=%d fp16=%d color=%u transfer=%u "
+              "shaders=26 init_ms=%.1f",
+              ctx.props.deviceName, width, height, options.pipe.flow, int(options.pipe.performance),
+              int(options.pipe.halfPrecision), options.pipe.colorSpace,
+              options.pipe.transferFunction, nowMs() - t0);
+    }
+    return true;
+  }
+
+  void shutdown() {
+    if (ready) {
+      pipeline.shutdown();
+      ready = false;
+    }
+    ctx.destroy();
+  }
+};
+
+namespace {
+
+std::mutex g_sessionLock;
+LsfgSession* g_session = nullptr;
+int g_refs = 0;
+
+}  // namespace
+
+LsfgSession::LsfgSession(Impl* impl) : impl_(impl) {}
+LsfgSession::~LsfgSession() {
+  if (impl_) {
+    impl_->shutdown();
+    delete impl_;
+    impl_ = nullptr;
+  }
+}
+
+uint32_t LsfgSession::width() const { return impl_->width; }
+uint32_t LsfgSession::height() const { return impl_->height; }
+
+uint64_t LsfgSession::newStream() {
+  std::lock_guard<std::mutex> guard(impl_->lock);
+  return ++impl_->streamCounter;
+}
+
+LsfgSession* LsfgSession::acquire(const fg::Config& config, std::string& error) {
+  // Every lsfg_* knob shapes the pipeline (shader set, layer counts, flow, UBO colour fields), so
+  // a filter that asks for a different variant must not share the running session.
+  const ResolvedOptions wanted = resolveOptions(config);
+  std::lock_guard<std::mutex> guard(g_sessionLock);
+  if (g_session) {
+    Impl* old = g_session->impl_;
+    const bool same = old->width == config.width && old->height == config.height &&
+                      old->adapterKey == (config.adapterAuto ? "auto" : "#" + std::to_string(config.adapterIndex + 1)) &&
+                      old->options.key == wanted.key && old->ready;
+    if (same) {
+      ++g_refs;
+      return g_session;
+    }
+    if (g_refs > 0) {
+      error = "only one frame size per process is supported (restart with a single size)";
+      return nullptr;
+    }
+    // An idle session from an earlier filter (kept across seeks) and this filter asks for another
+    // shape: rebuild it.
+    delete g_session;
+    g_session = nullptr;
+  }
+  std::unique_ptr<LsfgSession> session(new LsfgSession(new Impl()));
+  if (!session->impl_->init(config, error)) return nullptr;
+  g_session = session.release();
+  g_refs = 1;
+  return g_session;
+}
+
+void LsfgSession::release(LsfgSession* session) {
+  if (!session) return;
+  std::lock_guard<std::mutex> guard(g_sessionLock);
+  if (session != g_session) return;
+  if (--g_refs > 0) return;
+  // Kept for the next filter across a seek, exactly like the FSR4/FlyHigh sessions; a new stream id
+  // makes the pair cache miss on the first frame of the new filter.
+  if (!fg::keepSessionAcrossFilters()) {
+    g_session = nullptr;
+    delete session;
+  }
+}
+
+bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
+                           const fg::PlaneView* prevMv, const fg::PlaneView* curMv,
+                           uint64_t streamId, int64_t pairIndex, uint32_t multiFrameCount,
+                           uint32_t multiFrameIndex, const fg::ColorFormat& format,
+                           const fg::PlaneSink& out, fg::GenerateResult& result,
+                           std::string& error) {
+  (void)prevMv;
+  (void)curMv;
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> guard(s.lock);
+  if (!s.ready) {
+    error = "lsfg session is not initialised";
+    return false;
+  }
+  // multiFrameCount = 1 is the midpoint, 2 gives thirds, 3 quarters, and so on (up to 8x output).
+  if (multiFrameCount < 1 || multiFrameIndex < 1 || multiFrameIndex > multiFrameCount ||
+      multiFrameCount > 7) {
+    error = "frame index " + std::to_string(multiFrameIndex) + "/" + std::to_string(multiFrameCount) +
+            " is out of range";
+    return false;
+  }
+  const float t = float(multiFrameIndex) / float(multiFrameCount + 1);
+  const double tStart = nowMs();
+
+  double uploadMs = 0.0, pairMs = 0.0, mainMs = 0.0, readMs = 0.0, unpackMs = 0.0;
+  const bool needPair = !s.pairValid || s.pairStream != streamId || s.pairIndex != pairIndex ||
+                        s.pairCount != multiFrameCount || !s.pairFormat.matches(format);
+  if (needPair) {
+    const double u0 = nowMs();
+    // uploadCur() goes to source layer iteration%2, uploadPrev() to layer (iteration+1)%2.
+    packFrame(cur, format, s.width, s.height, s.pipeline.uploadCur());
+    packFrame(prev, format, s.width, s.height, s.pipeline.uploadPrev());
+    uploadMs = nowMs() - u0;
+    const double p0 = nowMs();
+    std::string pipeError;
+    // The alpha result keeps three iteration groups and the main-pass shaders blend the current
+    // group with the two previous ones for temporal flow smoothing. On the very first pair those
+    // two groups have no history yet, which leaves the first generated frame visibly noisier
+    // (especially in performance mode). Prime them with the same pair's flows first: two extra
+    // pre-passes, paid once per session.
+    if (s.iteration == 0) {
+      if (!s.pipeline.runPrePass(2, pipeError) || !s.pipeline.runPrePass(1, pipeError)) {
+        s.pairValid = false;
+        error = "LSFG pre-pass (priming) failed: " + pipeError;
+        return false;
+      }
+    }
+    if (!s.pipeline.runPrePass(s.iteration, pipeError)) {
+      s.pairValid = false;
+      error = "LSFG pre-pass failed: " + pipeError;
+      return false;
+    }
+    pairMs = nowMs() - p0;
+    ++s.iteration;
+    s.pairValid = true;
+    s.pairStream = streamId;
+    s.pairIndex = pairIndex;
+    s.pairCount = multiFrameCount;
+    s.pairFormat = format;
+  }
+
+  const double m0 = nowMs();
+  std::string pipeError;
+  if (!s.pipeline.runMain(t, pipeError)) {
+    error = "LSFG main pass failed: " + pipeError;
+    return false;
+  }
+  mainMs = nowMs() - m0;
+
+  const double p0 = nowMs();
+  unpackFrame(s.pipeline.readback(), format, s.width, s.height, out);
+  unpackMs = nowMs() - p0;
+
+  FGLOG_D("vlsfg", "timing: upload=%.2f pre=%.2f main=%.2f unpack=%.2f", uploadMs, pairMs, mainMs,
+          unpackMs);
+  result.valid = true;
+  result.uploadMs = uploadMs;
+  result.readbackMs = mainMs + unpackMs;
+  result.evaluateMs = pairMs + mainMs;
+  result.gpuMs = pairMs + mainMs;  // submitAndWait() inside the pipeline waits for the GPU
+  result.wallMs = nowMs() - tStart;
+  return true;
+}
+
+}  // namespace lsfg

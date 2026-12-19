@@ -189,7 +189,12 @@ void Gpu::recordResidentCopyOut(uint64_t cudaValue) {
   if (residentFence_ && cudaValue) queue_->Signal(residentFence_.Get(), cudaValue);
 }
 
-Gpu::~Gpu() { releaseResident(false); }
+Gpu::~Gpu() {
+  // A prefetched pass may still be in flight when the filter goes away; wait it out before the
+  // ring's resources are released.
+  drain();
+  releaseResident(false);
+}
 
 /* 释放常驻槽位的 NT 句柄与资源。/cudaImports==true 时槽位可能已被 CUDA 通过 importExternalMemory
  * 持有，拆句柄前先排空本队列并等 GPU 空闲，避免在飞拷贝读已拆映射。 */
@@ -226,7 +231,7 @@ void Gpu::recordPostEvaluate() {
   }
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
   D3D12_TEXTURE_COPY_LOCATION dst{};
-  dst.pResource = readback_.Get();
+  dst.pResource = readback_[activeSlot_].Get();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   dst.PlacedFootprint = colorFootprint_;
   D3D12_TEXTURE_COPY_LOCATION src{};
@@ -323,10 +328,12 @@ void Gpu::recordMultiPreEvaluate(uint32_t count, bool copyMotion) {
     depthCopied_ = true;
   }
   if (!motionCopied_) {
-    copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
+    copyUploadToTexture(motionUpload_[mappedMotionStage_].Get(), motionFootprint_, motion_.Get(),
+                        motionState_);
     motionCopied_ = true;
   } else if (copyMotion) {
-    copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
+    copyUploadToTexture(motionUpload_[mappedMotionStage_].Get(), motionFootprint_, motion_.Get(),
+                        motionState_);
   }
   for (uint32_t i = 0; i < count && i < multiOutputStates_.size(); ++i) {
     transition(multiOutputs_[i].Get(), multiOutputStates_[i],

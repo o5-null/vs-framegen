@@ -72,9 +72,76 @@ namespace vdlssg {
 // `width`/`height` are the destination texture's, `srcWidth`/`srcHeight` the caller's planes. They
 // differ with sr_order 0, where the engine runs at the target while the filter still delivers
 // clip-sized frames: each row is read at the source geometry and written into the target's pitch.
+// GPU YUV upload: copy the three planes as raw samples [Y | U | V] into the staging buffer and
+// let kYuvBufferToRgbShader convert them (the same arithmetic as yuvRowToRgb on the host).
+// `bytes` per sample matches the caller's bit depth; the planes are tightly packed.
+bool UploadYuvGpu(Gpu& gpu, const PlaneView& frame, uint32_t width, uint32_t height,
+                  const ColorFormat& format, std::string& error) {
+  uint8_t* base = gpu.mapYuvIn(error);
+  if (!base) return false;
+  const size_t bps = size_t(format.bytesPerSample());
+  const uint32_t cw = width / 2, ch = height / 2;
+  const size_t yBytes = size_t(width) * height * bps;
+  const size_t cBytes = size_t(cw) * ch * bps;
+  uint8_t* yDst = base;
+  uint8_t* uDst = base + yBytes;
+  uint8_t* vDst = uDst + cBytes;
+  const bool upTiming = std::getenv("VDLSSG_UP_TIMING") != nullptr;
+  const auto upT0 = upTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto copyPlane = [&](const uint8_t* src, std::ptrdiff_t srcStride, uint8_t* dst,
+                             uint32_t w, uint32_t h) {
+    const size_t rowBytes = size_t(w) * bps;
+    if (size_t(srcStride) == rowBytes) {
+      std::memcpy(dst, src, rowBytes * h);
+      return;
+    }
+    for (uint32_t y = 0; y < h; ++y)
+      std::memcpy(dst + size_t(y) * rowBytes, src + std::ptrdiff_t(y) * srcStride, rowBytes);
+  };
+  parallelRows(height, [&](uint32_t y0, uint32_t y1) {
+    const size_t rowBytes = size_t(width) * bps;
+    for (uint32_t y = y0; y < y1; ++y)
+      std::memcpy(yDst + size_t(y) * rowBytes, frame.data[0] + std::ptrdiff_t(y) * frame.stride[0],
+                  rowBytes);
+  });
+  // Chroma rows are independent too and are a quarter of the luma bytes.
+  const size_t cRow = size_t(cw) * bps;
+  if (size_t(frame.stride[1]) == cRow && size_t(frame.stride[2]) == cRow) {
+    std::memcpy(uDst, frame.data[1], cBytes);
+    std::memcpy(vDst, frame.data[2], cBytes);
+  } else {
+    for (uint32_t y = 0; y < ch; ++y) {
+      std::memcpy(uDst + size_t(y) * cRow, frame.data[1] + std::ptrdiff_t(y) * frame.stride[1],
+                  cRow);
+      std::memcpy(vDst + size_t(y) * cRow, frame.data[2] + std::ptrdiff_t(y) * frame.stride[2],
+                  cRow);
+    }
+  }
+  (void)copyPlane;
+  if (upTiming) {
+    const auto upT1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(upT1 - upT0).count();
+    FGLOG_I("vdlssg", "gpu yuv upload memcpy %.3f ms (%ux%u)", ms, width, height);
+  }
+  gpu.unmapYuvIn();
+  gpu.markGpuYuvUpload(format);
+  return true;
+}
+
+
 bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32_t srcHeight,
                      uint32_t width, uint32_t height, const ColorFormat& format, std::string& error,
                      const SrTarget* sr) {
+  // GPU-side conversion: the host only memcpys the raw YUV planes to the staging buffer and the
+  // colour texture is filled by the compute pass in recordUploadColor. Needs the same geometry as
+  // the destination (the shader indexes whole frame), the RGBA16F colour texture, and no SR
+  // target (the SR session uploads its own planes).
+  if (format.isYuv() && gpu.gpuYuvUploadEnabled() && !sr && srcWidth == width &&
+      srcHeight == height && gpu.colorFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+      std::getenv("VDLSSG_GPU_UPLOAD") != nullptr) {
+    if (UploadYuvGpu(gpu, frame, width, height, format, error)) return true;
+    if (!error.empty()) return false;
+  }
   uint8_t* base = sr ? gpu.mapSrIn(error) : gpu.mapColor(error);
   if (!base) return false;
   const size_t pitch = size_t(sr ? gpu.srInRowPitch() : gpu.colorRowPitch());

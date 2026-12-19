@@ -79,6 +79,11 @@
 *.raw
 *.engine
 *.cubin
+# 便携测试包与根目录测试素材
+/测试用/
+/testmedia_*.mkv
+/h1b.json
+/h3b.json
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -149,10 +149,33 @@ struct NgxSession::Impl {
   bool upscaleOnce(const fg::PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult,
                    bool reset, std::string& error);
 
+  // Async pass ring (CPU generate() path): a pass submitted ahead of the host consumption. One
+  // entry at most: the next in-between of the pair whose output pass the host is about to unpack.
+  struct PrefetchPass {
+    bool valid = false;
+    uint32_t slot = 0;
+    int64_t pairIndex = -1;
+    uint32_t mfIndex = 0;
+    uint32_t mfCount = 0;
+    ColorFormat format;
+  };
+  PrefetchPass prefetch;
+  // Ring slot the next submitted pass is allocated from (round robin over Gpu::kRingSlots).
+  uint32_t nextRingSlot = 0;
+  // residentRun(..., async=true) does not report the pass's suppression flag (it is not waited yet);
+  // waitResident uses this bound to decide whether the flag applies (only the 2x path obeys it).
+  uint32_t residentMultiBound = 1;
+  // Resident pass ring: waitResident(slot) resolves the timings and the suppression flag of the
+  // async pass recorded on this slot.
+  uint32_t residentNextSlot = 0;
+
   bool init(const Config& config, std::string& error);
   void shutdown();
+  // slot < 0 keeps the synchronous shape (slot 0, submit + wait). async = true submits and returns
+  // without waiting; the caller waits with Gpu::waitSlot(slot).
   bool runPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
                uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
-               std::string& error, bool captureTexture = false);
+               std::string& error, bool captureTexture = false, int slot = -1,
+               bool async = false);
 };
 }  // namespace vdlssg

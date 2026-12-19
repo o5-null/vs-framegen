@@ -68,118 +68,24 @@ git grep -n -E "预设 (补帧|超分|时序|叠加)"
 第二条的输出除 `MVTools_快速`、叠加项这类固定写法外，应全部符合 `预设 <层> <引擎> <倍率>[ (渠道)]`；
 `Dlss` / `Aji` 只应出现在代码标识或历史文档里，`DLSSG` 只应出现在函数名、文件名里。
 
-## Logging (global)
+## Logging (global) — 摘要
 
-A log line exists to answer one question a reader actually has. If a line cannot change a
-decision, a diagnosis or a measurement, do not emit it. Scope: every log line this workspace
-emits: the C++ plugins (`vs-fg\src`, `vsaji\src`), the playkit filter
-(`mpv-src\video\filter`), k7sfunc Python, and all bench / test / tool scripts.
+完整规范见 `docs\logging.md`（改日志前读它）；`vs-fg\src` 的 `FGLOG_E/W/I/D` 映射见 `vs-fg\docs\logging.md`。
+必须记住的硬约束：
 
-No global logging spec existed before this section. The earlier rules were local: the playkit
-log contract in `docs\playkit-packaging-2026-11-28.md` (the log-contract section, asserted by the
-packaging smoke test) and
-`docs\playkit-rewrite-design-2026-11-28.md` sections 5.7 / 8.3. Those lines are parsed by
-`test\suite\lib\playkit.py` and stay frozen (see "Frozen lines"); this section governs everything
-else and wins wherever the two do not conflict.
-
-**Language**: log output is English by default, ASCII only: no Chinese, no emoji, no ANSI color,
-no decorative punctuation. Comments stay free-form. Text whose reader is the end user in the UI
-(OSD, menus, notifications, dialogs, the `vs.Error` message shown to the user) is not log output
-and follows the terminology section above. Existing non-English log lines are legacy debt:
-convert a line when you touch it, never copy its style.
-
-**Line shape**: one event per line: `[<tag>] <subject>: <key>=<value> <key>=<value>`
-
-- Tag = the component the reader would blame. Registered tags: `[vdlssg]` (DLSS-G plugin and
-  shared bridge), `[vdlssg sr]` (SR session), `[vxessfg]` (XeSS-FG), `[vvfg]` (VFG), `[vfsr4]` (FSR4), `[vanr]` /
-  `[vanrvk]` (ANR D3D12 / Vulkan), `[vsgpu]` (VS GPU helper), `[vsaji]`,
-  `[aji-profile/plugin]`, `[aji-profile/trt]`, `[k7sfunc]`, `[vpy]`, `[playkit]`, `[vpy-debug]`,
-  `[spike]` (throwaway tools, never in a shipped DLL). New component = one new tag, added here.
-  Do not add lines under the ambiguous legacy tags `[dlssg]`, `[fg]`, `[free]`.
-- Severity is a keyword right after the tag: `error:` or `warn:`. Info and debug lines carry no
-  keyword: absence of a keyword means "not a failure". Legacy `warning:` becomes `warn:` when the
-  line is touched.
-- Keys are lowercase, `=` has no spaces, pairs are single-spaced, one trailing newline.
-- Units are fixed: time in `ms` with 2 decimals (whole milliseconds only for coarse totals of
-  100 ms or more, such as a load time), memory in `MiB`, resolution as `WxH` (`1920x1080`,
-  machine form, lowercase `x`), frame indices and counts as plain integers.
-- Status codes use one key each: `hr=0x%08lx` (HRESULT), `ngx=0x%08x` (NGX status),
-  `win32=%lu` (GetLastError). Every failure line carries the stage name and the code; `"failed"`
-  alone is not a log line.
-- Handles/pointers only when they tell two live objects apart (`handle=%p`); otherwise omit.
-- Print a path only when the path is what failed, and print the path alone, not a command line.
-- Lines that predate this section keep their old shape until someone touches them: convert then,
-  do not copy.
-
-**Levels**
-
-| Level | Emitted when | Extra rule |
-| --- | --- | --- |
-| `error:` | the operation failed and the caller cannot continue as intended | stage + code + object identity; always stderr, never a file sink; never rate-limited |
-| `warn:` | degraded but continuing: fallback taken, feature disabled, retry | name what was disabled and why; may collapse to one line per session |
-| info (no keyword) | lifecycle transitions only: create/close, adapter or backend chosen, config applied, feature on/off | once per transition, never per frame |
-| debug (no keyword) | per-frame or high-frequency diagnostics | behind an env gate, aggregated, file sink |
-
-**Frequency**
-
-- No ungated per-frame logging. Per-frame lines require an env gate (`VDLSSG_TIMING`,
-  `VFG_TIMING`, `PLAYKIT_DEBUG`, `VSGPU_DEBUG`, `VFSR4_DEBUG`, `VFG_DIAG`, `AJI_PROFILE`, or
-  another `VDLSSG_*` / `VFG_*` / `VSGPU_*` / `PLAYKIT_*` / `AJI_*` gate already in the tree) and,
-  with the gate on, still aggregate: a summary every N frames, not every frame. Register a new
-  gate here when you add one.
-- Budget shape to copy: `k7sfunc\src\k7sfunc\_vpy_debug.py` (burst of 90 frames, then every 30,
-  plus a summary every 240).
-- Log a state change once, where it happens. No enter/leave pairs.
-- Log at the origin: the layer that detects the failure prints it; callers propagate the message or
-  code and do not re-print the same failure.
-- One startup summary beats N per-item lines.
-
-**Sinks**
-
-- Every plugin log line inside `vs-fg\src` goes through `fg_log.h` (`FGLOG_E` / `FGLOG_W` / `FGLOG_I` / `FGLOG_D`); it applies this section, it does not add rules (`vs-fg\docs\logging.md` maps it).
-- stderr is the default sink and the only sink for `error:`.
-- High-frequency diagnostics go through `fglog::debug_stream()`; `VDLSSG_LOG_FILE=<path>` redirects
-  them to a 1 MiB buffered file so the render thread does not block on a pipe
-  (`vs-fg\src\fg_debug_log.h`).
-- Span/stage timing for thread timelines goes to `vtrace` (`VDLSSG_TRACE`, JSONL over the named
-  pipe `\\.\pipe\mpv_threadwatch`, `vs-fg\src\vtrace.h`). That is a trace, not a log: do not
-  duplicate a span as a log line.
-- The playkit filter logs through mpv (`mp_err` / `mp_warn` / `mp_info` / `mp_verbose` with the
-  `playkit: ` prefix), not stderr; its level is mpv's `--msg-level`. Do not move those lines.
-- User-visible text (OSD, menus, notifications) is not a log; it follows the terminology section
-  above.
-
-**Frozen lines**
-
-The `playkit: ` lines are a test contract: `test\suite\lib\playkit.py` matches them
-(`SKIP_MARKERS`, `_LUMA_RE`, `_CHROMA_RE`, `_CS_RE`, `_COLOURS_RE`, `_PAIR_RE`, `_NEWSTREAM_RE`,
-`_HASH_RE`). Do not reformat, re-tag or translate them; new lines from that filter keep the
-`playkit: ` prefix. The contract is written down in `docs\playkit-packaging-2026-11-28.md` and
-`docs\playkit-rewrite-design-2026-11-28.md` sections 5.7 / 8.3.
-
-**Vocabulary file (required)**
-
-Project-wide wording needs one file, not per-file habits: create `docs\glossary.md` as the single
-word list for the whole workspace (it does not exist yet). Per term it holds: the one allowed
-form, the forms to reject, and where the term appears (log tag, log key, display name, menu label,
-documentation). Rules:
-
-- Log tags and log keys are drawn from that file; a new tag or key is added there first, then used.
-- Display names stay governed by the terminology section above; the glossary records them so both
-  sides read one table.
-- Until the file exists, the terminology section above is the authority and the registered tags in
-  this section are the word list for logs.
-
-**Before committing a line**: which question does it answer; right tag and level; one ASCII English
-line in `key=value` form with units; failure lines carry stage and code; gated and aggregated if
-frequent; printed at the origin only.
-
-```bash
-git grep -n -E "\[(dlssg|fg|free)\]" -- vs-fg/src     # legacy ad-hoc tags (7 lines): do not add new ones
-git grep -n -E "fprintf\(stderr" -- vs-fg/src        # audit: each hit must be error/warn or a gated one-shot
-git grep -n -P "(fprintf|snprintf|vsnprintf|printf)\(.*[^\x00-\x7F]" -- "vs-fg/src/*.cpp" "vs-fg/src/*.h" "vsaji/src/*.cpp" "vsaji/src/*.h"   # expect 0
-git grep -n -P "(print\(|mp\.msg\.[a-z]+\().*[^\x00-\x7F]" -- "*.py" "*.lua"   # legacy non-English log lines: convert on touch
-```
+- **English, ASCII only**：日志默认英文 ASCII，无中文、无 emoji、无 ANSI、无装饰标点；注释不受限；UI 文本（OSD、
+  菜单、通知、`vs.Error`）不算日志，按「文案与术语」节。已有非英文行是历史债，碰到就改，不照抄。
+- **一行一事件**：`[<tag>] <subject>: <key>=<value> <key>=<value>`；registered tags 见 `docs\logging.md`；
+  新组件=新 tag，先加进文档/词表；歧义旧 tag `[dlssg]` `[fg]` `[free]` 不再新增。
+- **严重级**：tag 后紧跟 `error:` / `warn:`；info/debug 无关键字。失败行带阶段名+状态码
+  （`hr=` / `ngx=` / `win32=`），只有 "failed" 不算日志行。旧 `warning:` 碰到改 `warn:`。
+- **频率**：禁止无门控逐帧日志；逐帧行须 env gate（`VDLSSG_*` / `VFG_*` / `VSGPU_*` / `PLAYKIT_*` / `AJI_*`），
+  开了门控仍聚合（每 N 帧汇总）；状态变化只在发生处记一次；失败在检测的源头记，调用方不重复打。
+- **Sink**：stderr 是默认且 `error:` 唯一 sink；高频诊断走 `fglog::debug_stream()`，
+  `VDLSSG_LOG_FILE=<path>` 重定向到 1 MiB 文件；时间线走 `vtrace`（`VDLSSG_TRACE`，不是日志，不重复记）；
+  playkit 滤镜走 mpv 日志（`playkit: ` 前缀，级别跟 `--msg-level`），不改；`vs-fg\src` 一律走 `fg_log.h`。
+- **冻结行**：`playkit: ` 行是测试契约（`test\suite\lib\playkit.py` 解析），不改格式/re-tag/翻译，新行保持前缀。
+- **词表**：`docs\glossary.md` 是全局词表（尚未创建）；新 tag/key 先写进词表再用。
 
 ## Release 规则
 
@@ -248,6 +154,84 @@ mpv-playkit 的 `build/common.py` 会自动识别（同级存在 `repos\dist` �
 CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手动指定共享根用
 `PLAYKIT_SHARED_ROOT`。构建完的归档请放进 `repos\dist\`，不要留在各仓库的 `dist\out`。
 
+## 工作目录与子项目（TODO）
+
+这一节是所有代理的入口索引：**每个子项目的构建/使用细则写在该子项目自己的 `AGENTS.md` / `agent.md` 里**，本文件只做总览。
+
+### 目录总览（`E:\code\dlssg-vfi\`）
+
+| 路径 | 是什么 | 子项目构建/使用说明 |
+| --- | --- | --- |
+| `vs-fg\` | 帧生成插件源码（五个引擎、六个发布 DLL；`\src\build.bat` 一次编多个 DLL），产物 `\bin\`，交付归档 `\dist\` | `vs-fg\AGENTS.md` |
+| `vsaji\` | AnimeJaNai (libaji) 的 VapourSynth 插件（`Rife` / `Upscale` / GPU 驻留），产物 `dist\aji\` | `vsaji\AGENTS.md` |
+| `k7sfunc\` | K7sfunc fork：PLAYKIT 预设层、`FRAMEGEN_VPY`、vpy 宿主层（`src\k7sfunc\`、`mpv\portable_config\vs\MEMC_*.vpy`） | `k7sfunc\AGENTS.md` |
+| `mpv-playkit\` | `mpv-playkit-pre` 打包链（基础包 + `vsdlssg` / `vs-aji` 档位包） | `mpv-playkit\AGENTS.md`（已有） |
+| `mpv-src\` | **已舍弃**：主分支 mpv 源码与 msys 构建树（`build-msys`），playkit-pre 主线已不用它、改为官方 mpv 构建（见 `mpv-src\AGENTS.md`） | — |
+| `vk-interop\` | 实验性 Vulkan/D3D11/D3D12 互操作工作区（interop mpv、FFmpeg PR #24316、vsxexport、R82 GPU 帧） | `vk-interop\AGENTS.md`（已有，另有 `agent.md` 指针） |
+| `mpv-src\` / `ngxsdk\` / `rife\` / `rife4k\` | 只读/历史素材（`mpv-src` 已舍弃；`ngxsdk` 供 vs-fg 构建） | — |
+| `test\` | 历史一次性测试脚本留档 + `test\suite` pytest 套件 | `test\AGENT.md` |
+| `bench\`、`spike\`、`media\`、`tools\` | 基准 / 原型 / 媒体处理 / 杂项工具 | README 或文件头 |
+| `dev\mpv\`、`vk-interop\dev\mpv-playkit-resident\` | 两份本地测试播放器（见下「两份本地播放器」） | — |
+| `docs\` | 面向开发者的信息文档（按日期或主题命名）：排查/实测记录、设计决策、发布记录、`install.md`、`ROADMAP.md` 等；**查历史先搜这里**。推荐入口：`docs\dev-player.md`（两份播放器）、`docs\testing.md`（测试环境/套件/实测坑）、`docs\logging.md`（日志规范） | — |
+| `SKILL\` | 工作区级 agent skill（每个 skill 一个 `<名字>\SKILL.md`，如 `SKILL\playkit-release-devmpv\SKILL.md`：发 release / 更新 dev/mpv 的流程清单）；不在 `~/.config/opencode/skills` 维护 | — |
+| `k7sfunc-wiki\`、`k7sfunc-wiki-pages\`、`vs-framegen-wiki-pages\` | wiki 源与静态页输出 | `k7sfunc\AGENTS.md` |
+| `repos\dist\`、`repos\.cache\` | 共享产物归档与下载缓存（多子仓库共用） | `mpv-playkit\AGENTS.md` |
+| `archive\`、`ref\`、`参考插件\`、`测试数据\` | 只读参考 / 测试媒体（不要改） | — |
+| `_scratch\`、`.scratch\`、`.work\`、`work\`、`obj\`、`dist\` | **临时目录**（全部 gitignore）：一次性脚本、日志、草稿、中间构建、本地归档都放这里，见「临时目录与测试统一化」 | — |
+
+各子项目都是**独立 .git**（被根 `.gitignore` 挡住，根仓库不一起提交）；跨仓库改动分别提交。三层分工（任务状态/排期 → GitHub Projects #4；计划 → `docs\ROADMAP.md`；现状约束 → 本文件）不变。
+
+### 记录与查记忆（`docs\`）
+
+- **会话结果写进 `docs\`**：每完成一段有价值的工作（排查结论、根因、设计取舍、实测数字、发布/构建变化），在
+  `docs\<主题>-<YYYY-MM-DD>.md` 留一份记录（主题用小写连字符，如 `seek-leak-diag-2026-12-11-night.md`、
+  `vvfg-managed-memory-freeze-2026-12-12.md`）。已有同主题文件就追加/更新，不重复开新文件。
+  面向用户的使用说明放 wiki，不写进 `docs\`（`docs\` 只放面向开发者的信息）。
+- **查记忆先查 `docs\`**：回答「之前怎么定的」「这个问题以前排查过吗」「某参数的根因/实测数据」之类问题时，
+  先 `grep`/`rg` 搜 `docs\`（标题或文件名带主题和日期），再问用户或依赖记忆摘要；
+  本文件只记**现状约束**，历史过程和取舍在 `docs\` 里。`docs\ROADMAP.md` 是计划，`docs\install.md` 是安装与参数表，
+  `docs\multi-repo-workspace.md` 是多仓库分工。
+- 记录文件写清：目标、结论/根因（先结论后细节）、改了哪些文件（绝对路径+行号）、验证命令与结果、未决/待确认项。
+
+### 本机调试工具（WinDbg）
+
+本机**已安装 WinDbg**（Microsoft Store 版 `Microsoft.WinDbg` 1.2612.1001.0）；
+`cdb` 不在 PATH，用全路径 `C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2612.1001.0_x64__8wekyb3d8bbwe\amd64\cdb.exe`
+（GUI 是 `%LOCALAPPDATA%\Microsoft\WindowsApps\WinDbgX.exe`）。`.dmp` 默认在
+`%LOCALAPPDATA%\CrashDumps\`，项目转储在 `work\dump\`。用法 `cdb -z <dump> -c ".ecxr; k 30; q"`
+或 `!analyze -v`。详情见 `docs\windbg-debug-tools-2026-12-15.md`。
+（此条取代此前文档里「本机无 cdb / windbg」的旧说法。）
+
+### 构建入口速查
+
+| 目标 | 命令 | 说明 |
+| --- | --- | --- |
+| vs-fg 插件（vdlssg/vxessfg/vvfg/vfsr4/vanr/vflyhigh…） | `vs-fg\src\build.bat` | MSVC x64 + NGX SDK(`ngxsdk`) + CUDA；`VS_INCLUDE`/`VS_R82_INCLUDE`/`VCVARS` 可覆盖，默认见 `vs-fg\AGENTS.md` |
+| vsaji 插件 | `vsaji\scripts\build-plugin.ps1` 或 `vsaji\src\build.bat` | 只链 `cuda.lib`；GPU 驻留需 R82 头 + nvcc + Vulkan 头（否则退回 host 帧版本） |
+| mpv-playkit 包 | `mpv-playkit-build.bat [1|2|3|4|5|a|c|d|p|...]`（根下薄壳 → `mpv_playkit_build.py`） | `1/local`、`2/release`、`3/pack`、`4/smoke`、`5/regress`、`a/all`、`c/config`、`d/dev`、`p/pin`、`6/status`、`8/clean` |
+| mpv-src（playkit 主分支） | **已舍弃**，不参与当前构建 | playkit-pre 的 mpv 改用官方 shinchiro 构建（`sources.lock.json` 的 `mpv` 组件） |
+| vk-interop 全套 | `cd vk-interop; .\build.ps1 -Target list|all|engines|mpv|vsxexport|ffmpeg|vs` | 同步进 `vk-interop\dev\mpv-playkit-resident`；先关掉正在播放的 mpv |
+| 测试套件 | `.venv\Scripts\python.exe -m pytest test\suite` | 全约 30 秒 |
+| 测试 Python 环境 | `.venv`（vapoursynth==74）、`.venv82`（R82 核，`C:\msys64\clang64\bin\python.exe` 另见记忆） | 建法与包见下「测试环境」 |
+
+### 两份本地播放器（避免混淆）
+
+| 目录 | 路径 | 形态 | 属于哪条路径 |
+| --- | --- | --- | --- |
+| `dev\mpv\` | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`，shinchiro 官方 mpv 构建，无 playkit 原生滤镜） | **playkit-pre 主线 / CPU 驻留**：`Resident=0`（默认），VS 交 CPU 帧；`dev\sync.cmd` 同步 k7sfunc 工作树，`mpv-playkit-build.bat d` 整体镜像覆盖 |
+| `vk-interop\dev\mpv-playkit-resident\` | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident` | 全驻留测试包（约 1.5 GB，`PACK_INFO.json name=mpv-playkit-resident`）：interop mpv（Vulkan/D3D11 互操作分支）+ 带 GPU 驻留补丁的 VapourSynth R82 + 自建 FFmpeg PR #24316 | **实验性 VK 互操作 / GPU 驻留**：只启用 DLSS-G 与 VFG 两个 vpy，默认 `Resident=2`（链头 `GPUUpload`、链尾不回读，GPU 帧直交给 interop mpv 的 Vulkan VO）；由 `vk-interop\build.ps1` 构建同步，**不打 zip**，`dist\` 保持空 |
+
+不要把 `dev\mpv` 当成互操作包，也不要把 `vk-interop\dev\mpv-playkit-resident` 当成主线包；两者的 mpv、VS、FFmpeg 都不同。
+
+### CPU 驻留 vs GPU 驻留 —— 具体路径对照
+
+| 概念 | 含义 | 插件/脚本路径 | 构建产物路径 | 测试包路径 | 关键入口 |
+| --- | --- | --- | --- | --- | --- |
+| **CPU 驻留**（playkit-pre 主线） | 插件走 CPU 帧：VS 交 CPU 帧，插件上传→生成→回读；`Resident=0` | `vs-fg\src\*`（含 `dlssg_gpu.cpp` 的 import/upload/readback 分支）；`k7sfunc\src\k7sfunc\mod_vpy.py`、`mod_framegen.py`；模板 `k7sfunc\mpv\portable_config\vs\MEMC_*.vpy` | `vs-fg\bin\`（`vdlssg.dll`/`vvfg.dll`/…）；`vsaji\dist\aji\` | `dev\mpv\`（`vsdlssg` 档位）；`mpv-playkit\dist\stage\` / `repos\dist\` 的 `vsdlssg` 档位包 | `FRAMEGEN_VPY(..., resident=0)`；测试脚本 `test\official-mpv-longplay.ps1 -Vpy _r82_cpu_dlssg.vpy` |
+| **GPU 驻留 / VK 互操作**（实验） | 帧在显存里：VS `vnode:all`/`vnode:gpu` + GPU 帧，宿主接 GPU 帧；`Resident=1/2` | `vs-fg\src\dlssg_gpu.cpp`、`vfg_gpu.cpp`、`vfg_bridge.cpp`、`vfg_bridge_gpu.cpp`、`vsgpu_cu.cpp`（Vulkan 导出/导入分支）；`vsaji\src\aji_gpu.cpp`、`aji_vs_gpu.cpp`、`aji_gpu_kernels.cu`；`vk-interop\vs-plugin\vsxexport.c` + `vsx_ring.h`；`vk-interop\mpv-src\video\filter\vf_vapoursynth*.c`、`vf_vsgpu*.c` | `vk-interop\dev\mpv-playkit-resident\vs-plugins\vsxexport.dll` 等；`vk-interop\mpv-src\build-interop\mpv.exe`；`vs-fg\bin\` 的 GPU 分支 DLL | `vk-interop\dev\mpv-playkit-resident\`（`Resident=2`，只留 `MEMC_DLSSG_NV.vpy`/`MEMC_VFG_NV.vpy`）；另见 `vk-interop\dev\mpv-playkit-resident\portable_config\vs\` | `FRAMEGEN_VPY(..., resident=1|2, stack=True)` + `vs.core.std.GPUUpload`/`GPUDownload`；测试脚本 `MEMC_DLSSG_NV.vpy`/`MEMC_VFG_NV.vpy`；`vk-interop\build.ps1` |
+
+判定规则与失败形态见下文「两条路径：CPU 主线 vs VK 互操作（不要混为一谈）」——测试报告必须写明宿主、`Resident`、脚本名。
+
 ## 两条路径：CPU 主线 vs VK 互操作（不要混为一谈）
 
 同一个 `vdlssg.dll` / `vvfg.dll` 里有**两套互不相同的进出帧方式**。改代码、跑测试、看日志、
@@ -307,46 +291,25 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 - 同一进程里"滤镜销毁 → 播放器 loop 重建滤镜"是这条规则的真实场景，已在官方 mpv 下验证
   （`docs/vs-fg-refactor-r82-test-2026-12-12.md` 第 6 节）。
 
-## 开发用播放器（`dev\mpv`）
+## 开发用播放器（`dev\mpv` 与 `vk-interop\dev\mpv-playkit-resident`）
 
-`dev\mpv\` 是根下的一次性测试播放器：某个 mpv-playkit stage 的完整副本（`mpv.exe`、VapourSynth、
-`Lib\site-packages\k7sfunc\`、`vs-plugins\` 里的五个引擎、六个帧生成插件与五套引擎包），双击 `mpv.exe` 就是
-portable 模式，`~~/` 展开到 `dev\mpv\portable_config\`。它**不进 git**（`.gitignore` 用 `/dev/*`
-挡掉，只保留 `dev\sync.cmd`），随时可以删掉重建：
+两份互不相同的测试播放器，**不要混用**；详见 `docs\dev-player.md`：
 
-```
-mpv-playkit-build.bat dev vsdlssg --no-archive    :: 装配结果直接镜像覆盖 dev\mpv
-robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   :: 从历史归档重建
-```
+- `dev\mpv\` —— playkit-pre 主线 / **CPU 驻留**（`Resident=0`、`PACK_INFO name=vsdlssg`）；更新：
+  `mpv-playkit-build.bat dev vsdlssg --no-archive` + `dev\sync.cmd`（先 config 后 sync）。
+- `vk-interop\dev\mpv-playkit-resident\` —— 实验性 VK 互操作 / **GPU 驻留**（`Resident=2` 默认，仅
+  `MEMC_DLSSG_NV`/`MEMC_VFG_NV`、不打 zip）；更新：`vk-interop\build.ps1`，见 `vk-interop\AGENTS.md`。
+- 对照表与两份包各自的内容/刷新方式见 `docs\dev-player.md`（或根目录表「两份本地播放器」「CPU 驻留 vs GPU 驻留」）。
 
-`dev` 构建按 stage 内容整体覆盖 `dev\mpv`（镜像语义，上一版残留的文件会删掉），
-构建期间 `dev\mpv\mpv.exe` 被占用会直接报错，先关掉播放器再跑。
+## 测试环境与测试套件
 
-为什么不用 `测试环境\mpv-lazy`：那是上游 K7 包（Python 3.8、没有 k7sfunc 的补帧桥与 `k7f_*.lua`），
-`dev\mpv` 是本仓库自维护包的布局，能直接跑 `MEMC_*.vpy` + OSD 调参。
-
-改完代码后的刷新方式（两个来源要分开同步）：
-
-1. **k7sfunc 工作树**（前端 `k7f_*.lua`、`script-opts\*.conf`、`vs\MEMC_*.vpy`、
-   `src\k7sfunc\` → `Lib\site-packages\k7sfunc\`）：跑 `dev\sync.cmd`。
-   `src\k7sfunc` 走 `/MIR`，删掉的模块会一起消失；`__pycache__` 不复制。
-2. **mpv-playkit 的配置清单**（`manifests/config.yml` / `build/config.py` 改了之后），
-   在 `mpv-playkit\` 目录下重算标记区：
-
-   ```
-   python -m build config --stage E:\code\dlssg-vfi\dev\mpv --pack vsdlssg
-   ```
-
-   这条会用基准 `portable_config` 重铺一遍（含 `vs\` 的裁剪），所以**先跑它再跑 `dev\sync.cmd`**，
-   否则 `k7f_*.lua` 会被基准版本盖回去。
-
-- 换 mpv 二进制、VS 插件、帧生成引擎包只能重新装配（`mpv-playkit-build.bat d` 会直接覆盖
-  `dev\mpv`；从历史归档重建才手工 `robocopy ... /MIR`——这些文件不来自 k7sfunc。
-- 这份是 `vsdlssg` 档位包，`vs-plugins\` 只有五个引擎的六个帧生成插件；跑 vs-mlrt / TensorRT 车道请另建一份。
-- 运行期状态在 `dev\mpv\portable_config\_cache\`：`k7f_vpypar.json`（按引擎分桶）、`k7f_multi.json`、
-  各脚本的 `<脚本名>.k7f.json` 报告（后者已在 `.gitignore` 里）。
-- 命令行验证脚本时用 `dev\mpv\mpv.com`（同一份程序，控制台有输出），窗口版用 `mpv.exe`。
-
+- Python/VapourSynth 环境、`test\suite` 详细内容（层级表、吞吐、`vo=image` 与真实显示截图、测试数据、
+  临时目录与测试统一化、mpv+VS 实测坑）见 `docs\testing.md`；硬约束只有两条：
+  **`test\suite` 是唯一自动化测试入口（新验证先扩现有用例，不另起套件）**；
+  一次性脚本放临时目录（`work\` / `.work\` / `.scratch\`），
+  历史 `test\*.py` 只读留档；默认样片 `测试数据\test.mp4`（`VFI_VIDEO` 可覆盖）。
+- 环境速记：`.venv`（vapoursynth==74）、`.venv82`（R82 核）；跑法
+  `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
 
 ## Python 环境与包管理（uv）
 
@@ -354,89 +317,10 @@ robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   
 不要用 `python -m venv`、裸 `pip`、conda 或借用其它项目的 venv；`uv` 已在 PATH（`C:\software\Python312\Scripts\uv.EXE`）。
 新建的环境目录统一叫 `.venv`（或实验用 `.venv*`），都在 .gitignore 里。
 
-## 测试环境（Python / VapourSynth）
+## 性能与瓶颈分析（Nsight Systems / nsys）
 
-脚本用本仓库自己的 uv 虚拟环境 `.venv`（已被 .gitignore 挡住），不要借用其它项目的 venv：
+子代理做性能/瓶颈测试前先读专用指南：**`test\perf-testing-agent.md`**（perf_ab 端到端、4K5x 标准命令、
+按对统计与哈希比对、GPU 采样、nsys `--trace=cuda` 采集/导出/判读、回报格式全部在里面）。
 
-```
-uv venv --python 3.12 .venv
-uv pip install --python .venv\Scripts\python.exe vapoursynth==74 numpy vsrepo
-.venv\Scripts\vsrepo.exe install ffms2 imwri
-```
-
-- vapoursynth 钉在 **74**：`测试环境\mpv-lazy\vs-plugins\akarin.dll` 是 API 3 插件，R82 起拒绝加载
-  （`uses API 3, which is no longer supported`），而 k7sfunc 的 RIFE_NV / RIFE_AJI 都依赖 akarin。
-- ffms2 / imwri 由 vsrepo 装进 `.venv\Lib\site-packages\vapoursynth\plugins\vsrepo`（VS 自动扫描该子目录）。
-- 其余插件不进 venv，按路径 LoadPlugin：akarin/vstrt（+ vsmlrt-cuda 运行时）在 `测试环境\mpv-lazy\vs-plugins`；
-  aji 运行时是 `work\aji-models`（`vsaji\dist\aji` 的拷贝，用 `AJI_DIR` 指过去）。
-- 测速脚本在 `work\aji-rife-test`（不进 git）：`one.py` 一次跑一种引擎+模型，`mk_src.py` 把
-  `测试数据\1080p` 的 PNG 转成无损 FFV1（`--source ffv1`），避免把 PNG 解码算进引擎耗时。
-- aji 的分阶段计时桩默认关闭，`AJI_PROFILE=1`（`AJI_PROFILE_EVERY=N`，默认 10 帧）打开，
-  stderr 出 `[aji-profile/plugin]`（上传/交织/回传）与 `[aji-profile/trt]`（setup…infer…crop）两行；
-  桩在 `vsaji\src\aji_host.cpp`、`aji_frames.cpp`；引擎侧那半在 `.deps/engine/src/aji_trt.cpp`，
-  只有自建后端时才有——现在包用上游 release，`[aji-profile/trt]` 那行不会出现。
-
-## 测试套件（test\suite）
-
-`test\suite` 是仓库唯一的自动化测试入口（pytest）：
-
-```
-.venv\Scripts\python.exe -m pytest test\suite          # 全套，约 30 秒
-.venv\Scripts\python.exe -m pytest test\suite -m "not slow"
-```
-
-- 覆盖：环境自检 / VS 无头出帧与插件 / mpv 落盘与转换 / 色彩矩阵与位深 / 真实显示路径截图 /
-  重复帧与黑帧 / playkit stage / 吞吐 / vdlssg FrameGen / k7sfunc（`SCDetect2` 切镜）。
-  判定全部是数值（PNG 序列 → numpy），不靠人眼。
-- 需要「真实显示路径」的帧（libplacebo 色彩管理/缩放/抖动之后）时用
-  `lib/display.py:capture_display()`：mpv JSON IPC 驱动 `frame-step` +
-  `screenshot-to-file`，落 RGBA 16bit PNG，与 `--vo=image` 软件路径做数值对比。
-- `Run.vpy(..., debug=True)` 会在 vpy 里逐帧算帧间差并写 `DEBUG {...}` 行（切镜标志 + 重复帧），
-  摘要进 `meta.json` 的 `debug`；`VFI_DEBUG=0` 关闭，`VFI_DEBUG_DUP_TOL` 调重复判定阈值。
-- 每个子进程都带占用采样：`mem.csv` 是进程树内存（0.2s）与可选每进程显存，`meta.json` 的
-  `memory`/`vram` 是峰值摘要；显存以 VS 脚本内的 NVML 整卡采样为准（`delta_mb` 才是本次抬升，
-  `nvidia-smi` 的 per-process 在 WDDM 上恒 `[N/A]`）。细节见 `test\AGENT.md`。
-- `test\` 根目录的历史一次性脚本只留档：`docs\*.md` 按 `test\<script>.py` 引用它们，
-  不要移动或改名，也不要再往里加东西；规则写在 `test\AGENT.md`。
-- 详细跑法、产物布局、环境变量（`VFI_MPV`/`VFI_PLAYKIT`/`VFI_DUMP` …）见
-  `test\suite\README.md`；写用例前先读 `test\AGENT.md` 的「mpv + VapourSynth 实测坑」。
-
-## mpv + VapourSynth 实测坑（测试/调试通用）
-
-1. vpy 画面必须由 `video_in` 派生：纯 `BlankClip` 直接输出会让 mpv-lazy 崩在 `0xC0000409`。
-2. `clips[]` 形参的函数不能"绑定调用 + 位置参数"（`clip.std.Expr([...], [...])` /
-   `clip.std.ModifyFrame(clip, [...], sel)` 会参数错位报错）；用 `core.std.Expr(...)` 或
-   `clip.std.ModifyFrame(clips=[...], selector=sel)`。逐帧 dump 用 `std.FrameEval(fn, clip)`
-   （第二个参数不能是空数组）。
-3. VS 输出帧数不能短于输入（mpv 按输入时间轴请求帧）；冻结画面用 `std.Loop(video_in[0:1], 400)`。
-4. VS 的 `_Matrix`/`_ColorRange` 属性不参与 mpv 的 VO 转换，色彩标签用 `--vf=format=...`
-   （`colormatrix` 没有 `bt.2020`，用 `bt.2020-ncl`）。
-5. VS 脚本失败是**静默降级**（mpv 退出码仍 0）——但 k7sfunc 现在会主动打
-   `[k7sfunc] ✗ … 初始化失败` 错误块（阶段/参数/原因/traceback）并写 `ok:false` 的
-   `<脚本>.k7f.json`，`k7f_vpypar.lua` 还会弹 OSD；上游插件自身的失败打
-   `[vdlssg] error: …` / `[vsaji] error: …`。仍要看 mpv 侧时再 grep
-   `Script evaluation failed` / `Could not get script output node` / `Disabling filter`。
-6. `--vf=vapoursynth=` 的参数里不能出现反斜杠或盘符（`:` 是参数分隔符）。
-7. `mpv --version` 不打印构建选项，判断 VS 支持用 `mpv --no-config --vf=help`。
-8. 想把「真正显示的画面」抓成图：走 JSON IPC（`--input-ipc-server=\\.\pipe\<名>`）
-   驱动 `frame-step` + `screenshot-to-file`，需 `--screenshot-sw=no`；截图是 RGBA 16bit PNG，
-   且**不要**加 `--window-minimized=yes`（与 gpu-next 同用截不到帧）。
-   `${=vf-metadata}`（`--term-playing-msg`）和 IPC 的 `vf-metadata/vapoursynth.00` 都拿不到
-   帧属性，帧属性只能读 vs.log 的 `DEBUG`/`PROPS` 行。
-9. 给 VS 滤镜传 `user-data` 时，值里**不能带 `=`**：`--vf=vapoursynth=x.vpy:user-data=multi=4`
-   直接 `Error parsing option vf (option not found)`；转义（`\=`、引号、`\;`）都无效。
-   倍数一类的参数要写进 vpy 字面量，或改走脚本侧（k7f 面板/属性）。
-10. `k7f_multi.lua`（portable_config\scripts）会**给任意** `vapoursynth` 滤镜注入
-   `user-data: multi=N`，覆盖 vpy 字面量（mpv 日志可见 `Set property: vf=… "user-data":"multi=4"`）；
-   `k7f_vpypar.lua` 会要求 `color` 参数对模板报错。跑性能模板时把这两个脚本移出 `scripts`
-   （如 `scripts-disabled`）。
-11. 滤镜的 `vapoursynth` 支持 `:concurrent-frames=N` 子选项（`vapoursynth=file:concurrent-frames=1`），
-   用来测滤镜在 1 路 / 多路请求下的扩展性。
-12. mpv 可能停在 `finished playback` 后不退出（VapourSynth 滤镜析构挂住）；批量测试用计时器
-   `Stop-Process` 兜底，只以 `finished playback` 行定位结束。
-13. 性能归因用插件自带的 vtrace：`VDLSSG_TRACE=1` 时 dll 往命名管道
-   `\\.\pipe\mpv_threadwatch` 写 JSON 行（`tqpc/tid/cat/name/d/args`，时间基 `qpc_freq`），
-   管道必须由**服务端** `CreateNamedPipe` 建立（`open()` 只能当客户端，会读不到数据）。
-   现成工具：`.scratch/perf/trace_run.py`（收管道+起 mpv）、`analyze_trace.py`（span 中位/
-   pair 并发度/空档）。注意 span 只覆盖 CPU 路径（`vfg/pair`、`vfg/scene`、`vfg/generate`、
-   `dlssg/pair`），驻留路径没有接 vtrace。
+硬约束：端到端吞吐只用 `vk-interop\test\perf_ab.py`；帧时间/帧率以不挂 nsys 的运行为准（nsys 有插桩开销）；
+中文素材路径先做 ASCII 硬链接；**测试结束只停本次启动的进程，严禁全局 kill mpv**；不自动提交/推送/部署。

@@ -205,7 +205,9 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
       "scene_threshold:float:opt;duplicate_threshold:float:opt;cadence_threshold:float:opt;"
       "camera:int:opt;"
       "log:int:opt;force8bit:int:opt;preset:data:opt;"
-      "mode:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;resident:int:opt;";
+      "mode:int:opt;lanes:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;resident:int:opt;"
+      "lsfg_perf:int:opt;lsfg_fp16:int:opt;lsfg_flow:float:opt;"
+      "lsfg_color_space:data:opt;lsfg_transfer:data:opt;lsfg_dll:data:opt;";
   const char* const cpuReturn = "clip:vnode;";
 // One build switch for every bridge: the profile declares which engine has one (FG_RESIDENT) and
 // build.bat sets FG_RESIDENT_BUILD when it compiled that bridge in, so this file never names an
@@ -229,7 +231,9 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
         "scene_threshold:float:opt;duplicate_threshold:float:opt;cadence_threshold:float:opt;"
         "camera:int:opt;"
         "log:int:opt;force8bit:int:opt;preset:data:opt;"
-        "mode:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;resident:int:opt;",
+        "mode:int:opt;lanes:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;resident:int:opt;"
+        "lsfg_perf:int:opt;lsfg_fp16:int:opt;lsfg_flow:float:opt;"
+        "lsfg_color_space:data:opt;lsfg_transfer:data:opt;lsfg_dll:data:opt;",
         "clip:vnode:all;", frameGenCreate, nullptr, plugin);
   } else {
     static std::atomic<bool> warned{false};

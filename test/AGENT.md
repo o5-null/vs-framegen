@@ -9,8 +9,12 @@
   `test\<script>.py` 引用它们（hsr6x-measure、vdlssg-multiframe/plugin/presets/
   throughput/45-engine、licensing、vdlssg-adapter、vdlssg-vs-rife422-flow 等）。
   要跑基准请用 `..\bench`，要跑回归请用 `suite\`。
+- **性能/瓶颈测试与 nsys 分析**：子代理执行前先读 `perf-testing-agent.md`（`perf_ab.py` 4K5x 命令、按对统计与
+  哈希比对、GPU 采样、nsys 采集/导出/判读与回报格式）。
 
 ## suite\ 要点
+
+- **不要重复写测试套件**：新验证先扩 `test_*.py` 的现有用例与 `lib/` helper；一次性脚本放根工作区的临时目录（`work\` / `.work\` / `.scratch\`），不要放进 `test\suite\`，也不要另起一套。规则见根 `..\AGENT.md`「临时目录与测试统一化」。
 
 - 跑法与环境变量见 `suite\README.md`；一句话：
   `.venv\Scripts\python.exe -m pytest test\suite`（或 `test\suite\run.ps1`）。

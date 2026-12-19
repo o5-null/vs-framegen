@@ -188,6 +188,18 @@ class Gpu {
   void unmapMotion();
 
   bool begin(std::string& error);
+  // ---- CPU pass ring -------------------------------------------------------------------------
+  // Two recording slots (allocator + command list + query readback + readback targets + upload
+  // staging) so a pass can be submitted without waiting for it, and the host can unpack the
+  // previous pass's readback while the GPU runs the next one. Slot 0 is the synchronous default:
+  // begin()/endAndWait() keep their old shape and wait as before.
+  static constexpr uint32_t kRingSlots = 2;
+  bool beginSlot(uint32_t slot, std::string& error);
+  bool submit(std::string& error);
+  bool waitSlot(uint32_t slot, std::string& error);
+  void resolveSlot(uint32_t slot);
+  const GpuTimings& slotTimings(uint32_t slot) const { return ring_[slot].timings; }
+  void drain();
   // copyMotion = true re-uploads the motion texture from the mapped upload buffer, which is what
   // a caller-supplied motion field needs; without it the texture keeps the constant zero field
   // copied once at init (two megabytes of traffic per pass that a constant field never needs).
@@ -212,7 +224,9 @@ class Gpu {
   ID3D12Resource* disableTexture() const { return disable_.Get(); }
   void recordDisableReset();
   void recordDisableReadback();
-  bool readDisable(std::string& error);  // true when interpolation was suppressed
+  // Read the suppression flag of the last waited slot, or of `slot` when given (the resident path
+  // waits for the pass it reads this from itself, since its passes are not all waited).
+  bool readDisable(std::string& error, int slot = -1);  // true when interpolation was suppressed
 
   const uint8_t* mapReadback(std::string& error);
   void unmapReadback();
@@ -240,6 +254,10 @@ class Gpu {
   // Diagnostic: copy the runtime's colour output into the readback buffer so the host can hash it
   // and tell "the runtime returns the same frame" apart from "our conversion loses it".
   void recordOutputProbe();
+  // Diagnostic: same, for the engine's colour texture (the picture uploadColor produced). Only
+  // active when VDLSSG_COLOR_PROBE names an output directory; readColorProbe writes the frame.
+  void recordColorProbe();
+  void readColorProbe();
 
   // ---- GPU-resident hand-off ------------------------------------------------------------------
   // Strategy (b): the engine's textures stay private to this Gpu, and CUDA only ever sees five
@@ -291,6 +309,26 @@ class Gpu {
   const uint8_t* mapYuvReadback(std::string& error);
   void unmapYuvReadback();
   uint64_t yuv420Bytes() const { return yuvReadbackBytes_; }
+
+  // CPU->GPU colour conversion: the caller's planar YUV is copied into one buffer as raw samples
+  // [Y | U | V] and kYuvBufferToRgbShader converts it into the colour texture on the GPU, in the
+  // same pass that copies it. Built lazily by enableGpuYuvUpload; the per-frame matrix/range/
+  // transfer constants come with uploadColor (recordUploadColor dispatches the convert).
+  bool enableGpuYuvUpload(const fg::ColorFormat& format, std::string& error);
+  bool gpuYuvUploadEnabled() const { return yuvInPso_ != nullptr; }
+  // The mapped staging stage. Filled by UploadColorImpl with the plane bytes, then unmapYuvIn.
+  uint8_t* mapYuvIn(std::string& error);
+  void unmapYuvIn();
+  uint64_t yuvInBytes() const { return yuvInBytes_; }
+  void recordGpuYuvUpload(const fg::ColorFormat& format);
+  // Whether the last uploadColor left YUV samples to convert (recordUploadColor consumes it).
+  bool gpuYuvUploadPending() const { return yuvInPending_; }
+  // Stash the frame's colour encoding so recordUploadColor can dispatch the conversion with the
+  // right matrix/range/transfer constants, and mark the staging buffer as waiting.
+  void markGpuYuvUpload(const fg::ColorFormat& format) {
+    yuvInFormat_ = format;
+    yuvInPending_ = true;
+  }
 
   // Zero-copy bridge path: D3D11 shared NV12/P010 in, D3D11 shared RGBA8 out. The D3D12 side only
   // opens the handles; the owning D3D11 device keeps the textures alive. Input is converted to the
@@ -443,32 +481,52 @@ class Gpu {
                            ID3D12Resource* texture, D3D12_RESOURCE_STATES& tracked);
   void transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES& tracked,
                   D3D12_RESOURCE_STATES after);
-  void mark(uint32_t index);  void resolveTimings();
+  void mark(uint32_t index);
+  void resolveTimings(uint32_t slot);
+
+  struct RingSlot {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Resource> queryReadback;
+    uint64_t fenceValue = 0;
+    uint32_t marks = 0;
+    GpuTimings timings{};
+  };
+  RingSlot ring_[kRingSlots];
+  uint32_t activeSlot_ = 0;    // ring slot being recorded; list_ points at its list
+  uint32_t readbackSlot_ = 0;  // ring slot whose readback targets map*() read
+  // Upload staging ring: mapColor/mapMotion fill the next stage, recordUploadColor /
+  // recordPreEvaluate copy the stage that was last filled.
+  uint32_t colorStage_ = 1, mappedColorStage_ = 0;
+  uint32_t motionStage_ = 1, mappedMotionStage_ = 0;
 
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
-  ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
   ComPtr<ID3D12Fence> fence_;
   HANDLE fenceEvent_ = nullptr;
   uint64_t fenceValue_ = 0;
 
   ComPtr<ID3D12QueryHeap> queryHeap_;
-  ComPtr<ID3D12Resource> queryReadback_;
   uint64_t timestampFrequency_ = 0;
 
   ComPtr<ID3D12Resource> color_, output_, real_, depth_, motion_;
-  ComPtr<ID3D12Resource> colorUpload_, depthUpload_, motionUpload_, readback_;
-  ComPtr<ID3D12Resource> disable_, disableUpload_, disableReadback_;
+  ComPtr<ID3D12Resource> colorUpload_[kRingSlots], depthUpload_, motionUpload_[kRingSlots];
+  ComPtr<ID3D12Resource> readback_[kRingSlots];
+  // Diagnostic copy of color_ (only allocated when VDLSSG_COLOR_PROBE is set); one frame per call.
+  ComPtr<ID3D12Resource> colorProbe_;
+  uint32_t colorProbeCount_ = 0;
+  ComPtr<ID3D12Resource> disable_, disableUpload_;
+  ComPtr<ID3D12Resource> disableReadback_[kRingSlots];
   // Official multi-frame batch shape: one output UAV per generated frame and one segmented
   // readback buffer. Grown lazily by ensureMultiOutput(); unused on the legacy single-slot path.
   std::vector<ComPtr<ID3D12Resource>> multiOutputs_;
   std::vector<D3D12_RESOURCE_STATES> multiOutputStates_;
   ComPtr<ID3D12Resource> multiReadback_;
   uint32_t multiReadbackStride_ = 0;
-  // Fused YUV readback path (see enableYuv420).
-  ComPtr<ID3D12Resource> yuv_, yuvReadback_;
-  ComPtr<ID3D12DescriptorHeap> yuvHeap_;
+  // Fused YUV readback path (see enableYuv420). One buffer pair and descriptor heap per ring slot.
+  ComPtr<ID3D12Resource> yuv_[kRingSlots], yuvReadback_[kRingSlots];
+  ComPtr<ID3D12DescriptorHeap> yuvHeap_[kRingSlots];
   ComPtr<ID3D12RootSignature> yuvRoot_;
   ComPtr<ID3D12PipelineState> yuvPso_;
   uint64_t yuvReadbackBytes_ = 0;
@@ -481,6 +539,17 @@ class Gpu {
     float lumaOffset, lumaScale, chromaOffset, chromaScale, maxValue;
     uint32_t transfer;  // H.273 transfer_characteristics; 16 = PQ, 18 = HLG
   } yuvParams_{};
+  // GPU-side YUV upload (see enableGpuYuvUpload): the staging buffer ring holds raw Y|U|V
+  // samples, a descriptor heap binds it as a ByteAddressBuffer and the colour texture as the UAV.
+  ComPtr<ID3D12Resource> yuvIn_[kRingSlots];
+  ComPtr<ID3D12DescriptorHeap> yuvInHeap_;
+  ComPtr<ID3D12RootSignature> yuvInRoot_;
+  ComPtr<ID3D12PipelineState> yuvInPso_;
+  uint64_t yuvInBytes_ = 0;
+  uint32_t yuvInStage_ = 1, mappedYuvInStage_ = 0;
+  bool yuvInPending_ = false;
+  // What uploadColor was told about the pending frame's colour encoding.
+  fg::ColorFormat yuvInFormat_{};
   // Shared-texture bridge (see enableSharedTextures).
   ComPtr<ID3D12Resource> shareIn_[2], shareOut_;
   // D3D12 OpenSharedHandle is expensive; the D3D11 side keeps these handles
@@ -568,9 +637,6 @@ class Gpu {
 
   bool listOpen_ = false;
   bool profiling_ = false;
-  // Bit i set: query slot i was written in the current pass. Slots a pass never wrote contain
-  // stale or zero timestamps, so they must not be subtracted.
-  uint32_t marks_ = 0;
   // Depth (constant 0.5) and motion (all zero) are filled once by fillConstantInputs; their
   // textures never change, so the copies run on the first pass only instead of every frame. They are
   // tracked separately: the GPU-resident hand-off overwrites the motion texture with a real field

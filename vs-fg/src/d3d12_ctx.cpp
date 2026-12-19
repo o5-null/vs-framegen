@@ -83,17 +83,20 @@ bool Gpu::initAfterDevice(D3D12_COMMAND_LIST_TYPE listType, std::string& error) 
     error = "CreateCommandQueue failed";
     return false;
   }
-  if (FAILED(device_->CreateCommandAllocator(listType, IID_PPV_ARGS(&allocator_)))) {
-    error = "CreateCommandAllocator failed";
-    return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    if (FAILED(device_->CreateCommandAllocator(listType, IID_PPV_ARGS(&ring_[i].allocator)))) {
+      error = "CreateCommandAllocator failed";
+      return false;
+    }
+    if (FAILED(device_->CreateCommandList(0, listType, ring_[i].allocator.Get(), nullptr,
+                                          IID_PPV_ARGS(&ring_[i].list)))) {
+      error = "CreateCommandList failed";
+      return false;
+    }
+    // Created open by the call above; close it so every frame starts from begin().
+    ring_[i].list->Close();
   }
-  if (FAILED(device_->CreateCommandList(0, listType, allocator_.Get(), nullptr,
-                                        IID_PPV_ARGS(&list_)))) {
-    error = "CreateCommandList failed";
-    return false;
-  }
-  // Created open by the call above; close it so every frame starts from begin().
-  list_->Close();
+  list_ = ring_[0].list;
   if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
     error = "CreateFence failed";
     return false;
@@ -120,11 +123,13 @@ bool Gpu::initAfterDevice(D3D12_COMMAND_LIST_TYPE listType, std::string& error) 
   qb.SampleDesc.Count = 1;
   qb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
   const auto readbackHeap = heapProps(D3D12_HEAP_TYPE_READBACK);
-  if (FAILED(device_->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &qb,
-                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                              IID_PPV_ARGS(&queryReadback_)))) {
-    error = "CreateCommittedResource (query readback) failed";
-    return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    if (FAILED(device_->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &qb,
+                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&ring_[i].queryReadback)))) {
+      error = "CreateCommittedResource (query readback) failed";
+      return false;
+    }
   }
 
   uint64_t freq = 0;
@@ -228,7 +233,11 @@ bool Gpu::createResources(std::string& error) {
     error = hr("CreateCommittedResource (real)", r);
     return false;
   }
-  if (!createUpload(tex, colorUpload_, colorFootprint_, colorUploadBytes_, "colour", error)) return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    if (!createUpload(tex, colorUpload_[i], colorFootprint_, colorUploadBytes_, "colour", error)) {
+      return false;
+    }
+  }
 
   D3D12_RESOURCE_DESC inputDesc = tex;
   inputDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -254,8 +263,11 @@ bool Gpu::createResources(std::string& error) {
     error = hr("CreateCommittedResource (motion)", r);
     return false;
   }
-  if (!createUpload(motionDesc, motionUpload_, motionFootprint_, motionUploadBytes_, "motion", error)) {
-    return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    if (!createUpload(motionDesc, motionUpload_[i], motionFootprint_, motionUploadBytes_, "motion",
+                      error)) {
+      return false;
+    }
   }
 
   UINT rows = 0;
@@ -272,11 +284,23 @@ bool Gpu::createResources(std::string& error) {
   rb.SampleDesc.Count = 1;
   rb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
   const auto rh = heapProps(D3D12_HEAP_TYPE_READBACK);
-  r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &rb, D3D12_RESOURCE_STATE_COPY_DEST,
-                                       nullptr, IID_PPV_ARGS(&readback_));
-  if (FAILED(r)) {
-    error = hr("CreateCommittedResource (readback)", r);
-    return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &rb,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                         IID_PPV_ARGS(&readback_[i]));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (readback)", r);
+      return false;
+    }
+  }
+  if (std::getenv("VDLSSG_COLOR_PROBE")) {
+    r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &rb,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                         IID_PPV_ARGS(&colorProbe_));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (color probe)", r);
+      return false;
+    }
   }
   return createDisable(error);
 }
@@ -310,11 +334,14 @@ bool Gpu::createDisable(std::string& error) {
     return false;
   }
   const auto rh = heapProps(D3D12_HEAP_TYPE_READBACK);
-  r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST,
-                                       nullptr, IID_PPV_ARGS(&disableReadback_));
-  if (FAILED(r)) {
-    error = hr("CreateCommittedResource (disable readback)", r);
-    return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &b,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                         IID_PPV_ARGS(&disableReadback_[i]));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (disable readback)", r);
+      return false;
+    }
   }
   void* p = nullptr;
   D3D12_RANGE none{0, 0};
@@ -479,29 +506,33 @@ void Gpu::recordDisableReset() {
 
 void Gpu::recordDisableReadback() {
   transition(disable_.Get(), disableState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  list_->CopyBufferRegion(disableReadback_.Get(), 0, disable_.Get(), 0, 4);
+  list_->CopyBufferRegion(disableReadback_[activeSlot_].Get(), 0, disable_.Get(), 0, 4);
   transition(disable_.Get(), disableState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
 
-bool Gpu::readDisable(std::string& error) {
+bool Gpu::readDisable(std::string& error, int slot) {
   void* p = nullptr;
   D3D12_RANGE read{0, 4};
-  if (FAILED(disableReadback_->Map(0, &read, &p))) {
+  ID3D12Resource* rb = disableReadback_[slot >= 0 ? uint32_t(slot) : readbackSlot_].Get();
+  if (FAILED(rb->Map(0, &read, &p))) {
     error = "Map disable readback failed";
     return true;
   }
   const bool suppressed = *static_cast<const uint8_t*>(p) != 0;
   D3D12_RANGE none{0, 0};
-  disableReadback_->Unmap(0, &none);
+  rb->Unmap(0, &none);
   return suppressed;
 }
 
 
 uint8_t* Gpu::mapColor(std::string& error) {
+  // Fill the next staging stage so the pass already in flight can still be reading the previous one.
+  colorStage_ ^= 1;
+  mappedColorStage_ = colorStage_;
   void* p = nullptr;
   D3D12_RANGE none{0, 0};
-  if (FAILED(colorUpload_->Map(0, &none, &p))) {
+  if (FAILED(colorUpload_[mappedColorStage_]->Map(0, &none, &p))) {
     error = "Map colour upload failed";
     return nullptr;
   }
@@ -509,7 +540,7 @@ uint8_t* Gpu::mapColor(std::string& error) {
 }
 
 
-void Gpu::unmapColor() { colorUpload_->Unmap(0, nullptr); }
+void Gpu::unmapColor() { colorUpload_[mappedColorStage_]->Unmap(0, nullptr); }
 
 
 uint8_t* Gpu::mapDepth(std::string& error) {
@@ -527,9 +558,11 @@ void Gpu::unmapDepth() { depthUpload_->Unmap(0, nullptr); }
 
 
 uint8_t* Gpu::mapMotion(std::string& error) {
+  motionStage_ ^= 1;
+  mappedMotionStage_ = motionStage_;
   void* p = nullptr;
   D3D12_RANGE none{0, 0};
-  if (FAILED(motionUpload_->Map(0, &none, &p))) {
+  if (FAILED(motionUpload_[mappedMotionStage_]->Map(0, &none, &p))) {
     error = "Map motion upload failed";
     return nullptr;
   }
@@ -537,34 +570,56 @@ uint8_t* Gpu::mapMotion(std::string& error) {
 }
 
 
-void Gpu::unmapMotion() { motionUpload_->Unmap(0, nullptr); }
+void Gpu::unmapMotion() { motionUpload_[mappedMotionStage_]->Unmap(0, nullptr); }
 
 
-bool Gpu::begin(std::string& error) {
+bool Gpu::begin(std::string& error) { return beginSlot(0, error); }
+
+
+bool Gpu::beginSlot(uint32_t slot, std::string& error) {
+  if (slot >= kRingSlots) {
+    error = "pass ring slot out of range";
+    return false;
+  }
   if (listOpen_) {
     if (FAILED(list_->Close())) {
       error = "Close (leftover) failed";
       return false;
     }
+    listOpen_ = false;
   }
-  if (FAILED(allocator_->Reset())) {
+  // A slot may only be recorded again once the GPU finished its previous submission; its allocator
+  // cannot be reset while commands recorded against it are still in flight.
+  if (ring_[slot].fenceValue != 0) {
+    const uint64_t value = ring_[slot].fenceValue;
+    if (fence_->GetCompletedValue() < value) {
+      if (FAILED(fence_->SetEventOnCompletion(value, fenceEvent_))) {
+        error = "SetEventOnCompletion failed";
+        return false;
+      }
+      WaitForSingleObject(fenceEvent_, INFINITE);
+    }
+  }
+  if (FAILED(ring_[slot].allocator->Reset())) {
     error = "CommandAllocator::Reset failed";
     return false;
   }
-  if (FAILED(list_->Reset(allocator_.Get(), nullptr))) {
+  if (FAILED(ring_[slot].list->Reset(ring_[slot].allocator.Get(), nullptr))) {
     error = "CommandList::Reset failed";
     return false;
   }
+  activeSlot_ = slot;
+  list_ = ring_[slot].list;
   listOpen_ = true;
   // Every pass writes its own timestamps; slots this pass skips stay unwritten.
-  marks_ = 0;
+  ring_[slot].marks = 0;
   return true;
 }
 
 
 void Gpu::mark(uint32_t index) {
   if (!profiling_) return;
-  marks_ |= 1u << index;
+  ring_[activeSlot_].marks |= 1u << index;
   list_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
 }
 
@@ -631,15 +686,17 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
     depthCopied_ = true;
   }
   if (!motionCopied_) {
-    copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
+    copyUploadToTexture(motionUpload_[mappedMotionStage_].Get(), motionFootprint_, motion_.Get(),
+                        motionState_);
     motionCopied_ = true;
   } else if (copyMotion) {
-    copyUploadToTexture(motionUpload_.Get(), motionFootprint_, motion_.Get(), motionState_);
+    copyUploadToTexture(motionUpload_[mappedMotionStage_].Get(), motionFootprint_, motion_.Get(),
+                        motionState_);
   }
   if (std::getenv("VDLSSG_ANR_MV_DIAG") != nullptr) {
     void* p = nullptr;
     D3D12_RANGE none{0, 0};
-    if (SUCCEEDED(motionUpload_->Map(0, &none, &p)) && p != nullptr) {
+    if (SUCCEEDED(motionUpload_[mappedMotionStage_]->Map(0, &none, &p)) && p != nullptr) {
       const uint16_t* h = static_cast<const uint16_t*>(p);
       const size_t rowU16 = motionFootprint_.Footprint.RowPitch / 2;
       double su = 0.0, sv = 0.0;
@@ -653,7 +710,7 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
           ++n;
         }
       }
-      motionUpload_->Unmap(0, nullptr);
+      motionUpload_[mappedMotionStage_]->Unmap(0, nullptr);
       FGLOG_I("vdlssg", "diag: single copyMotion=%d mean uv=(%.3f,%.3f) nonzero=%.1f%%",
                    (int)copyMotion, n ? su / n : 0.0, n ? sv / n : 0.0,
                    n ? 100.0 * nz / n : 0.0);
@@ -681,18 +738,27 @@ void Gpu::recordUavBarrier(ID3D12Resource* texture) {
 
 
 void Gpu::recordUploadColor() {
-  if (!colorUpload_) return;
-  copyUploadToTexture(colorUpload_.Get(), colorFootprint_, color_.Get(), colorState_);
+  if (yuvInPending_) {
+    // The host left planar YUV in the staging buffer for the GPU to convert; it is already
+    // mapped into the colour texture by the time this returns.
+    recordGpuYuvUpload(yuvInFormat_);
+    return;
+  }
+  if (!colorUpload_[mappedColorStage_]) return;
+  copyUploadToTexture(colorUpload_[mappedColorStage_].Get(), colorFootprint_, color_.Get(),
+                      colorState_);
 }
 
 
-bool Gpu::endAndWait(std::string& error) {
+bool Gpu::submit(std::string& error) {
   if (!listOpen_) {
     error = "no open command list";
     return false;
   }
+  const uint32_t slot = activeSlot_;
   if (profiling_) {
-    list_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, queryReadback_.Get(), 0);
+    list_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4,
+                            ring_[slot].queryReadback.Get(), 0);
   }
   const HRESULT r = list_->Close();
   listOpen_ = false;
@@ -707,23 +773,61 @@ bool Gpu::endAndWait(std::string& error) {
     error = "Signal failed";
     return false;
   }
-  if (fence_->GetCompletedValue() < value) {
+  ring_[slot].fenceValue = value;
+  return true;
+}
+
+
+bool Gpu::waitSlot(uint32_t slot, std::string& error) {
+  if (slot >= kRingSlots) {
+    error = "pass ring slot out of range";
+    return false;
+  }
+  const uint64_t value = ring_[slot].fenceValue;
+  if (value != 0 && fence_->GetCompletedValue() < value) {
     if (FAILED(fence_->SetEventOnCompletion(value, fenceEvent_))) {
       error = "SetEventOnCompletion failed";
       return false;
     }
     WaitForSingleObject(fenceEvent_, INFINITE);
   }
-  if (profiling_) resolveTimings();
+  readbackSlot_ = slot;
+  if (profiling_) resolveSlot(slot);
   return true;
 }
 
 
-void Gpu::resolveTimings() {
+void Gpu::resolveSlot(uint32_t slot) {
+  if (!profiling_ || slot >= kRingSlots) return;
+  resolveTimings(slot);
+}
+
+
+void Gpu::drain() {
+  if (!fence_ || !queue_) return;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    const uint64_t value = ring_[i].fenceValue;
+    if (value != 0 && fence_->GetCompletedValue() < value) {
+      if (SUCCEEDED(fence_->SetEventOnCompletion(value, fenceEvent_))) {
+        WaitForSingleObject(fenceEvent_, INFINITE);
+      }
+    }
+  }
+}
+
+
+bool Gpu::endAndWait(std::string& error) {
+  if (!submit(error)) return false;
+  return waitSlot(activeSlot_, error);
+}
+
+
+void Gpu::resolveTimings(uint32_t slot) {
   void* p = nullptr;
   D3D12_RANGE read{0, 4 * sizeof(uint64_t)};
-  if (FAILED(queryReadback_->Map(0, &read, &p))) {
-    timings_.valid = false;
+  ID3D12Resource* qr = ring_[slot].queryReadback.Get();
+  if (FAILED(qr->Map(0, &read, &p))) {
+    ring_[slot].timings.valid = false;
     return;
   }
   const auto* t = static_cast<const uint64_t*>(p);
@@ -732,21 +836,24 @@ void Gpu::resolveTimings() {
   // A pass only writes the marks it reaches: the reset pass skips 3 (it reads nothing back).
   // Unwritten slots hold whatever the previous pass left there, so compare the mask first and
   // never subtract across a gap - that would wrap around as unsigned.
-  const auto bit = [this](uint32_t i) { return (marks_ & (1u << i)) != 0; };
+  const uint32_t marks = ring_[slot].marks;
+  const auto bit = [marks](uint32_t i) { return (marks & (1u << i)) != 0; };
   const auto span = [&](uint32_t from, uint32_t to) -> double {
     if (!bit(from) || !bit(to) || t[to] < t[from]) return 0.0;
     return double(t[to] - t[from]) * scale;
   };
 
-  timings_.uploadMs = span(0, 1);
-  timings_.evaluateMs = span(1, 2);
-  timings_.copyMs = span(2, 3);
-  timings_.totalMs = span(0, 3);
-  if (timings_.totalMs == 0.0) timings_.totalMs = span(0, 2);
-  if (timings_.totalMs == 0.0) timings_.totalMs = timings_.uploadMs;
-  timings_.valid = bit(1) || bit(2);
+  GpuTimings& tm = ring_[slot].timings;
+  tm.uploadMs = span(0, 1);
+  tm.evaluateMs = span(1, 2);
+  tm.copyMs = span(2, 3);
+  tm.totalMs = span(0, 3);
+  if (tm.totalMs == 0.0) tm.totalMs = span(0, 2);
+  if (tm.totalMs == 0.0) tm.totalMs = tm.uploadMs;
+  tm.valid = bit(1) || bit(2);
+  timings_ = tm;
   D3D12_RANGE none{0, 0};
-  queryReadback_->Unmap(0, &none);
+  qr->Unmap(0, &none);
 }
 
 
@@ -754,7 +861,8 @@ const uint8_t* Gpu::mapReadback(std::string& error) {
   void* p = nullptr;
   // The read range must cover the whole placed footprint (rows are padded to the copy pitch).
   D3D12_RANGE read{0, size_t(colorUploadBytes_)};
-  if (FAILED(readback_->Map(0, &read, &p))) {
+  ID3D12Resource* rb = readback_[readbackSlot_].Get();
+  if (FAILED(rb->Map(0, &read, &p))) {
     error = "Map readback failed";
     return nullptr;
   }
@@ -764,6 +872,6 @@ const uint8_t* Gpu::mapReadback(std::string& error) {
 
 void Gpu::unmapReadback() {
   D3D12_RANGE none{0, 0};
-  readback_->Unmap(0, &none);
+  readback_[readbackSlot_]->Unmap(0, &none);
 }
 }  // namespace vdlssg

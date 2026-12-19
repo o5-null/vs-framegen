@@ -89,11 +89,11 @@ stdout.log / stderr.log / argv.txt / meta.json   子进程现场
 | 变量 | 作用 |
 | --- | --- |
 | `VFI_ROOT` | 仓库根（默认按 `lib/paths.py` 往上推三层） |
-| `VFI_MPV` | 指定 mpv.exe（默认 `测试环境\mpv-lazy\mpv.exe`，其次 playkit stage） |
+| `VFI_MPV` | 指定 mpv.exe（默认 `测试环境\mpv-lazy\mpv.exe`（当前工作区不存在，用 VFI_MPV 指定），其次 playkit stage） |
 | `VFI_VSPIPE` | 指定 vspipe.exe（默认 `.venv\Scripts\vspipe.exe`） |
 | `VFI_FFMPEG` | 指定 ffmpeg.exe（默认 PATH） |
-| `VFI_VIDEO` | 替换默认样片（默认 `media\sintel_trailer_1080p.mp4`） |
-| `VFI_DATA` | `测试数据` 目录 |
+| `VFI_VIDEO` | 替换默认样片（默认 `测试数据\test.mp4`） |
+| `VFI_DATA` | `测试数据` 目录（所有测试数据默认从这里取） |
 | `VFI_PLAYKIT` | 指定 mpv-playkit 的 stage 目录（不指就从 `mpv-playkit\dist\stage` / `repos\dist\mpv-playkit-pre-*` 里挑最新） |
 | `VFI_ARTIFACTS` | 产物根目录 |
 | `VFI_DUMP` | `1` 时若 PATH 上有 procdump，崩溃用例自动抓 dump |

@@ -80,20 +80,23 @@ bool Gpu::enableYuv420(const fg::ColorFormat& format, std::string& error) {
   D3D12_RESOURCE_DESC uav = b;
   uav.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   const auto dh = heapProps(D3D12_HEAP_TYPE_DEFAULT);
-  HRESULT r = device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &uav,
-                                               D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                               IID_PPV_ARGS(&yuv_));
-  if (FAILED(r)) {
-    error = hr("CreateCommittedResource (yuv)", r);
-    return false;
-  }
   const auto rh = heapProps(D3D12_HEAP_TYPE_READBACK);
-  r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &b,
-                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                       IID_PPV_ARGS(&yuvReadback_));
-  if (FAILED(r)) {
-    error = hr("CreateCommittedResource (yuv readback)", r);
-    return false;
+  HRESULT r = S_OK;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    r = device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &uav,
+                                                 D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                 IID_PPV_ARGS(&yuv_[i]));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (yuv)", r);
+      return false;
+    }
+    r = device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &b,
+                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                         IID_PPV_ARGS(&yuvReadback_[i]));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (yuv readback)", r);
+      return false;
+    }
   }
   yuvState_ = D3D12_RESOURCE_STATE_COMMON;
 
@@ -162,27 +165,29 @@ bool Gpu::enableYuv420(const fg::ColorFormat& format, std::string& error) {
   hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
   hd.NumDescriptors = 2;
   hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-  r = device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&yuvHeap_));
-  if (FAILED(r)) {
-    error = hr("CreateDescriptorHeap (yuv)", r);
-    return false;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    r = device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&yuvHeap_[i]));
+    if (FAILED(r)) {
+      error = hr("CreateDescriptorHeap (yuv)", r);
+      return false;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h = yuvHeap_[i]->GetCPUDescriptorHandleForHeapStart();
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = colorFormat_;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Texture2D.MipLevels = 1;
+    device_->CreateShaderResourceView(output_.Get(), &sd, h);
+    const UINT inc =
+        device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    h.ptr += inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = DXGI_FORMAT_UNKNOWN;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = UINT(yuvReadbackBytes_ / 4);
+    ud.Buffer.StructureByteStride = 4;
+    device_->CreateUnorderedAccessView(yuv_[i].Get(), nullptr, &ud, h);
   }
-  D3D12_CPU_DESCRIPTOR_HANDLE h = yuvHeap_->GetCPUDescriptorHandleForHeapStart();
-  D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
-  sd.Format = colorFormat_;
-  sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  sd.Texture2D.MipLevels = 1;
-  device_->CreateShaderResourceView(output_.Get(), &sd, h);
-  const UINT inc =
-      device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  h.ptr += inc;
-  D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
-  ud.Format = DXGI_FORMAT_UNKNOWN;
-  ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-  ud.Buffer.NumElements = UINT(yuvReadbackBytes_ / 4);
-  ud.Buffer.StructureByteStride = 4;
-  device_->CreateUnorderedAccessView(yuv_.Get(), nullptr, &ud, h);
   return true;
 }
 
@@ -526,16 +531,17 @@ void Gpu::recordConvertOutput() {
 
 
 void Gpu::recordYuv420Convert() {
+  ID3D12Resource* yuvTex = yuv_[activeSlot_].Get();
   transition(output_.Get(), outputState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  transition(yuv_.Get(), yuvState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  transition(yuvTex, yuvState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-  ID3D12DescriptorHeap* heaps[] = {yuvHeap_.Get()};
+  ID3D12DescriptorHeap* heaps[] = {yuvHeap_[activeSlot_].Get()};
   list_->SetDescriptorHeaps(1, heaps);
   list_->SetComputeRootSignature(yuvRoot_.Get());
   list_->SetPipelineState(yuvPso_.Get());
   const UINT inc =
       device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-  D3D12_GPU_DESCRIPTOR_HANDLE g = yuvHeap_->GetGPUDescriptorHandleForHeapStart();
+  D3D12_GPU_DESCRIPTOR_HANDLE g = yuvHeap_[activeSlot_]->GetGPUDescriptorHandleForHeapStart();
   list_->SetComputeRootDescriptorTable(0, g);
   g.ptr += inc;
   list_->SetComputeRootDescriptorTable(1, g);
@@ -550,17 +556,18 @@ void Gpu::recordYuv420Convert() {
   // The copy below must see every UAV write; a buffer barrier is the cheapest way to say so.
   D3D12_RESOURCE_BARRIER barrier{};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.UAV.pResource = yuv_.Get();
+  barrier.UAV.pResource = yuvTex;
   list_->ResourceBarrier(1, &barrier);
-  transition(yuv_.Get(), yuvState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  list_->CopyBufferRegion(yuvReadback_.Get(), 0, yuv_.Get(), 0, yuvReadbackBytes_);
+  transition(yuvTex, yuvState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  list_->CopyBufferRegion(yuvReadback_[activeSlot_].Get(), 0, yuvTex, 0, yuvReadbackBytes_);
 }
 
 
 const uint8_t* Gpu::mapYuvReadback(std::string& error) {
   void* p = nullptr;
   D3D12_RANGE read{0, size_t(yuvReadbackBytes_)};
-  if (FAILED(yuvReadback_->Map(0, &read, &p))) {
+  ID3D12Resource* rb = yuvReadback_[readbackSlot_].Get();
+  if (FAILED(rb->Map(0, &read, &p))) {
     error = "Map YUV readback failed";
     return nullptr;
   }
@@ -570,6 +577,210 @@ const uint8_t* Gpu::mapYuvReadback(std::string& error) {
 
 void Gpu::unmapYuvReadback() {
   D3D12_RANGE none{0, 0};
-  yuvReadback_->Unmap(0, &none);
+  yuvReadback_[readbackSlot_]->Unmap(0, &none);
+}
+
+
+// CPU->GPU upload: the caller's Y|U|V samples go into a staging buffer through mapYuvIn, and
+// recordUploadColor dispatches kYuvBufferToRgbShader to convert them into the colour texture.
+// The conversion is the same arithmetic ynvRowToRgb does on the host, so this path replaces the
+// host-side yuvRowToRgb + packRgba4 pair with a memcpy and one fullscreen compute dispatch.
+bool Gpu::enableGpuYuvUpload(const fg::ColorFormat& format, std::string& error) {
+  if (yuvInPso_) return true;
+  // Only the RGBA16F colour texture: the compact RGB10 format has its own packRgb10 rounding
+  // path, and the shared/SR bridges fill the colour texture themselves.
+  if (colorFormat_ != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    error = "GPU YUV upload needs an RGBA16F colour texture";
+    return false;
+  }
+  if (!format.isYuv() || format.subW != 2 || format.subH != 2) {
+    error = "GPU YUV upload needs 4:2:0 input";
+    return false;
+  }
+  const uint64_t bytes = uint64_t(format.bytesPerSample());
+  yuvInBytes_ = (uint64_t(width_) * height_ + 2 * uint64_t(width_ / 2) * (height_ / 2)) * bytes;
+  for (uint32_t i = 0; i < kRingSlots; ++i) {
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    b.Width = yuvInBytes_;
+    b.Height = 1;
+    b.DepthOrArraySize = 1;
+    b.MipLevels = 1;
+    b.SampleDesc.Count = 1;
+    b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const auto heap = heapProps(D3D12_HEAP_TYPE_UPLOAD);
+    const HRESULT r = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                       IID_PPV_ARGS(&yuvIn_[i]));
+    if (FAILED(r)) {
+      error = hr("CreateCommittedResource (YUV upload)", r);
+      return false;
+    }
+  }
+
+  // Root signature: t0 (raw YUV buffer SRV), u0 (colour texture UAV), b0 (16 constants).
+  D3D12_DESCRIPTOR_RANGE ranges[2]{};
+  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  ranges[0].NumDescriptors = 1;
+  ranges[0].BaseShaderRegister = 0;
+  ranges[1] = ranges[0];
+  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+
+  D3D12_ROOT_PARAMETER rp[3]{};
+  rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  rp[0].DescriptorTable.NumDescriptorRanges = 1;
+  rp[0].DescriptorTable.pDescriptorRanges = &ranges[0];
+  rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  rp[1].DescriptorTable.NumDescriptorRanges = 1;
+  rp[1].DescriptorTable.pDescriptorRanges = &ranges[1];
+  rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  rp[2].Constants.ShaderRegister = 0;
+  rp[2].Constants.Num32BitValues = 16;
+  rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+  D3D12_ROOT_SIGNATURE_DESC rd{};
+  rd.NumParameters = 3;
+  rd.pParameters = rp;
+  ComPtr<ID3DBlob> sig, sigError;
+  HRESULT r = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &sigError);
+  if (FAILED(r)) {
+    error = sigError ? std::string(static_cast<const char*>(sigError->GetBufferPointer()))
+                     : hr("SerializeRootSignature (YUV upload)", r);
+    return false;
+  }
+  r = device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                   IID_PPV_ARGS(&yuvInRoot_));
+  if (FAILED(r)) {
+    error = hr("CreateRootSignature (YUV upload)", r);
+    return false;
+  }
+
+  ComPtr<ID3DBlob> cs, csError;
+  r = D3DCompile(shaders::kYuvBufferToRgbShader, std::strlen(shaders::kYuvBufferToRgbShader),
+                 "yuv_buffer.hlsl", nullptr, nullptr, "main", "cs_5_0",
+                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &csError);
+  if (FAILED(r)) {
+    error = csError ? std::string(static_cast<const char*>(csError->GetBufferPointer()))
+                    : hr("D3DCompile (YUV upload)", r);
+    return false;
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+  pd.pRootSignature = yuvInRoot_.Get();
+  pd.CS.pShaderBytecode = cs->GetBufferPointer();
+  pd.CS.BytecodeLength = cs->GetBufferSize();
+  r = device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&yuvInPso_));
+  if (FAILED(r)) {
+    error = hr("CreateComputePipelineState (YUV upload)", r);
+    return false;
+  }
+
+  D3D12_DESCRIPTOR_HEAP_DESC hd{};
+  hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+  hd.NumDescriptors = 2;
+  hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+  r = device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&yuvInHeap_));
+  if (FAILED(r)) {
+    error = hr("CreateDescriptorHeap (YUV upload)", r);
+    return false;
+  }
+  // One heap is enough: the SRV points at the staging buffer slot that is being read (rebound to
+  // the stage the caller mapped), and the UAV always points at the colour texture.
+  D3D12_CPU_DESCRIPTOR_HANDLE h = yuvInHeap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+  ud.Format = DXGI_FORMAT_UNKNOWN;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  // The SRV is slot 0, re-created for the stage each upload; the UAV is slot 1 and constant.
+  const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  h.ptr += inc;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  ud.Texture2D.MipSlice = 0;
+  device_->CreateUnorderedAccessView(color_.Get(), nullptr, &ud, h);
+  return true;
+}
+
+
+uint8_t* Gpu::mapYuvIn(std::string& error) {
+  // Two staging stages, exactly like mapColor: the pass in flight still reads the other one.
+  yuvInStage_ ^= 1;
+  mappedYuvInStage_ = yuvInStage_;
+  void* p = nullptr;
+  D3D12_RANGE none{0, 0};
+  if (FAILED(yuvIn_[mappedYuvInStage_]->Map(0, &none, &p))) {
+    error = "Map YUV upload failed";
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(p);
+}
+
+
+void Gpu::unmapYuvIn() { yuvIn_[mappedYuvInStage_]->Unmap(0, nullptr); }
+
+
+void Gpu::recordGpuYuvUpload(const fg::ColorFormat& format) {
+  if (!yuvInPso_ || !yuvInPending_) return;
+  yuvInPending_ = false;
+  const uint32_t bits = uint32_t(format.bits);
+  const uint32_t bytes = uint32_t(format.bytesPerSample());
+  const uint32_t cw = width_ / 2, ch = height_ / 2;
+  const fg::YuvQuant q = fg::yuvQuant(format.bits, format.fullRange);
+  const fg::YuvCoefficients c = fg::yuvCoefficients(format.matrix);
+  const bool sitedX = format.chromaLocation == 1 || format.chromaLocation == 3;
+  const bool sitedY = format.chromaLocation == 2 || format.chromaLocation == 3;
+  struct YuvInParams {
+    uint32_t W, H, CW, CH;
+    uint32_t bytes, transfer;
+    float lumaOff, lumaScale, chromaOff, chromaScale;
+    float kr, kg, kb, shiftX, shiftY;
+    uint32_t pad;
+  } params{};
+  params.W = width_;
+  params.H = height_;
+  params.CW = cw;
+  params.CH = ch;
+  params.bytes = bytes;
+  params.transfer = uint32_t(format.transfer);
+  // These are the decode-direction scale/offset of yuvQuant (sample -> [0,1] / [-0.5,0.5]).
+  params.lumaOff = q.lumaOffset;
+  params.lumaScale = q.lumaScale;
+  params.chromaOff = q.chromaOffset;
+  params.chromaScale = q.chromaScale;
+  params.kr = c.kr;
+  params.kg = c.kg;
+  params.kb = c.kb;
+  params.shiftX = sitedX ? 1.0f : 0.0f;
+  params.shiftY = sitedY ? 1.0f : 0.0f;
+  params.pad = bits;
+
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+  // Slot 0: structured SRV for the staging stage we just filled; slot 1: the fixed UAV.
+  D3D12_CPU_DESCRIPTOR_HANDLE h = yuvInHeap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+  sd.Format = DXGI_FORMAT_R32_TYPELESS;
+  sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.Buffer.NumElements = UINT(yuvInBytes_ / 4);
+  sd.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+  device_->CreateShaderResourceView(yuvIn_[mappedYuvInStage_].Get(), &sd, h);
+
+  ID3D12DescriptorHeap* heaps[] = {yuvInHeap_.Get()};
+  list_->SetDescriptorHeaps(1, heaps);
+  list_->SetComputeRootSignature(yuvInRoot_.Get());
+  list_->SetPipelineState(yuvInPso_.Get());
+  const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_GPU_DESCRIPTOR_HANDLE g = yuvInHeap_->GetGPUDescriptorHandleForHeapStart();
+  list_->SetComputeRootDescriptorTable(0, g);
+  g.ptr += inc;
+  list_->SetComputeRootDescriptorTable(1, g);
+  list_->SetComputeRoot32BitConstants(2, 16, &params, 0);
+  list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  barrier.UAV.pResource = color_.Get();
+  list_->ResourceBarrier(1, &barrier);
+  transition(color_.Get(), colorState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 }  // namespace vdlssg

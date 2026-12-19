@@ -18,6 +18,7 @@ PLAN = [
     ("xess", "vxessfg", 4, "xessfg"),
     ("vfg", "vvfg", 4, "vfg"),
     ("fsr4", "vfsr4", 2, "fsr4"),
+    ("flyhigh", "vflyhigh", 4, "flyhigh"),
 ]
 
 

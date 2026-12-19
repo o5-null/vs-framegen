@@ -53,6 +53,8 @@ struct ImportedFrame {
   // release[] 归还，否则映射钉住 VS 的池块，下一帧同号 devPtr 会被重复释放。
   ImportKey release[3];
   int releases = 0;
+  // 延迟归还期间持有帧引用，防止 VS 在 cuMemFree 之前把池块收回去（同 vfg_gpu.cpp）。
+  const VSFrame* held = nullptr;
 };
 
 // The five buffers the session shares with CUDA, in the order ngx_session::ResidentBuffer names them.
@@ -102,6 +104,22 @@ struct Stage {
   bool hasMotion = false;
   bool log = false;
   std::mutex lock;  // one pair at a time: the engine's textures are per session
+
+  /* 延迟归还（见 dlssg_gpu.cpp 的 finishImports）。每帧三次 streamSynchronize + 拆映射
+   * 曾占去 4K 帧墙钟的 ~1.5 ms（导入 0.7 + 释放 0.7；VG 的 GPU 路径已用同样的事件化延迟归还）。
+   * 发布走外部时间线信号量，消费方读数前会等这条流，所以主机不必等内核跑完——只要保证映射
+   * 活得比内核久：在内核之后记一个事件，查询到已完成再 releaseOne。 */
+  struct PendingRelease {
+    CUevent event = nullptr;  // 首次入队时创建，之后复用（销毁在 destroyStage）
+    ImportKey key[3];
+    int count = 0;
+    const VSFrame* held = nullptr;  // 归还时一起放掉的帧引用
+  };
+  static constexpr int kPendingReleases = 6;  // 2 帧的量（源 A、源 B、输出各一笔）
+  PendingRelease pending[kPendingReleases];
+  int pendingHead = 0;   // 最老的一笔
+  int pendingCount = 0;
+  int pendingWaits = 0;  // 槽满而真正阻塞的次数（诊断：稳定播放时应长期为 0）
 };
 
 // ---- device half (dlssg_gpu.cpp) ----
