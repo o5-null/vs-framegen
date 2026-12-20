@@ -8,6 +8,8 @@
 
 #include "common/cpu_schedule.h"
 #include "common/fg_log.h"
+#include "engines/lsfg/lsfg4_pipeline.h"
+#include "engines/lsfg/lsfg4_shaders.h"
 #include "engines/lsfg/lsfg_pipeline.h"
 #include "engines/lsfg/lsfg_vk.h"
 #include "common/row_pack.h"
@@ -111,11 +113,36 @@ int parseTransferFunction(const std::string& text) {
   return -1;
 }
 
+std::wstring dirName(const std::wstring& path) {
+  const size_t pos = path.find_last_of(L"\\/");
+  if (pos == std::wstring::npos) return std::wstring();
+  return path.substr(0, pos);
+}
+
+// Directory holding this plugin DLL (vlsfg.dll); used to find libvkd3d-shader-1.dll beside it.
+std::wstring moduleDir() {
+  HMODULE mod = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&moduleDir), &mod))
+    return std::wstring();
+  wchar_t buf[MAX_PATH] = {};
+  const DWORD n = GetModuleFileNameW(mod, buf, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return std::wstring();
+  return dirName(std::wstring(buf, n));
+}
+
 // Everything the pipeline variant depends on, resolved from the script's lsfg_* parameters (explicit
 // wins), then the VFG_LSFG_* environment fallbacks, then the lsfg-vk defaults: quality shaders,
-// fp32, flow 1.0, sRGB/sRGB, <proxyDir>\lsfg-vk.dll.
+// fp32, flow 1.0, sRGB/sRGB, <proxyDir>\lsfg-vk.dll. For lsfg_model=4.0 the shader source is
+// Lossless.dll (default: next to lsfg-vk.dll), translated through libvkd3d-shader-1.dll only when
+// the persistent SPIR-V cache under cacheRoot has no entry for that Lossless.dll yet.
 struct ResolvedOptions {
+  uint32_t model = 0;  // 0 = LSFG 3.1 (lsfg-vk.dll), 1 = LSFG 4.0 (Lossless.dll + vkd3d)
   std::wstring dllPath;
+  std::wstring losslessPath;
+  std::wstring vkd3dPath;
+  std::wstring cacheRoot;
   Options pipe;
   std::string key;
 };
@@ -124,6 +151,27 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
   ResolvedOptions r;
   r.dllPath = config.lsfgDllGiven ? config.lsfgDll : wideFromEnv("VFG_LSFG_DLL");
   if (r.dllPath.empty()) r.dllPath = config.proxyDir + L"\\lsfg-vk.dll";
+  if (config.lsfgModelGiven) {
+    r.model = config.lsfgModel;
+  } else {
+    const std::string envModel = lowerText(std::getenv("VFG_LSFG_MODEL"));
+    r.model = (envModel == "4" || envModel == "4.0" || envModel == "40") ? 1u : 0u;
+  }
+  r.losslessPath =
+      config.lsfgLosslessDllGiven ? config.lsfgLosslessDll : wideFromEnv("VFG_LSFG_LOSSLESS_DLL");
+  if (r.losslessPath.empty()) {
+    const std::wstring dir = dirName(r.dllPath);
+    r.losslessPath = dir.empty() ? L"Lossless.dll" : dir + L"\\Lossless.dll";
+  }
+  r.vkd3dPath = config.lsfgVkd3dGiven ? config.lsfgVkd3d : wideFromEnv("VFG_LSFG_VKD3D");
+  if (r.vkd3dPath.empty()) {
+    // Search order on a cache miss: proxy_dir (Lossless folder), then the plugin directory.
+    const std::wstring besideProxy = config.proxyDir + L"\\libvkd3d-shader-1.dll";
+    const std::wstring besidePlugin = moduleDir() + L"\\libvkd3d-shader-1.dll";
+    r.vkd3dPath = fileExists(besideProxy) ? besideProxy : besidePlugin;
+  }
+  r.cacheRoot = config.lsfgCacheDirGiven ? config.lsfgCacheDir : wideFromEnv("VFG_LSFG_CACHE_DIR");
+  if (r.cacheRoot.empty()) r.cacheRoot = defaultLsfg4CacheRoot();
   r.pipe.exportBuffers = config.vsVulkan;
   const float flow = config.lsfgFlowGiven ? config.lsfgFlow : envFloat("VFG_LSFG_FLOW", 1.0f);
   // lsfg-vk validates flow_scale into 0.25..1.0; the script parameter is range-checked already,
@@ -147,7 +195,9 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
   _snprintf_s(key, sizeof(key), _TRUNCATE, "flow=%.4f;perf=%d;fp16=%d;cs=%u;tf=%u;gpu=%d;",
               r.pipe.flow, int(r.pipe.performance), int(r.pipe.halfPrecision), r.pipe.colorSpace,
               r.pipe.transferFunction, int(config.vsVulkan));
-  r.key = wideToUtf8(r.dllPath) + "|" + key;
+  r.key = "model=" + std::to_string(r.model) + "|" + wideToUtf8(r.dllPath) + "|" +
+          wideToUtf8(r.losslessPath) + "|" + wideToUtf8(r.vkd3dPath) + "|" +
+          wideToUtf8(r.cacheRoot) + "|" + key;
   return r;
 }
 
@@ -236,15 +286,64 @@ void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, 
   }
 }
 
+// Dispatches to whichever shader generation the session was built for: the 3.1 pipeline reading
+// lsfg-vk.dll's SPIR-V resources, or the 4.0 pipeline reading Lossless.dll's translated DXBC set.
+struct HostPipeline {
+  bool is4 = false;
+  Pipeline p31;
+  std::unique_ptr<Lsfg4Pipeline> p40;
+
+  uint8_t* uploadCur() { return is4 ? p40->uploadCur() : p31.uploadCur(); }
+  uint8_t* uploadPrev() { return is4 ? p40->uploadPrev() : p31.uploadPrev(); }
+  const uint8_t* readback(int slot) const { return is4 ? p40->readback(slot) : p31.readback(slot); }
+  VkDeviceSize frameBytes() const { return is4 ? p40->frameBytes() : p31.frameBytes(); }
+  int slotCount() const { return is4 ? p40->slotCount() : p31.slotCount(); }
+  bool runPrePass(uint32_t iteration, std::string& error) {
+    return is4 ? p40->runPrePass(iteration, error) : p31.runPrePass(iteration, error);
+  }
+  bool submitPrePass(uint32_t iteration, std::string& error) {
+    return is4 ? p40->submitPrePass(iteration, error) : p31.submitPrePass(iteration, error);
+  }
+  bool runMain(uint32_t iteration, float timestamp, int slot, std::string& error) {
+    return is4 ? p40->runMain(iteration, timestamp, slot, error)
+               : p31.runMain(iteration, timestamp, slot, error);
+  }
+  bool waitSlot(int slot, std::string& error) {
+    return is4 ? p40->waitSlot(slot, error) : p31.waitSlot(slot, error);
+  }
+  void waitIdle() {
+    if (is4) {
+      if (p40) p40->waitIdle();
+    } else {
+      p31.waitIdle();
+    }
+  }
+  bool exportBufferHandles(uint64_t& upload, uint64_t& readback, std::string& error) {
+    if (is4) {
+      error = "GPU-resident export is not available for lsfg_model=4.0";
+      return false;
+    }
+    return p31.exportBufferHandles(upload, readback, error);
+  }
+  void shutdown() {
+    if (is4) {
+      if (p40) p40->shutdown();
+    } else {
+      p31.shutdown();
+    }
+  }
+};
+
 }  // namespace
 
 struct LsfgSession::Impl : fg::HostSession {
   VkDeviceCtx ctx;
-  Pipeline pipeline;
+  HostPipeline pipeline;
   bool ready = false;
   uint32_t width = 0;
   uint32_t height = 0;
   ResolvedOptions options;
+  Lsfg4ShaderLoadInfo shaderInfo;
   uint64_t streamCounter = 0;
   uint32_t iteration = 0;  // pre-pass counter: source layer index of the next pair
   std::mutex lock;
@@ -276,11 +375,26 @@ struct LsfgSession::Impl : fg::HostSession {
     // two groups have no history yet, which leaves the first generated frame visibly noisier
     // (especially in performance mode). Prime them with the same pair's flows first: two extra
     // pre-passes, paid once per session.
-    if (iteration == 0) {
+    if (iteration == 0 && !pipeline.is4) {
       if (!pipeline.runPrePass(2, pipeError) || !pipeline.runPrePass(1, pipeError)) {
         error = "LSFG pre-pass (priming) failed: " + pipeError;
         return false;
       }
+    }
+    if (iteration == 0 && pipeline.is4) {
+      // LSFG 4.0 synthesises between frameCopies[1 - parity] (the previous real frame) and
+      // frameCopies[parity] (the current one), so the previous frame must already be in history.
+      // Run one extra pre-pass at parity 0 with `prev` as its current frame (what MAKO's host does
+      // with scheduleFrameHistory() on the first real frame); the pair's own pre-pass then runs at
+      // parity 1 with `cur` as current and `prev` as the previous copy.
+      packFrame(*req.prev, *req.format, width, height, pipeline.uploadCur());
+      packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
+      std::string primeError;
+      if (!pipeline.runPrePass(0, primeError)) {
+        error = "LSFG 4.0 pre-pass (priming) failed: " + primeError;
+        return false;
+      }
+      iteration = 1;
     }
     // The pair's own pre-pass is submitted without waiting: the main pass submitted after it on
     // the same queue is ordered after it, so the host never blocks here.
@@ -356,28 +470,72 @@ struct LsfgSession::Impl : fg::HostSession {
     // The DLL is both the package marker and the shader container; lsfg_dll=, then VFG_LSFG_DLL,
     // then <proxyDir>\lsfg-vk.dll.
     options = resolveOptions(config);
-    if (!fileExists(options.dllPath)) {
+    const bool model4 = options.model == 1;
+    if (model4) {
+      // LSFG 4.0 restrictions of this first integration: CPU path only, SDR sRGB model, no
+      // performance/fp16 shader variants.
+      if (gpuMode) {
+        error = "lsfg_model=4.0 does not support the GPU-resident path (Resident=1/2) yet";
+        return false;
+      }
+      if (options.pipe.performance || options.pipe.halfPrecision) {
+        error = "lsfg_model=4.0 does not provide lsfg_perf / lsfg_fp16 shader variants; leave them off";
+        return false;
+      }
+      if (options.pipe.colorSpace != 0 || options.pipe.transferFunction != 0) {
+        error = "lsfg_model=4.0 currently supports only srgb/srgb colour (lsfg_color_space=srgb, "
+                "lsfg_transfer=srgb)";
+        return false;
+      }
+    } else if (!fileExists(options.dllPath)) {
       error = "lsfg-vk.dll not found at " + wideToUtf8(options.dllPath) +
               " (point proxy_dir or lsfg_dll at the Lossless Scaling folder, or set VFG_LSFG_DLL)";
       return false;
     }
 
     const double t0 = nowMs();
-    if (!ctx.init(config.adapterIndex, config.adapterAuto, options.pipe.halfPrecision,
-                  gpuMode ? uuid : nullptr, gpuMode, error))
+    const bool halfPrecision = model4 ? false : options.pipe.halfPrecision;
+    if (!ctx.init(config.adapterIndex, config.adapterAuto, halfPrecision, gpuMode ? uuid : nullptr,
+                  gpuMode, /*formatlessStorage=*/model4, error))
       return false;
-    if (!pipeline.init(&ctx, options.dllPath, width, height, options.pipe, error)) {
+    if (model4) {
+      Lsfg4ShaderSet shaders;
+      if (!loadLsfg4Shaders(options.losslessPath, options.vkd3dPath, options.cacheRoot, shaders,
+                            shaderInfo, error)) {
+        ctx.destroy();
+        return false;
+      }
+      pipeline.is4 = true;
+      pipeline.p40.reset(new Lsfg4Pipeline());
+      Lsfg4Options o4;
+      o4.flow = options.pipe.flow;
+      o4.hdr = false;  // the CPU RGBA8 path always runs the SDR model
+      if (!pipeline.p40->init(&ctx, shaders, width, height, o4, error)) {
+        ctx.destroy();
+        return false;
+      }
+    } else if (!pipeline.p31.init(&ctx, options.dllPath, width, height, options.pipe, error)) {
       ctx.destroy();
       return false;
     }
     ready = true;
     if (config.log) {
-      FGLOG_I("vlsfg",
-              "session: gpu=%s size=%ux%u flow=%.2f perf=%d fp16=%d color=%u transfer=%u "
-              "shaders=26 resident=%d init_ms=%.1f",
-              ctx.props.deviceName, width, height, options.pipe.flow, int(options.pipe.performance),
-              int(options.pipe.halfPrecision), options.pipe.colorSpace,
-              options.pipe.transferFunction, int(gpuMode), nowMs() - t0);
+      if (model4) {
+        FGLOG_I("vlsfg",
+                "session: model=4.0 gpu=%s size=%ux%u flow=%.2f color=%u transfer=%u passes=%u "
+                "shaders=32 cache_hit=%d translated=%d cached=%d cache=%s init_ms=%.1f",
+                ctx.props.deviceName, width, height, options.pipe.flow, options.pipe.colorSpace,
+                options.pipe.transferFunction, pipeline.p40->passCount(), int(shaderInfo.fromCache),
+                int(shaderInfo.translated), int(shaderInfo.cached),
+                wideToUtf8(options.cacheRoot).c_str(), nowMs() - t0);
+      } else {
+        FGLOG_I("vlsfg",
+                "session: model=3.1 gpu=%s size=%ux%u flow=%.2f perf=%d fp16=%d color=%u transfer=%u "
+                "shaders=26 resident=%d init_ms=%.1f",
+                ctx.props.deviceName, width, height, options.pipe.flow, int(options.pipe.performance),
+                int(options.pipe.halfPrecision), options.pipe.colorSpace,
+                options.pipe.transferFunction, int(gpuMode), nowMs() - t0);
+      }
     }
     return true;
   }
@@ -555,7 +713,7 @@ bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t p
   if (needPair) {
     const double p0 = nowMs();
     std::string pipeError;
-    if (s.iteration == 0) {
+    if (s.iteration == 0 && !s.pipeline.is4) {
       if (!s.pipeline.runPrePass(2, pipeError) || !s.pipeline.runPrePass(1, pipeError)) {
         s.pairValid = false;
         error = "LSFG pre-pass (priming) failed: " + pipeError;

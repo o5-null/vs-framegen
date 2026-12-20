@@ -28,6 +28,10 @@ namespace lsfg {
 // synthetic id (the dll's resource entries with the high bit set are names, not numeric ids).
 constexpr uint32_t kResourceMipmaps = 2147488584u;
 
+// Returns the raw bytes of resource (type, id) from the PE resource table of `dllPath`.
+bool loadPeResource(const std::wstring& dllPath, uint32_t type, uint32_t id,
+                    std::vector<uint8_t>& data, std::string& error);
+
 // Returns the SPIR-V words of resource `id` from the RT_RCDATA section of `dllPath`.
 bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<uint32_t>& spirv,
                         std::string& error);
@@ -44,14 +48,18 @@ struct VkDeviceCtx {
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t family = 0;
   bool exportable = false;
+  // LSFG 4.0 writes storage images without a format qualifier (shaderStorageImageWriteWithoutFormat).
+  bool formatlessStorage = false;
   PFN_vkGetMemoryWin32HandleKHR getMemoryWin32Handle = nullptr;
 
   // halfPrecision enables Vulkan 1.2 shaderFloat16 (the lsfg_fp16 half-precision shader set); the
   // device is rejected with a clear error when it is requested but unsupported.
+  // formatlessStorage requires shaderStorageImageWriteWithoutFormat (the LSFG 4.0 shader set); it
+  // is enabled whenever the device offers it so both engines can share the context creation.
   // matchUuid, when non-null, is the 16-byte deviceUUID of the VapourSynth core's Vulkan device: the
   // physical device is chosen by it and the Win32 external-memory extension is enabled.
   bool init(int adapterIndex, bool adapterAuto, bool halfPrecision, const uint8_t* matchUuid,
-            bool exportMemory, std::string& error);
+            bool exportMemory, bool formatlessStorage, std::string& error);
   void destroy();
 
   uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags want) const;

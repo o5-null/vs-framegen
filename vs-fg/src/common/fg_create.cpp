@@ -553,7 +553,9 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
   };
   const bool any = hasInt("lsfg_perf") || hasInt("lsfg_fp16") || hasFloat("lsfg_flow") ||
                    hasData("lsfg_color_space") || hasData("lsfg_transfer") ||
-                   hasData("lsfg_dll");
+                   hasData("lsfg_dll") || hasData("lsfg_model") || hasFloat("lsfg_model") ||
+                   hasData("lsfg_lossless_dll") || hasData("lsfg_vkd3d") ||
+                   hasData("lsfg_cache_dir");
   if (!any) return true;
   if (engine != Engine::Lsfg) {
     error = std::string("lsfg_* options only apply to vlsfg (LSFG); this plugin is ") +
@@ -634,6 +636,56 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
   if (err == 0 && dll && *dll) {
     config.lsfgDll = wideFromUtf8(dll);
     config.lsfgDllGiven = !config.lsfgDll.empty();
+  }
+  // LSFG 4.0: lsfg_model accepts "3.1"/"4.0" (strings) or the numbers 3.1/4.0 (scripts often
+  // pass floats). 3.1 is the default engine; 4.0 reads Lossless.dll's DXBC shaders.
+  err = 0;
+  const char* modelText = vsapi->mapGetData(in, "lsfg_model", 0, &err);
+  if (err == 0 && modelText && *modelText) {
+    const std::string text = lowerText(modelText);
+    if (text == "3.1" || text == "31") {
+      config.lsfgModel = 0;
+      config.lsfgModelGiven = true;
+    } else if (text == "4.0" || text == "40") {
+      config.lsfgModel = 1;
+      config.lsfgModelGiven = true;
+    } else {
+      error = std::string("lsfg_model must be \"3.1\" or \"4.0\", got \"") + modelText + "\"";
+      return false;
+    }
+  } else {
+    err = 0;
+    const double modelNumber = vsapi->mapGetFloat(in, "lsfg_model", 0, &err);
+    if (err == 0) {
+      if (std::fabs(modelNumber - 3.1) < 1e-6) {
+        config.lsfgModel = 0;
+        config.lsfgModelGiven = true;
+      } else if (std::fabs(modelNumber - 4.0) < 1e-6) {
+        config.lsfgModel = 1;
+        config.lsfgModelGiven = true;
+      } else {
+        error = "lsfg_model must be 3.1 or 4.0, got " + std::to_string(modelNumber);
+        return false;
+      }
+    }
+  }
+  err = 0;
+  const char* lossless = vsapi->mapGetData(in, "lsfg_lossless_dll", 0, &err);
+  if (err == 0 && lossless && *lossless) {
+    config.lsfgLosslessDll = wideFromUtf8(lossless);
+    config.lsfgLosslessDllGiven = !config.lsfgLosslessDll.empty();
+  }
+  err = 0;
+  const char* vkd3d = vsapi->mapGetData(in, "lsfg_vkd3d", 0, &err);
+  if (err == 0 && vkd3d && *vkd3d) {
+    config.lsfgVkd3d = wideFromUtf8(vkd3d);
+    config.lsfgVkd3dGiven = !config.lsfgVkd3d.empty();
+  }
+  err = 0;
+  const char* cacheDir = vsapi->mapGetData(in, "lsfg_cache_dir", 0, &err);
+  if (err == 0 && cacheDir && *cacheDir) {
+    config.lsfgCacheDir = wideFromUtf8(cacheDir);
+    config.lsfgCacheDirGiven = !config.lsfgCacheDir.empty();
   }
   return true;
 }

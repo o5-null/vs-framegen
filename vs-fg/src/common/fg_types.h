@@ -279,6 +279,20 @@ struct Config {
   bool lsfgTransferGiven = false;
   std::wstring lsfgDll;
   bool lsfgDllGiven = false;
+  // LSFG 4.0 selection and shader source (see engines/lsfg/lsfg4_shaders.*):
+  //   lsfgModel       -> 0 = LSFG 3.1 (lsfg-vk.dll SPIR-V, default), 1 = LSFG 4.0 (Lossless.dll
+  //                      DXBC resources 401..432 translated to SPIR-V)
+  //   lsfgLosslessDll -> Lossless.dll path (default: <lsfg_dll directory>\Lossless.dll)
+  //   lsfgVkd3d       -> libvkd3d-shader-1.dll (only needed while the SPIR-V cache is empty)
+  //   lsfgCacheDir    -> persistent SPIR-V cache root (default %LOCALAPPDATA%\vs-framegen\lsfg4-cache)
+  uint32_t lsfgModel = 0;
+  bool lsfgModelGiven = false;
+  std::wstring lsfgLosslessDll;
+  bool lsfgLosslessDllGiven = false;
+  std::wstring lsfgVkd3d;
+  bool lsfgVkd3dGiven = false;
+  std::wstring lsfgCacheDir;
+  bool lsfgCacheDirGiven = false;
   // GPU-resident path: the engine's colour and output textures are R10G10B10A2 instead of RGBA16F,
   // which is what the shared mid-buffers hold (4 bytes per pixel, 10 bits per channel). Set by
   // fg_create when the device path will run; the CPU path keeps the float default. A process runs

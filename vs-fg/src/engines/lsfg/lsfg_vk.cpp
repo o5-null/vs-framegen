@@ -29,13 +29,24 @@ bool rvaToOffset(const std::vector<PeSection>& secs, uint32_t rva, uint32_t& off
   return false;
 }
 
+std::string narrowPath(const std::wstring& wide) {
+  if (wide.empty()) return std::string();
+  const int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), int(wide.size()), nullptr, 0,
+                                    nullptr, nullptr);
+  if (n <= 0) return std::string();
+  std::string out(size_t(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), int(wide.size()), out.data(), n, nullptr, nullptr);
+  return out;
+}
+
 }  // namespace
 
-bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<uint32_t>& spirv,
-                        std::string& error) {
+bool loadPeResource(const std::wstring& dllPath, uint32_t type, uint32_t id,
+                    std::vector<uint8_t>& data, std::string& error) {
+  data.clear();
   std::ifstream file(dllPath, std::ios::binary | std::ios::ate);
   if (!file) {
-    error = "cannot open lsfg-vk.dll";
+    error = "cannot open " + narrowPath(dllPath);
     return false;
   }
   const std::streamoff len = file.tellg();
@@ -95,8 +106,8 @@ bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<ui
 
   bool found = false;
   uint32_t dataEntryOff = 0;
-  forEachEntry(0, [&](uint32_t type, uint32_t typeOffs) {
-    if (found || type != 10u || !(typeOffs & 0x80000000u)) return;
+  forEachEntry(0, [&](uint32_t entryType, uint32_t typeOffs) {
+    if (found || entryType != type || !(typeOffs & 0x80000000u)) return;
     const uint32_t dirOff = typeOffs & 0x7fffffffu;
     forEachEntry(dirOff, [&](uint32_t key, uint32_t keyOffs) {
       if (found || key != id || !(keyOffs & 0x80000000u)) return;
@@ -110,19 +121,31 @@ bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<ui
     });
   });
   if (!found || size_t(base + dataEntryOff) + 8 > d.size()) {
-    error = "resource " + std::to_string(id) + " not found in lsfg-vk.dll";
+    error = "resource " + std::to_string(id) + " not found";
     return false;
   }
   const uint32_t dataRva = rd32(d.data() + base + dataEntryOff);
   const uint32_t dataSize = rd32(d.data() + base + dataEntryOff + 4);
   uint32_t dataOff = 0;
   if (!rvaToOffset(secs, dataRva, dataOff) || size_t(dataOff) + dataSize > d.size() ||
-      dataSize < 4 || (dataSize & 3u) != 0) {
+      dataSize < 4) {
     error = "resource " + std::to_string(id) + " has invalid bounds";
     return false;
   }
-  spirv.resize(dataSize / 4);
-  std::memcpy(spirv.data(), d.data() + dataOff, dataSize);
+  data.assign(d.begin() + dataOff, d.begin() + dataOff + dataSize);
+  return true;
+}
+
+bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<uint32_t>& spirv,
+                        std::string& error) {
+  std::vector<uint8_t> bytes;
+  if (!loadPeResource(dllPath, 10u, id, bytes, error)) return false;
+  if ((bytes.size() & 3u) != 0) {
+    error = "resource " + std::to_string(id) + " is not 32-bit aligned";
+    return false;
+  }
+  spirv.resize(bytes.size() / 4);
+  std::memcpy(spirv.data(), bytes.data(), bytes.size());
   if (spirv.empty() || spirv[0] != 0x07230203u) {
     error = "resource " + std::to_string(id) + " is not SPIR-V";
     return false;
@@ -131,7 +154,8 @@ bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<ui
 }
 
 bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision,
-                       const uint8_t* matchUuid, bool exportMemory, std::string& error) {
+                       const uint8_t* matchUuid, bool exportMemory, bool requireFormatlessStorage,
+                       std::string& error) {
   VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   ai.pApplicationName = "vlsfg";
   // 1.2 is needed for VkPhysicalDeviceVulkan12Features::shaderFloat16 (the half-precision shader
@@ -245,6 +269,15 @@ bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision,
     destroy();
     return false;
   }
+  // LSFG 4.0 writes storage images without a SPIR-V format qualifier.
+  if (requireFormatlessStorage && !avail.shaderStorageImageWriteWithoutFormat) {
+    error = std::string("Vulkan device '") + props.deviceName +
+            "' lacks shaderStorageImageWriteWithoutFormat, required by lsfg_model=4.0";
+    destroy();
+    return false;
+  }
+  want.shaderStorageImageWriteWithoutFormat = avail.shaderStorageImageWriteWithoutFormat;
+  formatlessStorage = want.shaderStorageImageWriteWithoutFormat == VK_TRUE;
   VkPhysicalDeviceVulkan12Features want12{};
   want12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
   if (halfPrecision) {
@@ -313,6 +346,7 @@ bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision,
 void VkDeviceCtx::destroy() {
   getMemoryWin32Handle = nullptr;
   exportable = false;
+  formatlessStorage = false;
   if (device) {
     vkDestroyDevice(device, nullptr);
     device = VK_NULL_HANDLE;

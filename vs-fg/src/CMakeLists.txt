@@ -108,7 +108,8 @@ set(FG_VFG_GPU gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp engines/vfg
 # vlsfg's CPU and GPU builds share the session/Vulkan pipeline; the GPU build adds the shared
 # GPU-resident stage and its own stage/filter halves (plus the shared vsgpu conversion kernels).
 set(FG_VLSFG_CORE
-  engines/lsfg/lsfg_session.cpp engines/lsfg/lsfg_vk.cpp engines/lsfg/lsfg_pipeline.cpp)
+  engines/lsfg/lsfg_session.cpp engines/lsfg/lsfg_vk.cpp engines/lsfg/lsfg_pipeline.cpp
+  engines/lsfg/lsfg4_shaders.cpp engines/lsfg/lsfg4_pipeline.cpp)
 
 # ---------------------------------------------------------------- plugin helper
 # fg_plugin(<name> <profile> <vs_include> SOURCES ... [DEFS ...] [INCS ...] [LIBDIRS ...])
