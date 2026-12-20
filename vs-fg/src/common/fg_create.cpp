@@ -498,9 +498,10 @@ std::string lowerText(const char* text) {
 }
 
 // provider: which NGX provider vdlssg drives for its DLSS-G feature. "sm86" (default, the historical
-// dlssg_for_sm86 version.dll proxy) or "mfg" (MFG-Unlocker style provider, still a skeleton). An
-// absent argument falls back to VDLSSG_PROVIDER, then to the default Sm86. Naming it on another
-// engine is an error rather than a silent no-op.
+// dlssg_for_sm86 version.dll proxy) or "mfg" (MFG-Unlocker style direct provider: D3D12 only,
+// 2-6x on RTX 20/30, needs a signed nvngx_dlssg.dll under proxy_dir). An absent argument falls
+// back to VDLSSG_PROVIDER, then to the default Sm86. Naming it on another engine is an error
+// rather than a silent no-op.
 bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
                   std::string& error) {
   int err = 0;

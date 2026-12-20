@@ -35,6 +35,7 @@ VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 con
 | `scene_threshold` | 0.12 | 只在源没有 `_SceneChange*` 属性时用：两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离超阈值判切镜、整对 hold。判据不含亮度，闪光/曝光跳变不误判；有效梯度覆盖 <5% 的帧（黑场/渐隐）直接判非切镜 |
 | `duplicate_threshold` | 0.005 | 重复帧判定：32px 块内亮度最大差低于它即复制前一帧、跳过引擎（`_DLSSGFallback=4`）。luma 归一化 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
 | `proxy_dir` | `<DLL 目录>\<引擎包目录>` | 引擎包目录 |
+| `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（D3D12，2–6×），见 `docs\vdlssg-mfg-provider.md` |
 | `gpu` | 0 | 适配器序号 |
 | `camera` | 0 | DLSS 专有（相机类型），其它引擎忽略 |
 | `preset` | 无（沿用引擎包） | DLSS 专有（`a`/`c`），其它引擎传了会报错；见 `docs\vdlssg-plugin.md` |
