@@ -371,6 +371,54 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
   - 日志（`log=1`）：`[vfsr4] FSR 4.0.2 on vkd3d-proton over Vulkan, 1920x1080 RGBA16F`、`[vfsr4] frame 5 from 2/3 slot 1/1: 12.07 ms`。
 - 已复核：整帧都写满 —— 纯色 1920x1080 的 2 帧测试里 `out` 第 1079 行均值 0.3000，与第 0 行一致。此前「最底 3 行 FSR 不写」的结论是 sintel 自带黑边造成的误判。真正能看到的只是黑边区的极淡溢出：`Trim 90..92` 那对的中间帧在 963–1016 行有 mean≈0.004 的内容（正常黑边是 0），属 FSR 在低对比边缘的正常行为。探针里用竖条纹验证过 tiling 与 fence 语义正确（中点相位准，连续行无条带）。
 
+### 公共主机调度层：FSR4 CPU 路径接入 `HostScheduler`（2026-12-20）
+
+`vfsr4` 的 CPU `generate()`（`engines\fsr4\fsr4_session.cpp`）从内联的 stream/pair 状态机与同步
+`feed`+`readback` 改为复用 `common/cpu_schedule.h` 的 `fg::HostScheduler`。`Fsr4Session::Impl` 实现
+`fg::HostSession` 五个钩子；`generate()` 保留 multi 校验（只允许 `multi=2`，桥每对只生成一个中点）、
+`hookCur/hookCurMv/hookPrevMv/hookFormat/hookStreamId/hookPairIndex` 挂载与 `hookRepeat` 计算
+（已有 `stage==2 && sequence==streamId && lastPair==pairIndex` → 同一对的重复调用），然后以
+`HostRequest{mfCount=1, mfIndex=1}` 调 `scheduler.run()`：
+
+- `hostPreparePair`：等价旧 generate 的 prev 段——`repeat`/`consecutive`（`stage==2 && sequence==streamId
+  && lastPair+1==pairIndex`）都跳过，否则 `stage=0` 并同步 `feed(prev, reset=1)`（桥在 signal 后仍要等
+  `writeValue`，旧路径也是同步 `waitShared`）后 `stage=1`；清空两槽 pending。
+- `hostSubmit(mfIndex, slot)`：`repeat` 时只标 `slotPending/slotRepeat` 不喂桥（`out` 还在、由本次
+  `readback` 复用）；否则 `feedAsync(cur, reset=0)`——上传颜色/运动矢量、`gpu.submit(writeValue)`、
+  camera 近似、`bridge.frame(wait=writeValue, signal=writeValue+1)`，**不等**桥，记
+  `slotSignal[slot]=signalValue`、`slotPending=true`、`fenceValue=signalValue`。
+- `hostWait(slot)`：`repeat` 直接返回；否则 `gpu.waitShared(slotSignal[slot])`（等桥把 `out` 写完
+  timeline），成功后 `sequence=hookStreamId, lastPair=hookPairIndex, stage=2`，`slotPending=false`。
+- `hostUnpack(req, slot, result)`：`gpu.readback(*req.sink, *format)`（vk 队列提交拷贝到回读 buffer +
+  同步 fence 后解包到 sink）；`result.valid=true`、`evaluateMs=0`。
+- `hostDrain`：两槽里仍 pending 且非 repeat 的 `waitShared` 收口，清 pending/repeat，`stage=0`。
+- 生命周期：`shutdown()` 先 `scheduler.reset(*this)`（有预取先等再 drain）再 `gpu.shutdown()` 并销毁桥；
+  `newStream()` 只递增 `streamCounter`（不改旧语义，streamId 变化在下次 `generate` 的 non-consecutive 分支
+  里 `stage=0` 重喂 prev）。旧的 `feed` 保留给 `hostPreparePair` 的 prev 同步段；旧内联 generate 流程
+  已由钩子取代。`result` 口径：调度器覆盖 `uploadMs`=hostPreparePair 墙钟（含首次对之前的
+  `feed(prev)` 同步等待）、`evaluateMs`=eval0→wait1（`feedAsync` 提交+等桥）、`readbackMs`=wait1→unpack
+  结束、`gpuMs=evaluateMs`、`copyMs=0`、`wallMs` 全程；旧代码只在 `evaluateMs` 报单轮总耗时。`log=1`
+  时 `frame:` 行按调度器字段打印，`VFSR4_DEBUG=1` 另有 `feed breakdown`（prev）、`async submit`、
+  `wait bridge`、`readback` 分段行。
+- **收益与限制**：`vfsr4` 每个 pair 只有一个输出（`mfCount=1`），`HostScheduler` 的预取分支
+  （`mfIndex<req.mfCount`）永不触发，两个槽位不产生「下一对 in-between 的提交/回读与当前帧重叠」；
+  桥只有一张 `out` 纹理、一条共享 fence，`fsr4_vk.cpp` 的 `uploadAndSignal/download` 也是同步等
+  （本次未改 vk 层），所以接入后吞吐与旧同步路径相同（实测噪声内）。两槽环在 `multi>2` 引擎
+  （vvfg/vdlssg/vanr）上能重叠多相位输出，对 FSR4 只是统一了边界和生命周期；要真正重叠需改桥
+  （双 `out`/双 staging + 异步 fence），风险高，暂不做。
+
+验证（R74 `.venv` Core API 4.2、RTX 3080 Vulkan、`bin\fsr4\` 桥，`media\sintel_trailer_1080p.mp4`
+1080p `ffms2 → RGBS → Trim 90..95`，12 帧；临时脚本 `fsr4_hash.py`/`fsr4_cases.py`）：
+
+- 构建：`cmake --build obj\ninja-fsr4 --target vfsr4`（既有 Ninja 树只重编 `fsr4_session.cpp`）EXIT=0。
+- 正确性：`order` 12 帧逐帧三平面 md5 与改动前基线 DLL 全部一致；乱序 seek 序列
+  `[5,1,2,7,0,11,3,3,8,0,6]`（含同对重复、跳对、回溯）、新 `FrameGen` 两 stream 交替、`multi=3`
+  报错文本、YUV420P10 输入 8 帧均与基线一致。
+- 耗时：12 帧总墙钟（含初始化）基线 1.78/1.60 s，新版 1.62/1.69 s，无变化（同步桥未变）；
+  `VFSR4_DEBUG=1` 1080p 典型：prev `feed breakdown` pack 3–4 / copy in 1.3–2.0 / dispatch 0.6–1.9 /
+  wait 3.5–6.1 ms，cur `async submit` pack 3–4 / copy 2 / dispatch 0.7–1.3 ms，`wait bridge` 2.6–2.8 ms，
+  `readback` 4.6–4.8 ms；`frame:` n=3 `eval_ms≈10`、`rb_ms≈4.8`、`wall_ms≈15`。
+
 ## FlyHigh Engine
 
 `vflyhigh` 封装 [getflyhigh/flyhigh-engine](https://github.com/getflyhigh/flyhigh-engine)（Rust + wgpu，Vulkan/DX12 后端）：纯 CPU 路径，把 `RGBS` 或平面 YUV 打包成 RGBA8 经 C ABI 喂给 `flyhigh.dll`，`multi` 2–8 的任意相位由 `fh_session_mid(t)` 生成（同一对的多个 slot 共享一次 pair 阶段）。目前没有 GPU 驻留桥（不定义 `FG_RESIDENT`，`resident=` 会被核心拒绝）。
