@@ -57,8 +57,28 @@ R82 核（`C:\msys64\clang64\bin\python.exe`），`sintel_trailer_1080p.mp4` 第
 - 16 帧输出与 `provider=sm86` 逐帧数值完全一致（160×90 RGB24 采样：帧均值 67.27 → 70.91，
   相邻帧 MAD 0.78–0.97，仅最后一帧与前一帧相同）。
 
+## 6× 解锁（多帧生成上限）
+
+runtime 报告 Ampere 的 `DLSSG.MultiFrameCountMax` 只有 1（仅 2×），原因有两处：
+
+1. provider 设备门（`ampere_backend.cpp FindDeviceGatePlan` 的 modern 形态）：
+   `test dl,dl; jz count==1; mov esi,5`（provider 310.9.16 文件偏移 0x61ab2），
+   非 Ada 设备走 count==1 分支。`mfg/ampere_device_gate.cpp` 把 `0f 84` 改写为
+   `eb 04`（jmp +4 跳过旧位移），保留 count≤5 的受检路径；
+2. 能力引导（`PublishStartupCapabilities`）：在 runtime 返回的 capability 参数对象上
+   `Set("DLSSG.MultiFrameCountMax", 5)` 与 `Set("FrameGeneration.Available", 1)`，
+   再 `Get` 回读。
+
+门补丁失败（provider 版本模式不匹配）时只记日志并保持原生上限，不影响 2×。
+
+验证（R82 核，`sintel_trailer_1080p.mp4` 第 90 帧起 3 帧，`multi=6`、`provider=mfg`）：
+日志出现 `device count gate: extended to generated count 5`、`activated ... multiFrameCountMax=5`，
+36 帧全流程无错（每对源帧 5 个生成帧 slot=1..5/5）；相邻帧 MAD 0.14–0.48（2× 时为 0.78–0.90，
+步长为 1/6 与 1/2 之比），最后输出帧与前一帧相同（与 2× 的收尾约定一致）。
+
 ## 限制
 
 - 仅 D3D12 通道（Vulkan 通道未实现）；
 - 一个 provider 一个 feature；DLSS 超分仍走 Sm86，mfg 会话拒绝 SR；
-- provider / runtime DLL 进程内常驻。
+- provider / runtime DLL 进程内常驻；
+- 6× 仅在 provider 310.9.16 上实测；其他版本若缺少 modern 门模式则回退原生上限。

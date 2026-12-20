@@ -26,6 +26,7 @@
 
 #include "engines/ngx/ngx_provider.h"
 #include "engines/ngx/ngx_provider_mfg.h"
+#include "engines/ngx/mfg/ampere_device_gate.h"
 #include "engines/ngx/mfg/ampere_gpu.h"
 #include "engines/ngx/mfg/ampere_provider_arch.h"
 #include "engines/ngx/mfg/host_ngx_parameter.h"
@@ -486,6 +487,14 @@ class MfgProvider final : public NgxProvider {
               ampere_provider_arch::OutcomeName(declared) + ")";
       return false;
     }
+    // The provider's DLSS-G count gate rejects generated counts above 1 on non-Ada devices.
+    // Extending it to the bounded 5-frame path is what makes 3x..6x possible on Ampere; a
+    // provider without the known gate still runs, just limited to the native capability.
+    countLimitExtended_ = ampere_device_gate::ExtendProviderCountLimit(module_);
+    if (logEnabled_) {
+      logMfg("device count gate: %s",
+             countLimitExtended_ ? "extended to generated count 5" : "not found; keeping native max");
+    }
     if (!ampere_gpu::PatchProvider(module_, selected_.path.c_str())) {
       error = "vdlssg: provider mfg: SM86 program preparation failed for " + narrow(selected_.path) +
               " (" + describeAmpereFailure() + ")";
@@ -592,6 +601,14 @@ class MfgProvider final : public NgxProvider {
         return false;
       }
     }
+    // Capability bootstrap (MFG-Unlocker PublishStartupCapabilities): the runtime reports the
+    // Ampere device maximum (1) even though the patched provider accepts up to 5 generated
+    // frames. Publish the extended maximum on the same parameter object the host reads back.
+    if (countLimitExtended_) {
+      constexpr uint32_t kExtendedMaxGenerated = 5;  // 6x: 5 generated frames per real frame
+      cap->Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, kExtendedMaxGenerated);
+      cap->Set(NVSDK_NGX_Parameter_FrameGeneration_Available, 1u);
+    }
     int maxInterp = 1;
     if (!NVSDK_NGX_FAILED(cap->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &maxInterp)) &&
         maxInterp > 0) {
@@ -599,6 +616,10 @@ class MfgProvider final : public NgxProvider {
     } else {
       // Optional parameter: without it only the plain 2x midpoint is safe to ask for.
       multiFrameCountMax_ = 1;
+    }
+    if (countLimitExtended_ && multiFrameCountMax_ < 5) {
+      // The parameter object refused the bootstrap write; do not advertise what it does not hold.
+      logMfg("capability bootstrap did not stick (max=%u)", unsigned(multiFrameCountMax_));
     }
     active_ = true;
     if (logEnabled_) {
@@ -842,6 +863,7 @@ class MfgProvider final : public NgxProvider {
   ID3D12Device* device_ = nullptr;
   NgxDlssgFeature feature_{};
   uint32_t multiFrameCountMax_ = 1;
+  bool countLimitExtended_ = false;
   bool logEnabled_ = false;
   bool initialized_ = false;
   bool active_ = false;

@@ -75,7 +75,7 @@ set(FG_CORE
 set(FG_NGX_PROVIDERS
   engines/ngx/ngx_provider.cpp engines/ngx/ngx_provider_sm86.cpp
   engines/ngx/ngx_provider_mfg.cpp engines/ngx/ngx_provider_mfg_scan.cpp
-  engines/ngx/mfg/ampere_gpu.cpp engines/ngx/mfg/ampere_mask_transform.cpp
+  engines/ngx/mfg/ampere_device_gate.cpp engines/ngx/mfg/ampere_gpu.cpp engines/ngx/mfg/ampere_mask_transform.cpp
   engines/ngx/mfg/ampere_provider_arch.cpp engines/ngx/mfg/dlssg_provider_policy.cpp
   engines/ngx/mfg/third_party/minhook/src/hde/hde64.c)
 
