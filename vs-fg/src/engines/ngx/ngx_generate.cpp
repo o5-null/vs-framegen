@@ -97,18 +97,29 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   }
 
   // mfg provider's Vulkan channel: CPU planes only (RGBS or planar YUV; the runner converts YUV to
-  // and from float RGB on the host). The pair caches mirror those of the host scheduler (seed pass
-  // once per pair, follow-ups reuse the uploaded pair), so a seek or an out-of-order request
-  // re-seeds instead of trusting a stale VkImage.
+  // and from float RGB on the host). The runner owns which pair the textures hold (a discarded
+  // speculative submission can have moved them) and pipelines the next request; the filter's
+  // look-ahead hint is used only when it names the pair after this one.
   if (s.vkRunner) {
-    const bool nextPair = s.lastPairValid && pairIndex == s.lastPairIndex + 1;
-    const bool samePair = s.pairSeeded && pairIndex == s.seededPairIndex;
-    if (!s.vkRunner->generate(*s.provider, s.featureHandle, prev, cur, prevMv, curMv, format,
-                              s.mvWidth, s.mvHeight, s.camera, s.affinePrev, s.affineCur,
-                              multiFrameCount, multiFrameIndex, samePair, nextPair, out, result,
-                              s.frameId, error)) {
-      return false;
+    const PlaneView* hintCur = nullptr;
+    const PlaneView* hintMv = nullptr;
+    const float* hintAffine = nullptr;
+    if (s.nextHint.valid && s.nextHint.streamId == streamId &&
+        s.nextHint.pairIndex == pairIndex + 1) {
+      hintCur = &s.nextHint.cur;
+      hintMv = s.nextHint.hasMv ? &s.nextHint.mv : nullptr;
+      if (s.camera >= 2 && hintMv) {
+        for (int i = 0; i < 6; ++i) s.hintAffineCur[i] = 0.0f;
+        fitGlobalAffineLocal(*hintMv, s.mvWidth, s.mvHeight, s.hintAffineCur);
+        hintAffine = s.hintAffineCur;
+      }
     }
+    const bool ok = s.vkRunner->generate(
+        *s.provider, s.featureHandle, prev, cur, prevMv, curMv, format, s.mvWidth, s.mvHeight,
+        s.camera, s.affinePrev, s.affineCur, multiFrameCount, multiFrameIndex, streamId,
+        pairIndex, hintCur, hintMv, hintAffine, out, result, s.frameId, error);
+    s.nextHint.valid = false;
+    if (!ok) return false;
     s.lastPairIndex = pairIndex;
     s.lastPairValid = true;
     s.seededPairIndex = pairIndex;

@@ -216,6 +216,13 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     if (slot != 0 && srcA + 1 < data->numFrames) {
       vsapi->requestFrameFilter(srcA + 1, data->node, frameCtx);
     }
+#if defined(FG_SESSION_LOOKAHEAD)
+    // 流水线化提示：本对最后一帧 in-between 需要下一对的 cur（srcA+2）及其光流，提前请求。
+    if (slot != 0 && slot == mult - 1 && srcA + 2 < data->numFrames) {
+      vsapi->requestFrameFilter(srcA + 2, data->node, frameCtx);
+      if (data->mvNode) vsapi->requestFrameFilter(srcA + 2, data->mvNode, frameCtx);
+    }
+#endif
     // ANR hands the engine one pair further along than the pair this output frame sits in, because
     // the provider answers with the interpolation of whatever pair its history already held. That
     // needs one more source frame past the pair.
@@ -585,12 +592,43 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   GenerateResult result{};
   std::string error;
   const auto tGen0 = std::chrono::steady_clock::now();
+#if defined(FG_SESSION_LOOKAHEAD)
+  // 流水线化提示：把下一对的 cur（srcA+2）与其光流交给会话，供 mfg Vulkan 通道在本次 generate()
+  // 内投机提交下一对；会话只在本对最后一帧 in-between 时使用，generate() 返回后立即释放。
+  const VSFrame* hintCur = nullptr;
+  const VSFrame* hintMv = nullptr;
+  if (uint32_t(slot) == uint32_t(mult - 1) && srcA + 2 < data->numFrames) {
+    hintCur = vsapi->getFrameFilter(srcA + 2, data->node, frameCtx);
+    if (hintCur && data->mvNode) hintMv = vsapi->getFrameFilter(srcA + 2, data->mvNode, frameCtx);
+    PlaneView hintCurView{};
+    PlaneView hintMvView{};
+    if (hintCur) {
+      // 彩色帧三个平面都要填（buildPlaneView 只填光流场的两个平面）。
+      for (int plane = 0; plane < 3; ++plane) {
+        hintCurView.data[plane] = vsapi->getReadPtr(hintCur, plane);
+        hintCurView.stride[plane] = vsapi->getStride(hintCur, plane);
+      }
+    }
+    if (hintMv) buildPlaneView(vsapi, hintMv, hintMvView);
+    if (hintCur) {
+      data->session->setNextPairHint(data->streamId, srcA + 1, &hintCurView,
+                                     hintMv ? &hintMvView : nullptr);
+    }
+  }
+#endif
   // The trace span covers generate() alone; the split inside it comes from GenerateResult below,
   // which the engine fills from its own probes.
   const unsigned long long qpGen0 = vtrace::enabled() ? vtrace::nowQpc() : 0;
-  if (!data->session->generate(prev, cur, pair.mvA ? &prevMv : nullptr,
-                               pair.mvA ? &curMv : nullptr, data->streamId, srcA,
-                               uint32_t(mult - 1), uint32_t(slot), format, sink, result, error)) {
+  const bool genOk = data->session->generate(prev, cur, pair.mvA ? &prevMv : nullptr,
+                                             pair.mvA ? &curMv : nullptr, data->streamId, srcA,
+                                             uint32_t(mult - 1), uint32_t(slot), format, sink,
+                                             result, error);
+#if defined(FG_SESSION_LOOKAHEAD)
+  data->session->setNextPairHint(0, -1, nullptr, nullptr);
+  if (hintMv) vsapi->freeFrame(hintMv);
+  if (hintCur) vsapi->freeFrame(hintCur);
+#endif
+  if (!genOk) {
     vsapi->freeFrame(out);
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());

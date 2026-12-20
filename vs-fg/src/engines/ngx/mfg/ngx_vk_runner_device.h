@@ -247,17 +247,21 @@ inline bool NgxVkRunner::createDeviceResources(std::string& error) {
   // HOST_CACHED the driver may place them in uncached/BAR memory, where the
   // per-frame pack/unpack takes tens of milliseconds instead of a few.
   const VkMemoryPropertyFlags cachedHost = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  if (!createBufferResource(disableRead_, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error)) return false;
-  if (!createBufferResource(colorUp_, VkDeviceSize(width_) * height_ * 8,
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
-  if (!createBufferResource(motionUp_, VkDeviceSize(motionWidth_) * motionHeight_ * 4,
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
-  if (!createBufferResource(readBuf_, VkDeviceSize(width_) * height_ * 8,
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error, cachedHost)) return false;
-  if (!mapPersistent(disableRead_, 4, disableReadPtr_, error)) return false;
-  if (!mapPersistent(colorUp_, VkDeviceSize(width_) * height_ * 8, colorUpPtr_, error)) return false;
-  if (!mapPersistent(motionUp_, VkDeviceSize(motionWidth_) * motionHeight_ * 4, motionUpPtr_, error)) return false;
-  if (!mapPersistent(readBuf_, VkDeviceSize(width_) * height_ * 8, readPtr_, error)) return false;
+  // Two result buffers (kBufs): one holds the result being unpacked on the host while the GPU
+  // may still be filling the other from a speculative submission.
+  for (int i = 0; i < kBufs; ++i) {
+    if (!createBufferResource(disableRead_[i], 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error)) return false;
+    if (!createBufferResource(colorUp_[i], VkDeviceSize(width_) * height_ * 8,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
+    if (!createBufferResource(motionUp_[i], VkDeviceSize(motionWidth_) * motionHeight_ * 4,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
+    if (!createBufferResource(readBuf_[i], VkDeviceSize(width_) * height_ * 8,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error, cachedHost)) return false;
+    if (!mapPersistent(disableRead_[i], 4, disableReadPtr_[i], error)) return false;
+    if (!mapPersistent(colorUp_[i], VkDeviceSize(width_) * height_ * 8, colorUpPtr_[i], error)) return false;
+    if (!mapPersistent(motionUp_[i], VkDeviceSize(motionWidth_) * motionHeight_ * 4, motionUpPtr_[i], error)) return false;
+    if (!mapPersistent(readBuf_[i], VkDeviceSize(width_) * height_ * 8, readPtr_[i], error)) return false;
+  }
 
   // One-time initialisation: layouts -> GENERAL, depth = 0.5, motion = 0, disable = 0.
   BufferRes depthUp;
@@ -411,9 +415,17 @@ inline void NgxVkRunner::destroyBufferResource(BufferRes& res) {
 
 inline void NgxVkRunner::destroy() {
   if (device_ && api_.deviceWaitIdle) api_.deviceWaitIdle(device_);
-  BufferRes* buffers[] = {&disable_, &disableRead_, &colorUp_, &motionUp_, &readBuf_};
-  for (BufferRes* b : buffers) destroyBufferResource(*b);
-  colorUpPtr_ = motionUpPtr_ = readPtr_ = disableReadPtr_ = nullptr;
+  destroyBufferResource(disable_);
+  for (int i = 0; i < kBufs; ++i) {
+    destroyBufferResource(disableRead_[i]);
+    destroyBufferResource(colorUp_[i]);
+    destroyBufferResource(motionUp_[i]);
+    destroyBufferResource(readBuf_[i]);
+    colorUpPtr_[i] = motionUpPtr_[i] = readPtr_[i] = disableReadPtr_[i] = nullptr;
+  }
+  pending_ = Pending{};
+  inFlight_ = false;
+  texValid_ = false;
   destroyImageResource(color_);
   destroyImageResource(out_);
   destroyImageResource(depth_);

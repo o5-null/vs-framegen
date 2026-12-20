@@ -189,6 +189,20 @@ struct NgxSession::Impl : fg::HostSession {
   // scheduler.run() returns.
   const PlaneView* hookPrevMv = nullptr;
   const PlaneView* hookCurMv = nullptr;
+  // Look-ahead hint for the pipelined mfg Vulkan channel: the source frame that is the current
+  // frame of pair `pairIndex` (the pair after the request's pair) and its motion field, set by the
+  // filter before generate(). Labelled with stream and pair so a call interleaved from another
+  // frame thread never uses the wrong frame; consumed (cleared) by the matching generate().
+  struct NextHint {
+    bool valid = false;
+    uint64_t streamId = 0;
+    int64_t pairIndex = -1;
+    bool hasMv = false;
+    PlaneView cur{};
+    PlaneView mv{};
+  } nextHint;
+  // Camera affine of the look-ahead frame (fitted from nextHint.mv when camera >= 2).
+  float hintAffineCur[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   // Pair the scheduler hooks are preparing (set by hostPreparePair from the pair caches before the
   // hooks clear them) and the request fields hostSubmit needs.
   bool hookNextPair = false;

@@ -110,9 +110,20 @@ provider 的 `NVSDK_NGX_VULKAN_*` 导出生成帧。`provider=mfg` 时默认走 
   `ALL_COMMANDS | VK_PIPELINE_STAGE_HOST_BIT`；上传/读回都加对应 stage 与 host barrier。
 - 会话层（`ngx_session.cpp` / `ngx_session_impl.h` / `ngx_generate.cpp`）：当 provider 激活的通道是
   Vulkan 时 `s.gpu`（D3D12）为空，`s.vkRunner` 持有 runner；`generate()` 把 `PlaneView`（RGBS 或
-  平面 YUV）交给 `vkRunner->generate`，按 pairIndex 复用同对上传（seed 一次，后续 slot 只
-  evaluate），seek/乱序时重新 seed；slot 语义与 D3D12 相同（`multiFrameCount`/`multiFrameIndex`，
+  平面 YUV）交给 `vkRunner->generate`；slot 语义与 D3D12 相同（`multiFrameCount`/`multiFrameIndex`，
   多帧上限穿过 `capabilities()`）。
+- 流水线化（`ngx_vk_runner.h`）：runner 自己记录纹理持有哪些帧（`texValid_`/`texStreamId_`/`texPairIndex_`），
+  会话层不再传 `samePair`/`nextPair`。新的一对走同步路径：prev/cur 打进双缓冲 staging（`kBufs=2`），
+  同一次提交里做 reset pass（prev 建模历史）和 pair pass（cur，首槽或同对首槽）；相邻对只打 cur
+  （纹理里上一对的 cur 就是本对的 prev）。每次同步提交后，runner 立刻把 `pairIndex+1` 的第一槽
+  **推测提交**（同对后续槽的推测不需要额外帧；下一对第一槽需要 look-ahead——`profiles.h` 的
+  `FG_SESSION_LOOKAHEAD=1` 让 `fg_filter.cpp` 在 `slot=mult-1` 时多取 `srcA+2` 与光流、`camera≥2`
+  时拟合 affine，交给 `NgxSession::setNextPairHint`，下一次 `generate()` 消费后即清）。命中推测（同 stream、
+  pair 和 mfIndex 相同或为下一 mfIndex）就等 fence 后直接 unpack，等 fence 前主机先把推测请求的 look-ahead
+  打包（占用另一份 staging，不与在途提交冲突）；下一对提前到来（`nextPair` 且纹理已带 reset 状态）时，
+  直接打 pair pass 并再投机下一对。未命中（seek、乱序、尾对、look-ahead 缺失）→ 等旧 fence、丢弃在途提交、
+  `invalidate()`，回到同步路径；`VDLSSG_VK_NOSPEC=1` 关闭推测（A/B 验证用）。命中推测的请求 `eval_ms`
+  从投机提交时刻起算（含上一帧 unpack 时间），是 GPU 评估的上界，单帧真实成本看 `wall_ms`。
 - `generateTextures` / `generateTexturesMulti`（共享纹理）和 `prepareResident`（GPU 驻留）在该通道
   返回明确错误（没有 D3D12 设备/CUDA 互操作）。
 
@@ -182,13 +193,21 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
     MAD ≤ 0.0023、maxdiff 1（10-bit 1 LSB）；`VDLSSG_HDR_RGB10=1` 路径生成帧 MAD ≈ 0.19、
     首帧 maxdiff 7（D3D12 走 10-bit 缓冲量化、Vulkan 走 half 缓冲的精度差）；
   - RGBS PQ（同源，`T_MATRIX=2020ncl`）：两通道逐帧一致（MAD 0，maxdiff 0）。
+- 流水线化验证（同一 `yuv_test.py` 抽样，对比默认与 `VDLSSG_VK_NOSPEC=1`）：
+  - YUV420P8 1080p `multi=6`（36 帧，含同对推测）与 `multi=2`（12 帧，含跨对推测）、RGBS SDR、
+    YUV420P10 PQ（`hdr10.mkv`）、`VDLSSG_HDR_RGB10` 路径、RGBS PQ：spec 与 nospec 全部逐位一致
+    （maxdiff 0，nz 0）；流水线化前的构建与现构建在可比帧（0–10）也逐位一致。
+  - 4K RGBS `bench_4k.py`（3840×1632、`T_FRAMES=12`）在后台有游戏/模拟器占用（GPU 36–40% util、
+    VRAM 7.8 GB）时交错 A/B 三轮：m2 中位 19.04 vs 16.37 fps，m6 中位 20.30 vs 17.26 fps（spec +16–18%）；
+    绝对 fps 受后台占用影响，不能与 22:54 的 68/57 fps 基线直接比较。
 
 ## 限制
 
 - Vulkan 通道仅支持 CPU 帧（RGBS 或平面 YUV，上传/读回），不支持 shared texture 路径、GPU 驻留、
   SR、NVOF；D3D12 通道保持原行为；
-- Vulkan 读回目前是同步 staging（`rb_ms≈1.6–2.1 ms`，`HOST_CACHED` 主机内存 + 持久线程池 + AVX2/F16C
-  pack/unpack；初版未加该标志时读回约 50–76 ms）；异步读回/GPU 侧回写留待后续；
+- Vulkan 读回走主机可见 staging（`HOST_CACHED` 主机内存 + 持久线程池 + AVX2/F16C pack/unpack；
+  初版未加该标志时读回约 50–76 ms）；流水线化把下一帧的 GPU 评估与上一帧的 host unpack 重叠，
+  但没有 GPU 侧回写/VK 互操作，读回仍要经过 host 内存拷贝；
 - 一个 provider 一个 feature；DLSS 超分仍走 Sm86，mfg 会话拒绝 SR；
 - provider / runtime DLL 进程内常驻；
 - 6× 仅在 provider 310.9.16 上实测；其他版本若缺少 modern 门模式则回退原生上限。

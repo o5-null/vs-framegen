@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -54,17 +55,29 @@ class NgxVkRunner {
   bool createFeature(NgxProvider& provider, uint32_t width, uint32_t height,
                      VkFormat backbufferFormat, NgxDlssgFeature& out, std::string& error);
 
-  // One generated frame. `samePair` reuses the current pair's colour/motion textures; otherwise
-  // the previous frame (when not `nextPair`) is uploaded and a reset pass runs, then the current
-  // frame is uploaded and the pair pass runs. `affinePrev`/`affineCur` are the camera affines for
-  // the prev/cur frames (only read when camera >= 2).
+  // One generated frame. The runner tracks which pair the colour/motion textures hold: a request
+  // for that same pair only runs the pair pass, the adjacent pair reuses the textures as its
+  // previous frame (reset pass without a prev upload), anything else uploads both frames.
+  // `affinePrev`/`affineCur` are the camera affines for the prev/cur frames (only read when
+  // camera >= 2).
+  //
+  // Pipelining: the request is submitted without waiting, and before its result is unpacked on the
+  // host the *next* request is speculated and submitted on the other result buffer (the next
+  // in-between of the same pair, or the first in-between of pair `pairIndex + 1` using the
+  // look-ahead frame `hintCur`/`hintMv`). A later call matching that speculation only waits its
+  // fence; any mismatch discards it and re-seeds synchronously.
   bool generate(NgxProvider& provider, NgxDlssgFeature& feature, const fg::PlaneView& prev,
                 const fg::PlaneView& cur, const fg::PlaneView* prevMv, const fg::PlaneView* curMv,
                 const fg::ColorFormat& format, uint32_t mvWidth, uint32_t mvHeight, int camera,
                 const float* affinePrev, const float* affineCur, uint32_t mfCount, uint32_t mfIndex,
-                bool samePair, bool nextPair, const fg::PlaneSink& out, fg::GenerateResult& result,
-                uint64_t& frameId, std::string& error);
+                uint64_t streamId, int64_t pairIndex, const fg::PlaneView* hintCur,
+                const fg::PlaneView* hintMv, const float* hintAffineCur, const fg::PlaneSink& out,
+                fg::GenerateResult& result, uint64_t& frameId, std::string& error);
 
+  // Drops any speculative request still in flight (waits its fence) and forgets which pair the
+  // textures hold, so the next generate() re-seeds from scratch. Called from resetHistory() and
+  // shutdown().
+  void invalidate();
   void destroy();
 
  private:
@@ -88,8 +101,27 @@ class NgxVkRunner {
   void destroyImageResource(ImageRes& res);
   void destroyBufferResource(BufferRes& res);
 
+  // Number of alternating result buffers (readback + disable flag + upload staging). Two let the
+  // host unpack one result while the GPU still writes the next speculative one.
+  static constexpr int kBufs = 2;
+
+  // A request recorded ahead of time, waiting for the matching generate() call.
+  struct Pending {
+    bool valid = false;
+    int buf = 0;
+    uint64_t streamId = 0;
+    int64_t pairIndex = -1;
+    uint32_t mfCount = 0;
+    uint32_t mfIndex = 0;
+    fg::ColorFormat format{};
+    std::chrono::steady_clock::time_point submitTime{};
+  };
+
   bool beginCommand(std::string& error);
+  bool submitAsync(std::string& error);
+  bool waitFence(std::string& error);
   bool submitAndWait(std::string& error);
+  bool discardPending(std::string& error);
   void endDiscard();
 
   void transitionToGeneral(VkImage image);
@@ -100,13 +132,12 @@ class NgxVkRunner {
 
   void packColor(const fg::PlaneView& frame, const fg::ColorFormat& format, uint16_t* dst);
   void packMotion(const fg::PlaneView& mv, uint16_t* dst, uint32_t fieldW, uint32_t fieldH);
-  void unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format);
-  bool recordResetPass(NgxProvider& provider, NgxDlssgFeature& feature,
-                       NVSDK_NGX_VK_DLSSG_Eval_Params& eval, int camera, const float* affine,
-                       uint64_t& frameId, std::string& error);
-  bool recordPairPass(NgxProvider& provider, NgxDlssgFeature& feature,
-                      NVSDK_NGX_VK_DLSSG_Eval_Params& eval, int camera, const float* affine,
-                      uint32_t mfCount, uint32_t mfIndex, uint64_t& frameId, std::string& error);
+  void unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format, int b);
+  bool recordResetPass(NgxProvider& provider, NgxDlssgFeature& feature, int camera,
+                       const float* affine, uint64_t& frameId, std::string& error);
+  bool recordPairPass(NgxProvider& provider, NgxDlssgFeature& feature, int b, int camera,
+                      const float* affine, uint32_t mfCount, uint32_t mfIndex, uint64_t& frameId,
+                      std::string& error);
   void buildOptions(NVSDK_NGX_DLSSG_Opt_Eval_Params& opt, bool reset, uint32_t mfCount,
                     uint32_t mfIndex, int camera, const float* affine);
   static NVSDK_NGX_Resource_VK imageViewResource(VkImageView view, VkImage image, VkFormat format,
@@ -133,21 +164,30 @@ class NgxVkRunner {
   ImageRes depth_;
   ImageRes motion_;
   BufferRes disable_;
-  BufferRes disableRead_;
-  BufferRes colorUp_;
-  BufferRes motionUp_;
-  BufferRes readBuf_;
-  void* colorUpPtr_ = nullptr;
-  void* motionUpPtr_ = nullptr;
-  void* readPtr_ = nullptr;
-  void* disableReadPtr_ = nullptr;
+  BufferRes disableRead_[kBufs];
+  BufferRes colorUp_[kBufs];
+  BufferRes motionUp_[kBufs];
+  BufferRes readBuf_[kBufs];
+  void* colorUpPtr_[kBufs] = {};
+  void* motionUpPtr_[kBufs] = {};
+  void* readPtr_[kBufs] = {};
+  void* disableReadPtr_[kBufs] = {};
+  // Buffer index the next submission uses (submissions alternate).
+  int nextBuf_ = 0;
+  // True between a successful submitAsync() and its waitFence().
+  bool inFlight_ = false;
+  Pending pending_;
+  // The pair currently stored in the colour/motion textures (a discarded speculation may have
+  // moved it past the last returned request).
+  bool texValid_ = false;
+  uint64_t texStreamId_ = 0;
+  int64_t texPairIndex_ = -1;
 };
 
 
 #include "engines/ngx/mfg/ngx_vk_runner_device.h"
 
 inline bool NgxVkRunner::beginCommand(std::string& error) {
-  api_.resetFences(device_, 1, &fence_);
   api_.resetCommandBuffer(cmd_, 0);
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -160,12 +200,15 @@ inline bool NgxVkRunner::beginCommand(std::string& error) {
 
 inline void NgxVkRunner::endDiscard() { (void)api_.endCommandBuffer(cmd_); }
 
-inline bool NgxVkRunner::submitAndWait(std::string& error) {
+// Ends cmd_ and submits it on fence_ without waiting; waitFence() collects it. The caller only
+// submits when nothing is in flight (the previous fence was waited), so cmd_ and fence_ are free.
+inline bool NgxVkRunner::submitAsync(std::string& error) {
   VkResult vr = api_.endCommandBuffer(cmd_);
   if (vr != VK_SUCCESS) {
     error = "vdlssg: vulkan channel: vkEndCommandBuffer failed";
     return false;
   }
+  api_.resetFences(device_, 1, &fence_);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
@@ -174,12 +217,28 @@ inline bool NgxVkRunner::submitAndWait(std::string& error) {
     error = "vdlssg: vulkan channel: vkQueueSubmit failed (" + std::to_string(int(vr)) + ")";
     return false;
   }
-  vr = api_.waitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+  inFlight_ = true;
+  return true;
+}
+
+inline bool NgxVkRunner::waitFence(std::string& error) {
+  const VkResult vr = api_.waitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
   if (vr != VK_SUCCESS) {
     error = "vdlssg: vulkan channel: vkWaitForFences failed (" + std::to_string(int(vr)) + ")";
     return false;
   }
+  inFlight_ = false;
   return true;
+}
+
+inline bool NgxVkRunner::submitAndWait(std::string& error) {
+  return submitAsync(error) && waitFence(error);
+}
+
+inline bool NgxVkRunner::discardPending(std::string& error) {
+  if (!pending_.valid) return true;
+  pending_.valid = false;
+  return waitFence(error);
 }
 
 inline void NgxVkRunner::transitionToGeneral(VkImage image) {
@@ -335,8 +394,9 @@ inline void NgxVkRunner::packMotion(const fg::PlaneView& mv, uint16_t* dst, uint
   });
 }
 
-inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format) {
-  const auto* src = static_cast<const uint16_t*>(readPtr_);
+inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format,
+                                     int b) {
+  const auto* src = static_cast<const uint16_t*>(readPtr_[b]);
   const size_t rowWords = size_t(width_) * 4;
   if (format.isYuv()) {
     // Fused RGBA16F -> planar YUV with the same arithmetic as the D3D12 readback
@@ -494,62 +554,10 @@ inline bool NgxVkRunner::createFeature(NgxProvider& provider, uint32_t width, ui
   return submitAndWait(error);
 }
 
-inline bool NgxVkRunner::recordResetPass(NgxProvider& provider, NgxDlssgFeature& feature,
-                                         NVSDK_NGX_VK_DLSSG_Eval_Params& eval, int camera,
-                                         const float* affine, uint64_t& frameId, std::string& error) {
-  api_.cmdFillBuffer(cmd_, disable_.buf, 0, 4, 0u);
-  memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
-  buildOptions(opt, true, 1, 1, camera, affine);
-  feature.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
-  const NVSDK_NGX_Result r = provider.evaluateVulkan(cmd_, feature, eval, opt);
-  if (NVSDK_NGX_FAILED(r)) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "0x%08x", unsigned(r));
-    error = std::string("vdlssg: provider mfg: Vulkan EvaluateFeature (reset) failed (NGX ") + buf + ")";
-    return false;
-  }
-  return true;
-}
-
-inline bool NgxVkRunner::recordPairPass(NgxProvider& provider, NgxDlssgFeature& feature,
-                                        NVSDK_NGX_VK_DLSSG_Eval_Params& eval, int camera,
-                                        const float* affine, uint32_t mfCount, uint32_t mfIndex,
-                                        uint64_t& frameId, std::string& error) {
-  api_.cmdFillBuffer(cmd_, disable_.buf, 0, 4, 0u);
-  memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
-  buildOptions(opt, false, mfCount, mfIndex, camera, affine);
-  feature.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
-  const NVSDK_NGX_Result r = provider.evaluateVulkan(cmd_, feature, eval, opt);
-  if (NVSDK_NGX_FAILED(r)) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "0x%08x", unsigned(r));
-    error = std::string("vdlssg: provider mfg: Vulkan EvaluateFeature failed (NGX ") + buf + ")";
-    return false;
-  }
-  memoryBarrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-  copyImageToBuffer(out_.image, readBuf_.buf, width_, height_);
-  copyBuffer(disable_.buf, disableRead_.buf, 4);
-  memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-  return true;
-}
-
-inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& feature,
-                                  const fg::PlaneView& prev, const fg::PlaneView& cur,
-                                  const fg::PlaneView* prevMv, const fg::PlaneView* curMv,
-                                  const fg::ColorFormat& format, uint32_t mvWidth, uint32_t mvHeight,
-                                  int camera, const float* affinePrev, const float* affineCur,
-                                  uint32_t mfCount, uint32_t mfIndex, bool samePair, bool nextPair,
-                                  const fg::PlaneSink& out, fg::GenerateResult& result,
-                                  uint64_t& frameId, std::string& error) {
-  const auto wall0 = std::chrono::steady_clock::now();
-  result = fg::GenerateResult{};
-  if (!device_) {
-    error = "vdlssg: vulkan channel: the runner is not initialised";
-    return false;
-  }
-  // Stack descriptors stay valid for the synchronous EvaluateFeature calls inside this function.
+// The resource views EvaluateFeature reads stay on the stack for the synchronous recording call.
+inline bool NgxVkRunner::recordResetPass(NgxProvider& provider, NgxDlssgFeature& feature, int camera,
+                                         const float* affine, uint64_t& frameId,
+                                         std::string& error) {
   NVSDK_NGX_Resource_VK resColor =
       imageViewResource(color_.view, color_.image, VK_FORMAT_R16G16B16A16_SFLOAT, width_, height_, false);
   NVSDK_NGX_Resource_VK resDepth =
@@ -570,73 +578,313 @@ inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& featur
   eval.pMVecs = &resMv;
   eval.pOutputInterpFrame = &resOut;
   eval.pOutputDisableInterpolation = &resDis;
+  api_.cmdFillBuffer(cmd_, disable_.buf, 0, 4, 0u);
+  memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
+  buildOptions(opt, true, 1, 1, camera, affine);
+  feature.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
+  const NVSDK_NGX_Result r = provider.evaluateVulkan(cmd_, feature, eval, opt);
+  if (NVSDK_NGX_FAILED(r)) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "0x%08x", unsigned(r));
+    error = std::string("vdlssg: provider mfg: Vulkan EvaluateFeature (reset) failed (NGX ") + buf + ")";
+    return false;
+  }
+  return true;
+}
+
+inline bool NgxVkRunner::recordPairPass(NgxProvider& provider, NgxDlssgFeature& feature, int b,
+                                        int camera, const float* affine, uint32_t mfCount,
+                                        uint32_t mfIndex, uint64_t& frameId, std::string& error) {
+  NVSDK_NGX_Resource_VK resColor =
+      imageViewResource(color_.view, color_.image, VK_FORMAT_R16G16B16A16_SFLOAT, width_, height_, false);
+  NVSDK_NGX_Resource_VK resDepth =
+      imageViewResource(depth_.view, depth_.image, VK_FORMAT_R32_SFLOAT, width_, height_, false);
+  NVSDK_NGX_Resource_VK resMv = imageViewResource(motion_.view, motion_.image, VK_FORMAT_R16G16_SFLOAT,
+                                                  motionWidth_, motionHeight_, false);
+  NVSDK_NGX_Resource_VK resOut =
+      imageViewResource(out_.view, out_.image, VK_FORMAT_R16G16B16A16_SFLOAT, width_, height_, true);
+  NVSDK_NGX_Resource_VK resDis{};
+  resDis.Type = NVSDK_NGX_RESOURCE_VK_TYPE_VK_BUFFER;
+  resDis.ReadWrite = true;
+  resDis.Resource.BufferInfo.Buffer = disable_.buf;
+  resDis.Resource.BufferInfo.SizeInBytes = 4;
+  NVSDK_NGX_VK_DLSSG_Eval_Params eval{};
+  eval.pBackbuffer = &resColor;
+  eval.pHudless = &resColor;
+  eval.pDepth = &resDepth;
+  eval.pMVecs = &resMv;
+  eval.pOutputInterpFrame = &resOut;
+  eval.pOutputDisableInterpolation = &resDis;
+  api_.cmdFillBuffer(cmd_, disable_.buf, 0, 4, 0u);
+  memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
+  buildOptions(opt, false, mfCount, mfIndex, camera, affine);
+  feature.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
+  const NVSDK_NGX_Result r = provider.evaluateVulkan(cmd_, feature, eval, opt);
+  if (NVSDK_NGX_FAILED(r)) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "0x%08x", unsigned(r));
+    error = std::string("vdlssg: provider mfg: Vulkan EvaluateFeature failed (NGX ") + buf + ")";
+    return false;
+  }
+  memoryBarrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+  copyImageToBuffer(out_.image, readBuf_[b].buf, width_, height_);
+  copyBuffer(disable_.buf, disableRead_[b].buf, 4);
+  memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+  return true;
+}
+
+inline void NgxVkRunner::invalidate() {
+  if (inFlight_ && device_ && fence_ != VK_NULL_HANDLE) {
+    (void)api_.waitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    inFlight_ = false;
+  }
+  pending_.valid = false;
+  texValid_ = false;
+  texStreamId_ = 0;
+  texPairIndex_ = -1;
+}
+
+inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& feature,
+                                  const fg::PlaneView& prev, const fg::PlaneView& cur,
+                                  const fg::PlaneView* prevMv, const fg::PlaneView* curMv,
+                                  const fg::ColorFormat& format, uint32_t mvWidth, uint32_t mvHeight,
+                                  int camera, const float* affinePrev, const float* affineCur,
+                                  uint32_t mfCount, uint32_t mfIndex, uint64_t streamId,
+                                  int64_t pairIndex, const fg::PlaneView* hintCur,
+                                  const fg::PlaneView* hintMv, const float* hintAffineCur,
+                                  const fg::PlaneSink& out, fg::GenerateResult& result,
+                                  uint64_t& frameId, std::string& error) {
+  const auto wall0 = std::chrono::steady_clock::now();
+  const auto msSince = [](std::chrono::steady_clock::time_point since) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+  };
+  result = fg::GenerateResult{};
+  if (!device_) {
+    error = "vdlssg: vulkan channel: the runner is not initialised";
+    return false;
+  }
+
+  // A previous call may have recorded this request ahead of time. It only matches when stream,
+  // pair, slot and colour format all agree; anything else (cut, hold, out-of-order slot) discards
+  // it and falls back to the synchronous path.
+  const bool matched = pending_.valid && pending_.streamId == streamId &&
+                       pending_.pairIndex == pairIndex && pending_.mfCount == mfCount &&
+                       pending_.mfIndex == mfIndex && pending_.format.matches(format);
+  if (pending_.valid && !matched) {
+    if (!discardPending(error)) {
+      invalidate();
+      return false;
+    }
+  }
+
+  // Which pair the colour/motion textures hold is the runner's own record: a discarded
+  // speculation may have re-seeded them for a pair that was never requested.
+  const bool sameStream = texValid_ && texStreamId_ == streamId;
+  const bool samePair = sameStream && pairIndex == texPairIndex_;
+  const bool nextPair = sameStream && pairIndex == texPairIndex_ + 1;
+
+  // The request that follows this one: the next in-between of the same pair (no look-ahead
+  // needed), or the first in-between of pairIndex + 1 (needs the look-ahead frame, and for
+  // camera >= 2 its fitted affine). VDLSSG_VK_NOSPEC=1 disables speculation (synchronous path
+  // only), for A/B verification.
+  const bool allowSpec = std::getenv("VDLSSG_VK_NOSPEC") == nullptr;
+  const bool specSamePair = allowSpec && mfIndex < mfCount;
+  const bool specNextPair = allowSpec && !specSamePair && hintCur != nullptr &&
+                            (camera < 2 || (hintMv != nullptr && hintAffineCur != nullptr));
 
   double uploadMs = 0.0;
   double evaluateMs = 0.0;
-  if (!samePair) {
+  int b = nextBuf_;
+  std::chrono::steady_clock::time_point submitTime;
+  bool hintPacked = false;
+
+  // Pack the look-ahead current frame into the staging buffer of the other result buffer.
+  const auto packHint = [&]() {
     const auto up0 = std::chrono::steady_clock::now();
-    if (!nextPair) {
-      // New pair, not adjacent to the cached one: upload prev and run a reset pass on it.
-      packColor(prev, format, static_cast<uint16_t*>(colorUpPtr_));
-      if (prevMv) packMotion(*prevMv, static_cast<uint16_t*>(motionUpPtr_), mvWidth, mvHeight);
-      if (!beginCommand(error)) return false;
-      memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-      copyBufferToImage(colorUp_.buf, color_.image, width_, height_);
-      if (prevMv) copyBufferToImage(motionUp_.buf, motion_.image, motionWidth_, motionHeight_);
-      memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-      const bool ok = recordResetPass(provider, feature, eval, camera, affinePrev, frameId, error);
-      if (!ok) {
-        endDiscard();
-        return false;
-      }
-      if (!submitAndWait(error)) return false;
-    } else {
-      // Adjacent pair: the textures still hold the previous pair's current frame, which is this
-      // pair's prev; run the reset pass on them without an upload.
-      if (!beginCommand(error)) return false;
-      const bool ok = recordResetPass(provider, feature, eval, camera, affinePrev, frameId, error);
-      if (!ok) {
-        endDiscard();
-        return false;
-      }
-      if (!submitAndWait(error)) return false;
-    }
-    uploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - up0).count();
-    // Current frame upload + pair evaluate + readback copy in one submission.
-    const auto ev0 = std::chrono::steady_clock::now();
-    packColor(cur, format, static_cast<uint16_t*>(colorUpPtr_));
-    if (curMv) packMotion(*curMv, static_cast<uint16_t*>(motionUpPtr_), mvWidth, mvHeight);
-    if (!beginCommand(error)) return false;
-    memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    copyBufferToImage(colorUp_.buf, color_.image, width_, height_);
-    if (curMv) copyBufferToImage(motionUp_.buf, motion_.image, motionWidth_, motionHeight_);
-    memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    if (!recordPairPass(provider, feature, eval, camera, affineCur, mfCount, mfIndex, frameId, error)) {
-      endDiscard();
+    const int sb = 1 - b;
+    packColor(*hintCur, format, static_cast<uint16_t*>(colorUpPtr_[sb]));
+    if (hintMv) packMotion(*hintMv, static_cast<uint16_t*>(motionUpPtr_[sb]), mvWidth, mvHeight);
+    uploadMs += msSince(up0);
+    hintPacked = true;
+  };
+
+  if (matched) {
+    b = pending_.buf;
+    submitTime = pending_.submitTime;
+    // The in-flight submission used staging[b]; staging[1 - b] is free, so the look-ahead frame
+    // can be packed while this request's GPU evaluation finishes.
+    if (specNextPair) packHint();
+    if (!waitFence(error)) {
+      invalidate();
       return false;
     }
-    if (!submitAndWait(error)) return false;
-    evaluateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ev0).count();
+    pending_.valid = false;
+    // Time since the speculative submit (the previous call's end): includes the previous
+    // request's unpack, so it is an upper bound of this request's GPU evaluation, not pure
+    // inference time. wall_ms in the frame log is the real per-frame cost.
+    evaluateMs = msSince(submitTime);
   } else {
-    // Same pair as the cached one: the textures hold this pair's current frame already.
-    const auto ev0 = std::chrono::steady_clock::now();
-    if (!beginCommand(error)) return false;
-    if (!recordPairPass(provider, feature, eval, camera, affineCur, mfCount, mfIndex, frameId, error)) {
-      endDiscard();
+    // Synchronous path: pack, record and submit this request on buffer b.
+    if (samePair) {
+      if (!beginCommand(error)) {
+        invalidate();
+        return false;
+      }
+      if (!recordPairPass(provider, feature, b, camera, affineCur, mfCount, mfIndex, frameId, error)) {
+        endDiscard();
+        invalidate();
+        return false;
+      }
+    } else {
+      const auto up0 = std::chrono::steady_clock::now();
+      if (nextPair) {
+        // Adjacent pair: the textures still hold the previous pair's current frame (this pair's
+        // prev); only the current frame is packed.
+        packColor(cur, format, static_cast<uint16_t*>(colorUpPtr_[b]));
+        if (curMv) packMotion(*curMv, static_cast<uint16_t*>(motionUpPtr_[b]), mvWidth, mvHeight);
+      } else {
+        // New pair: pack both frames, prev into staging[1 - b] and cur into staging[b].
+        packColor(prev, format, static_cast<uint16_t*>(colorUpPtr_[1 - b]));
+        if (prevMv) packMotion(*prevMv, static_cast<uint16_t*>(motionUpPtr_[1 - b]), mvWidth, mvHeight);
+        packColor(cur, format, static_cast<uint16_t*>(colorUpPtr_[b]));
+        if (curMv) packMotion(*curMv, static_cast<uint16_t*>(motionUpPtr_[b]), mvWidth, mvHeight);
+      }
+      uploadMs = msSince(up0);
+      if (!beginCommand(error)) {
+        invalidate();
+        return false;
+      }
+      if (!nextPair) {
+        memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        copyBufferToImage(colorUp_[1 - b].buf, color_.image, width_, height_);
+        if (prevMv) copyBufferToImage(motionUp_[1 - b].buf, motion_.image, motionWidth_, motionHeight_);
+        memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+      } else {
+        // Order the previous pair pass's writes before the reset pass reads the textures.
+        memoryBarrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+      }
+      if (!recordResetPass(provider, feature, camera, affinePrev, frameId, error)) {
+        endDiscard();
+        invalidate();
+        return false;
+      }
+      // The pair pass overwrites the colour/motion textures with the current frame: wait for the
+      // reset pass's reads of them, then copy the staged current frame in.
+      memoryBarrier(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+      memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+      copyBufferToImage(colorUp_[b].buf, color_.image, width_, height_);
+      if (curMv) copyBufferToImage(motionUp_[b].buf, motion_.image, motionWidth_, motionHeight_);
+      memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+      if (!recordPairPass(provider, feature, b, camera, affineCur, mfCount, mfIndex, frameId, error)) {
+        endDiscard();
+        invalidate();
+        return false;
+      }
+    }
+    if (!submitAsync(error)) {
+      invalidate();
       return false;
     }
-    if (!submitAndWait(error)) return false;
-    evaluateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ev0).count();
+    submitTime = std::chrono::steady_clock::now();
+    texValid_ = true;
+    texStreamId_ = streamId;
+    texPairIndex_ = pairIndex;
+    nextBuf_ = 1 - b;
+    // While this request's GPU evaluation runs, pack the look-ahead frame when staging[1 - b] is
+    // not part of the submission just made (it is only used for the prev upload of a new pair).
+    if (specNextPair && (samePair || nextPair)) packHint();
+    if (!waitFence(error)) {
+      invalidate();
+      return false;
+    }
+    evaluateMs = msSince(submitTime);
   }
 
-  const uint32_t disable = disableReadPtr_ ? *reinterpret_cast<const volatile uint32_t*>(disableReadPtr_) : 0u;
+  // The GPU is idle and this request's result sits in readBuf_[b] / disableRead_[b]. Record and
+  // submit the next request on the other buffer before unpacking, so the host-side unpack overlaps
+  // its GPU evaluation.
+  const int ob = 1 - b;
+  if (specNextPair && !hintPacked) packHint();
+  if (specSamePair) {
+    // Same pair, next in-between: the textures already hold this pair.
+    if (!beginCommand(error)) {
+      invalidate();
+      return false;
+    }
+    if (!recordPairPass(provider, feature, ob, camera, affineCur, mfCount, mfIndex + 1, frameId, error)) {
+      endDiscard();
+      invalidate();
+      return false;
+    }
+    if (!submitAsync(error)) {
+      invalidate();
+      return false;
+    }
+    pending_ = Pending{};
+    pending_.valid = true;
+    pending_.buf = ob;
+    pending_.streamId = streamId;
+    pending_.pairIndex = pairIndex;
+    pending_.mfCount = mfCount;
+    pending_.mfIndex = mfIndex + 1;
+    pending_.format = format;
+    pending_.submitTime = std::chrono::steady_clock::now();
+    nextBuf_ = b;
+  } else if (specNextPair) {
+    // Next pair's first in-between: reset pass on the textures (holding this pair's cur, which is
+    // the next pair's prev), upload the look-ahead current frame, pair pass.
+    if (!beginCommand(error)) {
+      invalidate();
+      return false;
+    }
+    memoryBarrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    if (!recordResetPass(provider, feature, camera, affineCur, frameId, error)) {
+      endDiscard();
+      invalidate();
+      return false;
+    }
+    memoryBarrier(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    copyBufferToImage(colorUp_[ob].buf, color_.image, width_, height_);
+    if (hintMv) copyBufferToImage(motionUp_[ob].buf, motion_.image, motionWidth_, motionHeight_);
+    memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    const float* nextAffine = camera >= 2 ? hintAffineCur : affineCur;
+    if (!recordPairPass(provider, feature, ob, camera, nextAffine, mfCount, 1, frameId, error)) {
+      endDiscard();
+      invalidate();
+      return false;
+    }
+    if (!submitAsync(error)) {
+      invalidate();
+      return false;
+    }
+    pending_ = Pending{};
+    pending_.valid = true;
+    pending_.buf = ob;
+    pending_.streamId = streamId;
+    pending_.pairIndex = pairIndex + 1;
+    pending_.mfCount = mfCount;
+    pending_.mfIndex = 1;
+    pending_.format = format;
+    pending_.submitTime = std::chrono::steady_clock::now();
+    texValid_ = true;
+    texStreamId_ = streamId;
+    texPairIndex_ = pairIndex + 1;
+    nextBuf_ = b;
+  }
+
+  const uint32_t disable = disableReadPtr_[b]
+                               ? *reinterpret_cast<const volatile uint32_t*>(disableReadPtr_[b])
+                               : 0u;
   result.suppressed = (disable != 0) && mfCount <= 1;
   const auto rb0 = std::chrono::steady_clock::now();
-  if (!result.suppressed) unpackColor(out, format);
-  result.readbackMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rb0).count();
+  if (!result.suppressed) unpackColor(out, format, b);
+  result.readbackMs = msSince(rb0);
   result.uploadMs = uploadMs;
   result.evaluateMs = evaluateMs;
-  result.wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall0).count();
+  result.wallMs = msSince(wall0);
   result.valid = true;
   return true;
 }

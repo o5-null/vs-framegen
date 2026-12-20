@@ -516,8 +516,11 @@ bool NgxSession::Impl::initVulkan(const Config& config, std::string& error) {
 
 void NgxSession::Impl::shutdown() {
   // Drop any prefetched pass before the feature and the GPU go away. The scheduler's reset
-  // already waits the ring slot and calls hostDrain() (Gpu::drain).
+  // already waits the ring slot and calls hostDrain() (Gpu::drain). The Vulkan channel's
+  // speculative submission is waited the same way before its feature is released.
   if (gpu) scheduler.reset(*this);
+  if (vkRunner) vkRunner->invalidate();
+  nextHint.valid = false;
 #if defined(FG_PLUGIN_VDLSSG)
   if (srSession) {
     SrSession::release(srSession);
@@ -984,13 +987,32 @@ ID3D12CommandQueue* NgxSession::queue() const {
 void NgxSession::resetHistory() {
   std::lock_guard<std::mutex> guard(g_lock);
   Impl& s = *impl_;
-  // Wait out / drop whatever the scheduler still holds, then forget the pair caches.
+  // Wait out / drop whatever the scheduler still holds, then forget the pair caches. The Vulkan
+  // channel's speculative submission and texture-pair record go with them.
   if (s.gpu) s.scheduler.reset(s);
+  if (s.vkRunner) s.vkRunner->invalidate();
+  s.nextHint.valid = false;
   s.lastPairIndex = -1;
   s.lastPairValid = false;
   s.seededPairIndex = -1;
   s.pairSeeded = false;
   s.lastHostSubmitSlot = -1;
+}
+
+void NgxSession::setNextPairHint(uint64_t streamId, int64_t pairIndex, const fg::PlaneView* cur,
+                                 const fg::PlaneView* mv) {
+  std::lock_guard<std::mutex> guard(g_lock);
+  Impl& s = *impl_;
+  if (!s.vkRunner || !cur) {
+    s.nextHint.valid = false;
+    return;
+  }
+  s.nextHint.valid = true;
+  s.nextHint.streamId = streamId;
+  s.nextHint.pairIndex = pairIndex;
+  s.nextHint.cur = *cur;
+  s.nextHint.hasMv = mv != nullptr;
+  if (mv) s.nextHint.mv = *mv;
 }
 
 void NgxSession::releaseSharedResources() {

@@ -198,6 +198,12 @@ class NgxSession {
   // 下一次 evaluate 会重新播种。不清 NGX 上下文，也不改推理逻辑。
   void resetHistory();
 
+  // Pipelining hint for the mfg Vulkan channel: `cur`/`mv` are the source frame of pair
+  // `pairIndex` (the pair after the request that is about to be generated) and its motion field,
+  // valid only until that generate() call returns. Other channels ignore it.
+  void setNextPairHint(uint64_t streamId, int64_t pairIndex, const fg::PlaneView* cur,
+                       const fg::PlaneView* mv);
+
   // 宿主销毁共享纹理之前，释放在 Gpu 里从这些句柄打开的 D3D12 资源（仅缓存，不影响推理状态）。
   void releaseSharedResources();
 

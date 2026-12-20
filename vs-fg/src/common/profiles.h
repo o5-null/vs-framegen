@@ -17,6 +17,9 @@
 #define FG_SESSION_HEADER "engines/ngx/ngx_session.h"
 #define FG_SESSION_NS vdlssg
 #define FG_SESSION_CLASS NgxSession
+// The mfg Vulkan channel pipelines the next pair's first in-between; the filter asks for the
+// source frame after the pair and hands it to setNextPairHint(). Other engines ignore it.
+#define FG_SESSION_LOOKAHEAD 1
 // The extracted DLSS 4.5 engine pack (version.dll proxy + dlssg_sm86\).
 #define FG_PROXY_DIR L"dlss45"
 // This engine has a GPU bridge in the tree (dlssg_gpu*.cpp). Whether a given build carries it is
@@ -35,6 +38,7 @@
 #define FG_SESSION_HEADER "engines/ngx/ngx_session.h"
 #define FG_SESSION_NS vdlssg
 #define FG_SESSION_CLASS NgxSession
+#define FG_SESSION_LOOKAHEAD 1
 // The same proxy package with Engine=XeSS in dlssg_sm86.ini: XeSS-FG model 15 runs on the proxy's
 // own CUDA kernels, so libxess_fg.dll is not needed.
 #define FG_PROXY_DIR L"xessfg"
