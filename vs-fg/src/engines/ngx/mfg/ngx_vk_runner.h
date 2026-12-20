@@ -80,7 +80,8 @@ class NgxVkRunner {
   bool createImageResource(ImageRes& res, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
                            std::string& error);
   bool createBufferResource(BufferRes& res, VkDeviceSize size, VkBufferUsageFlags usage,
-                            VkMemoryPropertyFlags props, std::string& error);
+                            VkMemoryPropertyFlags props, std::string& error,
+                            VkMemoryPropertyFlags preferred = 0);
   bool mapPersistent(BufferRes& res, VkDeviceSize size, void*& ptr, std::string& error);
   void destroyImageResource(ImageRes& res);
   void destroyBufferResource(BufferRes& res);

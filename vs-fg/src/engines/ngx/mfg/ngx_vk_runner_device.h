@@ -243,13 +243,17 @@ inline bool NgxVkRunner::createDeviceResources(std::string& error) {
   if (!createBufferResource(disable_, 4, storage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, error)) return false;
   const VkMemoryPropertyFlags hostProps =
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  // The large staging buffers are read/written byte-wise by the CPU. Without
+  // HOST_CACHED the driver may place them in uncached/BAR memory, where the
+  // per-frame pack/unpack takes tens of milliseconds instead of a few.
+  const VkMemoryPropertyFlags cachedHost = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
   if (!createBufferResource(disableRead_, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error)) return false;
   if (!createBufferResource(colorUp_, VkDeviceSize(width_) * height_ * 8,
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error)) return false;
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
   if (!createBufferResource(motionUp_, VkDeviceSize(motionWidth_) * motionHeight_ * 4,
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error)) return false;
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
   if (!createBufferResource(readBuf_, VkDeviceSize(width_) * height_ * 8,
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error)) return false;
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error, cachedHost)) return false;
   if (!mapPersistent(disableRead_, 4, disableReadPtr_, error)) return false;
   if (!mapPersistent(colorUp_, VkDeviceSize(width_) * height_ * 8, colorUpPtr_, error)) return false;
   if (!mapPersistent(motionUp_, VkDeviceSize(motionWidth_) * motionHeight_ * 4, motionUpPtr_, error)) return false;
@@ -350,7 +354,8 @@ inline bool NgxVkRunner::createImageResource(ImageRes& res, uint32_t w, uint32_t
 }
 
 inline bool NgxVkRunner::createBufferResource(BufferRes& res, VkDeviceSize size, VkBufferUsageFlags usage,
-                                              VkMemoryPropertyFlags props, std::string& error) {
+                                              VkMemoryPropertyFlags props, std::string& error,
+                                              VkMemoryPropertyFlags preferred) {
   VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   ci.size = size;
   ci.usage = usage;
@@ -362,7 +367,7 @@ inline bool NgxVkRunner::createBufferResource(BufferRes& res, VkDeviceSize size,
   }
   VkMemoryRequirements req{};
   api_.getBufferMemoryRequirements(device_, res.buf, &req);
-  const uint32_t type = vkmfg::findMemoryType(memProps_, req.memoryTypeBits, props);
+  const uint32_t type = vkmfg::findMemoryType(memProps_, req.memoryTypeBits, props, preferred);
   if (type == UINT32_MAX) {
     error = "vdlssg: vulkan channel: no memory type for a buffer";
     return false;

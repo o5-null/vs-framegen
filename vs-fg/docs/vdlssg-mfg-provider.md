@@ -145,9 +145,9 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   `ampere Ampere vulkan adapter verification: luid=0x000000000000EE29 capability=8.6 verified=1`、
   `device count gate: extended to generated count 5`、
   `activated vulkan ...\nvngx_dlssg.dll (version 3, LUID 0x000000000000EE29, multiFrameCountMax=5, runtime=1)`；
-- 帧日志：每对源帧 slot=1/5..5/5（`frame: n=2 src=0/1 slot=2/5 eval_ms=2.14 up_ms=0.00 rb_ms=52.09 wall_ms=54.23`，
-  首槽 `eval_ms=12.42 up_ms=11.20`）；Vulkan 读回当前偏慢（`rb_ms≈50 ms`，D3D12 约 2.4 ms），
-  属同步 staging 读回的已知优化项。
+- 帧日志：每对源帧 slot=1/5..5/5（`frame: n=2 src=0/1 slot=2/5 eval_ms=0.79 up_ms=0.00 rb_ms=2.45 gpu_ms=6.99 wall_ms=3.24`，
+  首槽 `eval_ms≈5–9 up_ms≈1.6–2.2`）；Vulkan 读回 `rb_ms≈2.0–2.7 ms`（初版曾约 50–76 ms，原因是 staging
+  缓冲未请求 `HOST_CACHED`，见下）。
 - 帧数值：`check_multi6.py`（Trim 90–92、`multi=6`）`out frames: 18`，相邻帧 MAD Vulkan
   `0.319/0.346/0.254/0.291/0.156/0.488/0.303/0.308/0.221/0.269/0.137/0.441`（12–17 为 0），
   D3D12 `1-2..11-12` 为 `0.334/0.226/0.290/0.146/0.393/0.305/0.308/0.220/0.271/0.136/0.435`；
@@ -160,7 +160,8 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
 
 - Vulkan 通道仅支持 CPU RGBS 帧（上传/读回），不支持 shared texture 路径、GPU 驻留、SR、NVOF 与
   非 RGB 色彩空间；D3D12 通道保持原行为；
-- Vulkan 读回目前是同步 staging（`rb_ms≈50 ms`），性能优化留待后续（异步读回/GPU 侧回写）；
+- Vulkan 读回目前是同步 staging（`rb_ms≈2–3 ms`，已改用 `HOST_CACHED` 主机内存；初版未加该标志时
+  读回约 50–76 ms）；异步读回/GPU 侧回写留待后续；
 - 一个 provider 一个 feature；DLSS 超分仍走 Sm86，mfg 会话拒绝 SR；
 - provider / runtime DLL 进程内常驻；
 - 6× 仅在 provider 310.9.16 上实测；其他版本若缺少 modern 门模式则回退原生上限。
