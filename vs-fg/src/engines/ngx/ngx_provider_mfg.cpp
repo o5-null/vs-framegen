@@ -15,9 +15,13 @@
 //     (ampere_gpu::PatchProvider + BindProvider), then initialises the provider through the
 //     driver runtime's NVSDK_NGX_D3D12_Init_Ext and bootstraps the extended capability maximum.
 //
-// Limitations (by design for now): D3D12 only (NgxChannel::Vulkan is refused), one feature per
-// provider, and the DLSS super-resolution session (sr_order 0) still wants the Sm86 runtime so a
-// mfg session refuses SR; the provider DLL stays loaded for the life of the process.
+// The Vulkan channel (NgxChannel::Vulkan) reuses the same provider loading, Ampere declaration/gate
+// and SM86 preparation, takes the adapter identity from the Vulkan physical device's LUID, and then
+// drives the NVSDK_NGX_VULKAN_* exports through MfgVulkanBackend (mfg/mfg_vulkan_backend.h).
+//
+// Limitations (by design for now): one feature per provider, and the DLSS super-resolution session
+// (sr_order 0) still wants the Sm86 runtime so a mfg session refuses SR; the provider DLL stays
+// loaded for the life of the process.
 
 #include "engines/ngx/ngx_provider.h"
 #include "engines/ngx/ngx_provider_mfg.h"
@@ -26,6 +30,7 @@
 #include "engines/ngx/mfg/ampere_gpu.h"
 #include "engines/ngx/mfg/ampere_provider_arch.h"
 #include "engines/ngx/mfg/host_ngx_parameter.h"
+#include "engines/ngx/mfg/mfg_vulkan_backend.h"
 #include "common/fg_log.h"
 
 #include <Windows.h>
@@ -49,17 +54,19 @@ class MfgProvider final : public NgxProvider {
   NgxProviderKind kind() const override { return NgxProviderKind::MfgUnlocker; }
 
   bool activate(const NgxProviderConfig& config, std::string& error) override {
-    if (config.channel != NgxChannel::D3D12) {
-      error = "vdlssg: provider mfg: the Vulkan NGX channel is not implemented (D3D12 only)";
+    if (config.channel != NgxChannel::D3D12 && config.channel != NgxChannel::Vulkan) {
+      error = "vdlssg: provider mfg: unknown NGX channel";
       return false;
     }
+    if (active_) return true;
+    if (config.channel == NgxChannel::Vulkan) return activateVulkan(config, error);
     if (!config.device) {
       error = "vdlssg: NGX needs a device";
       return false;
     }
-    if (active_) return true;
     logEnabled_ = config.log;
     device_ = config.device;
+    channel_ = NgxChannel::D3D12;
 
     // 1. Pick and load the provider DLL (discovery + inspection + mapped identity re-check).
     if (!loadProvider(config, error)) return false;
@@ -231,6 +238,11 @@ class MfgProvider final : public NgxProvider {
   }
 
   void deactivate() override {
+    if (channel_ == NgxChannel::Vulkan) {
+      vulkan_.deactivate();
+      active_ = false;
+      return;
+    }
     if (feature_.handle && exports_.releaseFeature) {
       exports_.releaseFeature(feature_.handle);
     }
@@ -250,8 +262,11 @@ class MfgProvider final : public NgxProvider {
     active_ = false;
   }
 
-  uint32_t multiFrameCountMax() override { return multiFrameCountMax_; }
+  uint32_t multiFrameCountMax() override {
+    return channel_ == NgxChannel::Vulkan ? vulkan_.multiFrameCountMax() : multiFrameCountMax_;
+  }
   NVSDK_NGX_Parameter* capabilities() override {
+    if (channel_ == NgxChannel::Vulkan) return vulkan_.capabilities();
     return runtimeCapabilities_ ? runtimeCapabilities_ : &capabilities_;
   }
   bool capabilitiesHostOwned() const override { return true; }
@@ -316,8 +331,13 @@ class MfgProvider final : public NgxProvider {
   }
 
   void releaseFeature(NgxDlssgFeature& feature) override {
+    if (channel_ == NgxChannel::Vulkan) {
+      vulkan_.releaseFeature(feature);
+      return;
+    }
     if (feature.handle && exports_.releaseFeature) exports_.releaseFeature(feature.handle);
     if (feature.params) delete feature.params;
+    if (feature_.handle && feature_.handle == feature.handle) feature_ = NgxDlssgFeature{};
     feature = NgxDlssgFeature{};
   }
 
@@ -333,7 +353,69 @@ class MfgProvider final : public NgxProvider {
     return exports_.evaluateFeature(list, feature.handle, p, nullptr);
   }
 
+  bool createFeatureVulkan(VkCommandBuffer cmd, uint32_t width, uint32_t height,
+                           VkFormat backbufferFormat, NgxDlssgFeature& out,
+                           std::string& error) override {
+    return vulkan_.createFeature(cmd, width, height, backbufferFormat, out, error);
+  }
+  NVSDK_NGX_Result evaluateVulkan(VkCommandBuffer cmd, NgxDlssgFeature& feature,
+                                  NVSDK_NGX_VK_DLSSG_Eval_Params& eval,
+                                  NVSDK_NGX_DLSSG_Opt_Eval_Params& opt) override {
+    return vulkan_.evaluate(cmd, feature, eval, opt);
+  }
+
  private:
+  // Vulkan NGX channel: same provider discovery/loading, Ampere gate and SM86 preparation as the
+  // D3D12 path, but the device identity comes from the Vulkan physical device's LUID and Init /
+  // capabilities / create / evaluate run through the NVSDK_NGX_VULKAN_* exports.
+  bool activateVulkan(const NgxProviderConfig& config, std::string& error) {
+    logEnabled_ = config.log;
+    if (!loadProvider(config, error)) return false;
+    LUID luid{};
+    if (!QueryVulkanAdapterLuid(config.vulkan, luid, error)) return false;
+    if (logEnabled_) ampere_gpu::SetLogCallback(&ampereLog);
+    if (!ampere_gpu::ObserveAdapterLuid(luid, L"vulkan")) {
+      error = "vdlssg: provider mfg: the Vulkan device is not an RTX 20/30 (SM86) adapter (" +
+              describeAmpereFailure() + ")";
+      return false;
+    }
+    if (!ampere_provider_arch::DetectAndArm()) {
+      error = "vdlssg: provider mfg: ampere_provider_arch could not detect an RTX 20/30 GPU "
+              "via NVAPI (no RTX adapter armed)";
+      return false;
+    }
+    const auto declared = ampere_provider_arch::Declare(module_);
+    if (declared != ampere_provider_arch::Outcome::eDeclared &&
+        declared != ampere_provider_arch::Outcome::eAlreadyDeclared) {
+      error = std::string("vdlssg: provider mfg: Ampere provider declaration failed (") +
+              ampere_provider_arch::OutcomeName(declared) + ")";
+      return false;
+    }
+    countLimitExtended_ = ampere_device_gate::ExtendProviderCountLimit(module_);
+    if (logEnabled_) {
+      logMfg("device count gate: %s",
+             countLimitExtended_ ? "extended to generated count 5" : "not found; keeping native max");
+    }
+    if (!ampere_gpu::PatchProvider(module_, selected_.path.c_str())) {
+      error = "vdlssg: provider mfg: SM86 program preparation failed for " + narrow(selected_.path) +
+              " (" + describeAmpereFailure() + ")";
+      return false;
+    }
+    if (!ampere_gpu::BindProvider(module_)) {
+      error = "vdlssg: provider mfg: binding the prepared provider failed (" +
+              describeAmpereFailure() + ")";
+      return false;
+    }
+    const std::string versionText = describeVersion(selected_.version);
+    const std::wstring versionWide(versionText.begin(), versionText.end());
+    if (!vulkan_.activate(config, module_, runtime_, selected_.path.c_str(), versionWide.c_str(), luid,
+                          countLimitExtended_, logEnabled_, error)) {
+      return false;
+    }
+    channel_ = NgxChannel::Vulkan;
+    active_ = true;
+    return true;
+  }
   bool loadProvider(const NgxProviderConfig& config, std::string& error) {
     if (module_) {
       error = "vdlssg: provider mfg: a previous provider module is still loaded";
@@ -427,6 +509,8 @@ class MfgProvider final : public NgxProvider {
   bool logEnabled_ = false;
   bool initialized_ = false;
   bool active_ = false;
+  NgxChannel channel_ = NgxChannel::D3D12;
+  MfgVulkanBackend vulkan_;
 };
 
 }  // namespace

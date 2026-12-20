@@ -11,6 +11,7 @@
 #include "engines/ngx/ngx_internal.h"
 #include "engines/ngx/ngx_lease.h"
 #include "engines/ngx/ngx_provider.h"
+#include "engines/ngx/mfg/ngx_vk_runner.h"
 #include "engines/ngx/sr_session.h"
 #include "common/cpu_schedule.h"
 #include "nvof/nvof_motion.h"
@@ -60,6 +61,10 @@ struct Impl;
 
 struct NgxSession::Impl : fg::HostSession {
   std::unique_ptr<Gpu> gpu;
+  // mfg provider's Vulkan channel (VDLSSG_CHANNEL=vulkan): owns the private VkDevice and the
+  // CPU<->GPU staging bridge. Null on the D3D12 channel; gpu is null when this is set.
+  std::unique_ptr<NgxVkRunner> vkRunner;
+  NgxChannel channel = NgxChannel::D3D12;
   std::unique_ptr<NvOfMotion> nvof;
   MotionMode motion = MotionMode::Off;
   HMODULE proxyModule = nullptr;
@@ -220,6 +225,7 @@ struct NgxSession::Impl : fg::HostSession {
 
 
   bool init(const Config& config, std::string& error);
+  bool initVulkan(const Config& config, std::string& error);
   void shutdown();
   // slot < 0 keeps the synchronous shape (slot 0, submit + wait). async = true submits and returns
   // without waiting; the caller waits with Gpu::waitSlot(slot).

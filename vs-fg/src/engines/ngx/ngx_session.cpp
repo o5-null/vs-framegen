@@ -174,6 +174,13 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
   const bool mfgProvider = engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker;
+  // VDLSSG_CHANNEL=vulkan selects the mfg provider's Vulkan NGX channel (private VkDevice + CPU
+  // RGBS upload path). Other engines and the sm86 provider stay on D3D12.
+  channel = NgxChannel::D3D12;
+  if (mfgProvider) {
+    const char* channelEnv = std::getenv("VDLSSG_CHANNEL");
+    if (channelEnv && (channelEnv[0] == 'v' || channelEnv[0] == 'V')) channel = NgxChannel::Vulkan;
+  }
 
   // VDLSSG_ASYNC=0 restores the old submit-and-wait-every-pass shape (output reference).
   const char* asyncEnvValue = std::getenv("VDLSSG_ASYNC");
@@ -203,6 +210,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   quiet = config.quiet;
   g_logEnabled.store(config.log, std::memory_order_relaxed);
   if (!ngxLeaseClaimSlot(engine, error)) return false;
+  if (channel == NgxChannel::Vulkan) return initVulkan(config, error);
 
   // The preset is not an NGX parameter: the proxy reads it from the pack's INI while it installs and
   // pins it for the rest of the process, so the file has to say what this process wants before
@@ -434,6 +442,76 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   if (config.log) FGLOG_I("vdlssg", "NGX: feature created (provider=%s)", providerKindName(providerKind));
   return true;
 }
+// Vulkan channel of the mfg provider: no D3D12 Gpu, no proxy/preset/SR/NVOF. The private VkDevice
+// is picked by adapter LUID (DXGI supplies the same adapter the D3D12 path would pick), the mfg
+// provider initialises on it through the NVSDK_NGX_VULKAN_* exports, and frames cross the boundary
+// as CPU RGBS planes (NgxVkRunner). A failure before the runner is built leaves nothing to release;
+// after it, shutdown() releases the feature, deactivates the provider and destroys the device.
+bool NgxSession::Impl::initVulkan(const Config& config, std::string& error) {
+  if (config.srWidth) {
+    error = "vdlssg: the mfg Vulkan channel does not support DLSS super resolution (sr=) yet";
+    return false;
+  }
+  if (motion == MotionMode::Nvof) {
+    error = "vdlssg: the mfg Vulkan channel does not support NVOF motion; use motion=off or a clip";
+    return false;
+  }
+  ComPtr<IDXGIAdapter1> adapter;
+  if (!resolveAdapterLocal(config, adapter, error)) return false;
+  DXGI_ADAPTER_DESC1 desc{};
+  if (!adapter || FAILED(adapter->GetDesc1(&desc))) {
+    error = "vdlssg: vulkan channel: could not read the adapter LUID";
+    return false;
+  }
+  vkRunner.reset(new NgxVkRunner());
+  if (!vkRunner->init(desc.AdapterLuid, width, height, motionWidth, motionHeight, error)) {
+    vkRunner.reset();
+    return false;
+  }
+  vkRunner->setColorBuffersHDR(std::getenv("VDLSSG_HDR_RGB10") != nullptr);
+  provider = createNgxProvider(providerKind);
+  if (!provider) {
+    error = "vdlssg: provider mfg is not available in this build";
+    return false;
+  }
+  NgxProviderConfig pc;
+  pc.proxyDir = config.proxyDir;
+  pc.log = config.log;
+  pc.channel = NgxChannel::Vulkan;
+  pc.vulkan = vkRunner->vkDevice();
+  if (!provider->activate(pc, error)) return false;
+  ngxLease = ngxLeaseHandle();
+  capsHostOwned = provider->capabilitiesHostOwned();
+  capabilities = provider->capabilities();
+  int maxInterp = 1;
+  if (capabilities && !NVSDK_NGX_FAILED(capabilities->Get(
+                          NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &maxInterp)) &&
+      maxInterp > 0) {
+    multiFrameCountMax = uint32_t(maxInterp);
+  } else {
+    multiFrameCountMax = 1;
+  }
+  const uint32_t providerMax = provider->multiFrameCountMax();
+  if (providerMax > 0) multiFrameCountMax = providerMax;
+  NgxDlssgFeature createdFeature;
+  if (!vkRunner->createFeature(*provider, width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               createdFeature, error)) {
+    return false;
+  }
+  if (!createdFeature.handle) {
+    error = "vdlssg: provider mfg: Vulkan CreateFeature returned no handle";
+    return false;
+  }
+  featureHandle = createdFeature;
+  feature = featureHandle.handle;
+  params = featureHandle.params;
+  if (config.log) {
+    FGLOG_I("vdlssg", "NGX: feature created (provider=%s, channel=vulkan, multiFrameCountMax=%u)",
+            providerKindName(providerKind), unsigned(multiFrameCountMax));
+  }
+  return true;
+}
+
 void NgxSession::Impl::shutdown() {
   // Drop any prefetched pass before the feature and the GPU go away. The scheduler's reset
   // already waits the ring slot and calls hostDrain() (Gpu::drain).
@@ -467,6 +545,8 @@ void NgxSession::Impl::shutdown() {
     provider->deactivate();
     provider.reset();
   }
+  // Destroy the private Vulkan device only after the provider's Vulkan Shutdown1 ran on it.
+  vkRunner.reset();
   if (ngxLease) {
     ngxLeaseRelease(ngxLease);
     ngxLease = nullptr;

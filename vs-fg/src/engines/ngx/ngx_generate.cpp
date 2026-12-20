@@ -96,6 +96,29 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     refit(curMv, s.affineCur);
   }
 
+  // mfg provider's Vulkan channel: CPU RGBS planes only. The pair caches mirror those of the host
+  // scheduler (seed pass once per pair, follow-ups reuse the uploaded pair), so a seek or an
+  // out-of-order request re-seeds instead of trusting a stale VkImage.
+  if (s.vkRunner) {
+    if (format.space != fg::ColorSpace::Rgb) {
+      error = "vdlssg: the mfg Vulkan channel supports RGBS frames only";
+      return false;
+    }
+    const bool nextPair = s.lastPairValid && pairIndex == s.lastPairIndex + 1;
+    const bool samePair = s.pairSeeded && pairIndex == s.seededPairIndex;
+    if (!s.vkRunner->generate(*s.provider, s.featureHandle, prev, cur, prevMv, curMv, format,
+                              s.mvWidth, s.mvHeight, s.camera, s.affinePrev, s.affineCur,
+                              multiFrameCount, multiFrameIndex, samePair, nextPair, out, result,
+                              s.frameId, error)) {
+      return false;
+    }
+    s.lastPairIndex = pairIndex;
+    s.lastPairValid = true;
+    s.seededPairIndex = pairIndex;
+    s.pairSeeded = true;
+    return true;
+  }
+
   // The packed layout is fixed, but the matrix/range can change with the source frame's properties.
   // Refresh the shader constants before either pass so pass 2 uses this frame's encoding.
   if (s.gpu->yuv420Enabled()) s.gpu->setYuvColor(format);
@@ -133,6 +156,10 @@ bool NgxSession::generateTextures(void* prev, void* cur, uint64_t streamId, int6
   }
   if (!prev || !cur || !out) {
     error = "vdlssg: shared texture handles are null";
+    return false;
+  }
+  if (!s.gpu) {
+    error = "vdlssg: the mfg Vulkan channel does not support shared texture generation (CPU RGBS frames only)";
     return false;
   }
   if (multiFrameCount < 1) multiFrameCount = 1;
@@ -244,6 +271,10 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
   }
   if (!prev || !cur || !outs || outCount == 0) {
     error = "vdlssg: shared texture arguments are invalid";
+    return false;
+  }
+  if (!s.gpu) {
+    error = "vdlssg: the mfg Vulkan channel does not support shared texture generation (CPU RGBS frames only)";
     return false;
   }
   // One intermediate frame is a legal request: multiFrameCount = 1 puts index 1 at the midpoint.

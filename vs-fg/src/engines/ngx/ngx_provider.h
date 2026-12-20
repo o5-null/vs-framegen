@@ -15,8 +15,12 @@
 // reshaping this interface.
 #pragma once
 
+#include <vulkan/vulkan.h>
+
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers_dlssg.h>
+#include <nvsdk_ngx_vk.h>
+#include <nvsdk_ngx_helpers_dlssg_vk.h>
 #include <dxgiformat.h>
 
 #include <cstdint>
@@ -38,8 +42,18 @@ const char* providerKindName(NgxProviderKind kind);
 bool parseProviderKind(const std::string& text, NgxProviderKind& out);
 
 enum class NgxChannel {
-  D3D12,  // the only implemented channel; the session's device/command-list model is D3D12
-  Vulkan  // reserved: a Vulkan NGX channel would be selected here once the session supports it
+  D3D12,  // session's D3D12 device/command-list model (Sm86 pack and mfg provider)
+  Vulkan  // mfg provider's Vulkan NGX channel (session creates a small private VkDevice)
+};
+
+// Vulkan handles handed to a provider that runs on NgxChannel::Vulkan. The session owns the
+// instance/device and keeps them alive for the whole provider lifetime.
+struct NgxVulkanDevice {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  PFN_vkGetInstanceProcAddr gipa = nullptr;
+  PFN_vkGetDeviceProcAddr gdpa = nullptr;
 };
 
 // Everything activate() needs: which device, which pack folder, and whether tracing is on.
@@ -48,6 +62,8 @@ struct NgxProviderConfig {
   std::wstring proxyDir;
   bool log = false;
   NgxChannel channel = NgxChannel::D3D12;
+  // Filled when channel == Vulkan (the session's Vulkan runner supplies these handles).
+  NgxVulkanDevice vulkan{};
 };
 
 // One created DLSS-G feature. The provider owns the underlying NGX handle; the session treats it
@@ -99,6 +115,20 @@ class NgxProvider {
   virtual NVSDK_NGX_Result evaluate(ID3D12GraphicsCommandList* list, NgxDlssgFeature& feature,
                                     NVSDK_NGX_D3D12_DLSSG_Eval_Params& eval,
                                     NVSDK_NGX_DLSSG_Opt_Eval_Params& opt) = 0;
+
+  // Vulkan channel (NgxChannel::Vulkan). CreateFeature records its work into `cmd`, which the
+  // caller submits and waits on. Providers without a Vulkan channel keep these defaults.
+  virtual bool createFeatureVulkan(VkCommandBuffer /*cmd*/, uint32_t /*width*/,
+                                   uint32_t /*height*/, VkFormat /*backbufferFormat*/,
+                                   NgxDlssgFeature& /*out*/, std::string& error) {
+    error = "vdlssg: provider: the Vulkan NGX channel is not implemented for this provider";
+    return false;
+  }
+  virtual NVSDK_NGX_Result evaluateVulkan(VkCommandBuffer /*cmd*/, NgxDlssgFeature& /*feature*/,
+                                          NVSDK_NGX_VK_DLSSG_Eval_Params& /*eval*/,
+                                          NVSDK_NGX_DLSSG_Opt_Eval_Params& /*opt*/) {
+    return NVSDK_NGX_Result_FAIL_FeatureNotSupported;
+  }
 };
 
 // Creates the provider for `kind` (not yet activated; call activate()). Null only for an unknown

@@ -76,9 +76,91 @@ runtime 报告 Ampere 的 `DLSSG.MultiFrameCountMax` 只有 1（仅 2×），原
 36 帧全流程无错（每对源帧 5 个生成帧 slot=1..5/5）；相邻帧 MAD 0.14–0.48（2× 时为 0.78–0.90，
 步长为 1/6 与 1/2 之比），最后输出帧与前一帧相同（与 2× 的收尾约定一致）。
 
+## Vulkan NGX 通道（`VDLSSG_CHANNEL=vulkan`）
+
+mfg provider 支持第二条 NGX 通道：不经过 D3D12 设备，而是自建一套私有 Vulkan 设备，直接调用
+provider 的 `NVSDK_NGX_VULKAN_*` 导出生成帧。默认仍是 D3D12；设环境变量 `VDLSSG_CHANNEL=vulkan`
+（`ngx_session.cpp` 读取 `NgxProviderConfig::channel`）即切到 Vulkan。新增文件（header-only，无需改
+`CMakeLists.txt`）：
+
+- `src/engines/ngx/mfg/vk_dyn.h`：动态加载 `vulkan-1.dll`，实例/设备/队列/命令/内存/图像/读回
+  所需函数指针与最小 Vulkan 结构体声明（不链接 `vulkan-1.lib`，不依赖 Vulkan SDK 头）；
+- `src/engines/ngx/mfg/mfg_vulkan_backend.h`：`InitVulkan`（枚举物理设备，按 mfg 设备门核验出的
+  适配器 LUID 选同一块卡，创建 VkDevice/queue、descriptor pool、allocator 等）、provider 的
+  Vulkan 导出解析与直调封装；
+- `src/engines/ngx/mfg/ngx_vk_runner.h`：帧级执行器（上传、reset/generate pass、读回）；
+  `src/engines/ngx/mfg/ngx_vk_runner_device.h` 拆出设备初始化与资源生命周期（均 header-only）。
+
+### 设备与帧路径
+
+- VapourSynth 侧仍是 CPU 帧（RGBS float32）：`NgxRunner` 不消费 VS Vulkan 导出图像；每对源帧把
+  两个 RGBS 帧（以及 CPU 光流 mvec）上传到私有设备上的 `VkImage`（`VK_FORMAT_R16G16B16A16_SFLOAT`，
+  按 DXGI 枚举值 10 报给 provider），输出读回 RGBS。当前没有 VK 互操作/外部内存路径，先打通
+  CPU 上传版本。
+- 设备扩展：在原有白名单外，把物理设备支持的全部设备扩展都启用（私有设备，不影响核心）。原因：
+  provider 在设备上创建 `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT` 布局，需要
+  `VK_KHR_push_descriptor`，否则 `CreateFeature1` 返回 `0xBAD00002`（`PlatformError`）。
+- 同步：`memoryBarrier` 在 src/dst access 含 `HOST_READ|HOST_WRITE` 时改用
+  `ALL_COMMANDS | VK_PIPELINE_STAGE_HOST_BIT`；上传/读回都加对应 stage 与 host barrier。
+- 会话层（`ngx_session.cpp` / `ngx_session_impl.h` / `ngx_generate.cpp`）：当 provider 激活的通道是
+  Vulkan 时 `s.gpu`（D3D12）为空，`s.vkRunner` 持有 runner；`generate()` 把 RGBS `PlaneView` 交给
+  `vkRunner->generate`，按 pairIndex 复用同对上传（seed 一次，后续 slot 只 evaluate），seek/乱序
+  时重新 seed；slot 语义与 D3D12 相同（`multiFrameCount`/`multiFrameIndex`，多帧上限穿过
+  `capabilities()`）。
+- `generate()` 对非 RGB 色彩空间报 `vdlssg: the mfg Vulkan channel supports RGBS frames only`；
+  `generateTextures` / `generateTexturesMulti`（共享纹理）和 `prepareResident`（GPU 驻留）在该通道
+  返回明确错误（没有 D3D12 设备/CUDA 互操作）。
+
+### Provider 直调（不走 runtime）
+
+Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
+
+1. driver runtime `_nvngx.dll` 的 `NVSDK_NGX_VULKAN_CreateFeature1` 返回 `0xBAD00002`
+   （`NVSDK_NGX_Result_FAIL_PlatformError`，见 `ngxsdk/include/nvsdk_ngx_defs.h:113`），与该调用的
+   Vulkan 侧设备/参数约定不匹配；参考 MFG-Unlocker `dlss5_provider.cpp` 的 `VulkanDirectProvider`，
+   Vulkan 通道改为直接调用 provider 导出：`Init_Ext2`、`AllocateParameters`、`DestroyParameters`、
+   `GetCapabilityParameters`、`PopulateParameters`、`CreateFeature1`、`EvaluateFeature`、
+   `ReleaseFeature`、`Shutdown1`；
+2. provider 的 `Init` 门仍检查调用方模块名（`RtlPcToFileHeader` / `GetModuleHandleExA/W`），因此
+   每次 provider 调用仍包在 `MfgRuntimeScope(runtimeModule)`（thread-local runtime + IAT 调用者
+   重定向）里；`Init_Ext2` 的 `FeatureCommonInfo` 末参传 `nullptr`（传指针会在 provider 内部 fault）。
+   能力引导（`DLSSG.MultiFrameCountMax=5`、`FrameGeneration.Available=1`）和 6× 设备门
+   （`ExtendProviderCountLimit`）与 D3D12 共用。
+
+`CreateFeature1` 的参数键按 `ngxsdk/include/nvsdk_ngx_helpers_dlssg_vk.h` 的
+`NGX_VK_CREATE_DLSSG`：只写 `CreationNodeMask=1`、`VisibilityNodeMask=1`、`Width`、`Height`、
+`DLSSG.BackbufferFormat`；Vulkan 下 BackbufferFormat 仍是 DXGI 枚举值，映射：
+`VK_FORMAT_R16G16B16A16_SFLOAT→10`、`R8G8B8A8_UNORM→28`、`R8G8B8A8_SRGB→29`、
+`B8G8R8A8_UNORM→87`、`A2B10G10R10_UNORM_PACK32→24`。feature 的 `NVSDK_NGX_VK_DLSSG_Eval_Params`
+由 runner 持有 `VkImage`/`VkImageView`/`VkCommandBuffer` 等，资源参数表与 D3D12 同名。
+
+### 验证（RTX 3080 / LUID 0xEE29，R82 核 `C:\msys64\clang64\bin\python.exe`）
+
+`run_one.py`（`sintel_trailer_1080p.mp4` 第 90 帧起，`T_PROVIDER=mfg`、`T_PROXY=<proxy>`、
+`T_MULTI=6`、`T_FRAMES=6`、`VDLSSG_LOG=info`、`VDLSSG_CHANNEL=vulkan`，`runner.py` 包装）：
+
+- 退出码 0；`created node in 0.81s, frames=36`、`frame 0: 1920x1080 fmt=RGBS`、`OK frames=36`、
+  `after release`；
+- 关键日志：`provider mfg: selected ...\proxy\mfg\nvngx_dlssg.dll (version 310.9.16)`、
+  `ampere Ampere vulkan adapter verification: luid=0x000000000000EE29 capability=8.6 verified=1`、
+  `device count gate: extended to generated count 5`、
+  `activated vulkan ...\nvngx_dlssg.dll (version 3, LUID 0x000000000000EE29, multiFrameCountMax=5, runtime=1)`；
+- 帧日志：每对源帧 slot=1/5..5/5（`frame: n=2 src=0/1 slot=2/5 eval_ms=2.14 up_ms=0.00 rb_ms=52.09 wall_ms=54.23`，
+  首槽 `eval_ms=12.42 up_ms=11.20`）；Vulkan 读回当前偏慢（`rb_ms≈50 ms`，D3D12 约 2.4 ms），
+  属同步 staging 读回的已知优化项。
+- 帧数值：`check_multi6.py`（Trim 90–92、`multi=6`）`out frames: 18`，相邻帧 MAD Vulkan
+  `0.319/0.346/0.254/0.291/0.156/0.488/0.303/0.308/0.221/0.269/0.137/0.441`（12–17 为 0），
+  D3D12 `1-2..11-12` 为 `0.334/0.226/0.290/0.146/0.393/0.305/0.308/0.220/0.271/0.136/0.435`；
+  `compare_first.py`：源帧位置 `out[0]/out[6]/out[12]` 与对应源帧 MAD 均 0.000，插帧误差
+  Vulkan `out[5] vs src[1]=0.391`、`out[11] vs src[2]=0.441`，D3D12 为 `0.393`/`0.435`。
+- D3D12 回归（不设 `VDLSSG_CHANNEL`，同 env）：退出码 0、`frames=36`、slot=1/5..5/5、日志
+  `activated ... (version 310.9.16, ..., multiFrameCountMax=5, ngx=0x00000001)`，MAD 与上一致。
+
 ## 限制
 
-- 仅 D3D12 通道（Vulkan 通道未实现）；
+- Vulkan 通道仅支持 CPU RGBS 帧（上传/读回），不支持 shared texture 路径、GPU 驻留、SR、NVOF 与
+  非 RGB 色彩空间；D3D12 通道保持原行为；
+- Vulkan 读回目前是同步 staging（`rb_ms≈50 ms`），性能优化留待后续（异步读回/GPU 侧回写）；
 - 一个 provider 一个 feature；DLSS 超分仍走 Sm86，mfg 会话拒绝 SR；
 - provider / runtime DLL 进程内常驻；
 - 6× 仅在 provider 310.9.16 上实测；其他版本若缺少 modern 门模式则回退原生上限。
