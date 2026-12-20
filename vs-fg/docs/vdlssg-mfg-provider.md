@@ -93,22 +93,27 @@ provider 的 `NVSDK_NGX_VULKAN_*` 导出生成帧。`provider=mfg` 时默认走 
 
 ### 设备与帧路径
 
-- VapourSynth 侧仍是 CPU 帧（RGBS float32）：`NgxRunner` 不消费 VS Vulkan 导出图像；每对源帧把
-  两个 RGBS 帧（以及 CPU 光流 mvec）上传到私有设备上的 `VkImage`（`VK_FORMAT_R16G16B16A16_SFLOAT`，
-  按 DXGI 枚举值 10 报给 provider），输出读回 RGBS。当前没有 VK 互操作/外部内存路径，先打通
-  CPU 上传版本。
+- VapourSynth 侧仍是 CPU 帧（RGBS float32 或平面 YUV，8/10/12/16-bit）：`NgxRunner` 不消费 VS
+  Vulkan 导出图像；每对源帧把两个帧（以及 CPU 光流 mvec）上传到私有设备上的 `VkImage`
+  （`VK_FORMAT_R16G16B16A16_SFLOAT`，按 DXGI 枚举值 10 报给 provider），输出读回同格式。YUV 走
+  `common/yuv.h`（`yuvRowToRgb` 逐行转 float RGB 再走 F16C 打包；读回复用 D3D12 的
+  融合 half→YUV 算术：luma 逐像素、chroma 做 subW×subH 块平均）。当前没有 VK 互操作/外部内存路径，
+  先打通 CPU 上传版本。
+- HDR 语义与 D3D12 通道对齐（`ngx_color_io.cpp` 上传/读回）：默认 RGBA16F 缓冲存线性光——YUV 经
+  `yuv.h` 解码 PQ/HLG，RGBS 在上传 `toLinear`、读回 `fromLinear`；设 `VDLSSG_HDR_RGB10` 时按 HDR10
+  约定置 `DLSSG.ColorBuffersHDR`、缓冲存 PQ/HLG code 值——RGBS 原样，YUV 上传 `fromLinear` 回
+  code 值、读回不再 `fromLinear`（与 D3D12 的 R10G10B10A2 路径同内容，仅缓冲精度为 half）。
 - 设备扩展：在原有白名单外，把物理设备支持的全部设备扩展都启用（私有设备，不影响核心）。原因：
   provider 在设备上创建 `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT` 布局，需要
   `VK_KHR_push_descriptor`，否则 `CreateFeature1` 返回 `0xBAD00002`（`PlatformError`）。
 - 同步：`memoryBarrier` 在 src/dst access 含 `HOST_READ|HOST_WRITE` 时改用
   `ALL_COMMANDS | VK_PIPELINE_STAGE_HOST_BIT`；上传/读回都加对应 stage 与 host barrier。
 - 会话层（`ngx_session.cpp` / `ngx_session_impl.h` / `ngx_generate.cpp`）：当 provider 激活的通道是
-  Vulkan 时 `s.gpu`（D3D12）为空，`s.vkRunner` 持有 runner；`generate()` 把 RGBS `PlaneView` 交给
-  `vkRunner->generate`，按 pairIndex 复用同对上传（seed 一次，后续 slot 只 evaluate），seek/乱序
-  时重新 seed；slot 语义与 D3D12 相同（`multiFrameCount`/`multiFrameIndex`，多帧上限穿过
-  `capabilities()`）。
-- `generate()` 对非 RGB 色彩空间报 `vdlssg: the mfg Vulkan channel supports RGBS frames only`；
-  `generateTextures` / `generateTexturesMulti`（共享纹理）和 `prepareResident`（GPU 驻留）在该通道
+  Vulkan 时 `s.gpu`（D3D12）为空，`s.vkRunner` 持有 runner；`generate()` 把 `PlaneView`（RGBS 或
+  平面 YUV）交给 `vkRunner->generate`，按 pairIndex 复用同对上传（seed 一次，后续 slot 只
+  evaluate），seek/乱序时重新 seed；slot 语义与 D3D12 相同（`multiFrameCount`/`multiFrameIndex`，
+  多帧上限穿过 `capabilities()`）。
+- `generateTextures` / `generateTexturesMulti`（共享纹理）和 `prepareResident`（GPU 驻留）在该通道
   返回明确错误（没有 D3D12 设备/CUDA 互操作）。
 
 ### Provider 直调（不走 runtime）
@@ -169,11 +174,19 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   - `multi=6`（75 个插帧）：sm86 wall 中位 `10 ms`（均值 `14–15`，gpu `6–8`+cp `4`，批处理重叠），端到端 `52–56 fps`；
     mfg Vulkan wall 中位 `13–15 ms`（均值 `15–16`，eval `7`+rb `6–7` 逐帧），端到端 `50–57 fps`；
   - 创建节点：mfg `0.75–0.9 s`，sm86 `4.0–4.4 s`；sm86 测试进程退出时 teardown 崩溃（`-1073741819`），结果行完整。
+- YUV 支持（`yuv_test.py`，1080p Trim 90–96、`multi=2`、16 帧抽样每平面每 `w//64` 像素，Vulkan 默认通道
+  对 `VDLSSG_CHANNEL=d3d12`）：
+  - YUV420P8（`sintel_trailer_1080p.mp4`）：两通道输出逐帧一致（MAD 0，maxdiff 0）；
+  - RGBS 回归（同上 SDR）：两通道逐帧一致（MAD 0，maxdiff 0）；
+  - YUV420P10 PQ（`测试数据\hdr10.mkv` 降到 1920×1080 第 30 帧起）：默认 RGBA16F 路径生成帧
+    MAD ≤ 0.0023、maxdiff 1（10-bit 1 LSB）；`VDLSSG_HDR_RGB10=1` 路径生成帧 MAD ≈ 0.19、
+    首帧 maxdiff 7（D3D12 走 10-bit 缓冲量化、Vulkan 走 half 缓冲的精度差）；
+  - RGBS PQ（同源，`T_MATRIX=2020ncl`）：两通道逐帧一致（MAD 0，maxdiff 0）。
 
 ## 限制
 
-- Vulkan 通道仅支持 CPU RGBS 帧（上传/读回），不支持 shared texture 路径、GPU 驻留、SR、NVOF 与
-  非 RGB 色彩空间；D3D12 通道保持原行为；
+- Vulkan 通道仅支持 CPU 帧（RGBS 或平面 YUV，上传/读回），不支持 shared texture 路径、GPU 驻留、
+  SR、NVOF；D3D12 通道保持原行为；
 - Vulkan 读回目前是同步 staging（`rb_ms≈1.6–2.1 ms`，`HOST_CACHED` 主机内存 + 持久线程池 + AVX2/F16C
   pack/unpack；初版未加该标志时读回约 50–76 ms）；异步读回/GPU 侧回写留待后续；
 - 一个 provider 一个 feature；DLSS 超分仍走 Sm86，mfg 会话拒绝 SR；

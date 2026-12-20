@@ -174,7 +174,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
   const bool mfgProvider = engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker;
-  // The mfg provider prefers its Vulkan NGX channel (private VkDevice + CPU RGBS upload path);
+  // The mfg provider prefers its Vulkan NGX channel (private VkDevice + CPU frame upload path);
   // VDLSSG_CHANNEL=d3d12 opts back to the D3D12 channel. Other engines and the sm86 provider
   // stay on D3D12.
   channel = NgxChannel::D3D12;
@@ -447,7 +447,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
 // Vulkan channel of the mfg provider: no D3D12 Gpu, no proxy/preset/SR/NVOF. The private VkDevice
 // is picked by adapter LUID (DXGI supplies the same adapter the D3D12 path would pick), the mfg
 // provider initialises on it through the NVSDK_NGX_VULKAN_* exports, and frames cross the boundary
-// as CPU RGBS planes (NgxVkRunner). A failure before the runner is built leaves nothing to release;
+// as CPU frames (NgxVkRunner). A failure before the runner is built leaves nothing to release;
 // after it, shutdown() releases the feature, deactivates the provider and destroys the device.
 bool NgxSession::Impl::initVulkan(const Config& config, std::string& error) {
   if (config.srWidth) {

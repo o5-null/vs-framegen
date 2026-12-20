@@ -1,8 +1,9 @@
 #pragma once
 // Private Vulkan device and CPU <-> GPU bridge for the mfg provider's Vulkan NGX channel.
 //
-// vs-fg has no Vulkan frame bridge: VapourSynth frames reach the session as CPU RGBS planes, and
-// the Vulkan OpenCL/CUDA interop paths belong to other engines. This runner therefore owns a small
+// vs-fg has no Vulkan frame bridge: VapourSynth frames reach the session as CPU planes (RGBS
+// float planes or planar YUV, as every other engine's CPU path), and the Vulkan OpenCL/CUDA
+// interop paths belong to other engines. This runner therefore owns a small
 // private VkInstance/VkPhysicalDevice/VkDevice (picked by adapter LUID so it matches the D3D12
 // adapter the Ampere gate verified), keeps the engine's inputs and output in device-local images
 // (RGBA16F colour/output, R32F depth = 0.5, RG16F motion = 0 or the caller's clip, 4-byte disable
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "common/fg_types.h"
+#include "common/yuv.h"
 #include "engines/ngx/mfg/vk_dyn.h"
 #include "engines/ngx/ngx_internal.h"
 #include "engines/ngx/ngx_provider.h"
@@ -96,9 +98,9 @@ class NgxVkRunner {
   void copyImageToBuffer(VkImage image, VkBuffer buffer, uint32_t w, uint32_t h);
   void copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize size);
 
-  void packColor(const fg::PlaneView& frame, uint16_t* dst);
+  void packColor(const fg::PlaneView& frame, const fg::ColorFormat& format, uint16_t* dst);
   void packMotion(const fg::PlaneView& mv, uint16_t* dst, uint32_t fieldW, uint32_t fieldH);
-  void unpackColor(const fg::PlaneSink& sink);
+  void unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format);
   bool recordResetPass(NgxProvider& provider, NgxDlssgFeature& feature,
                        NVSDK_NGX_VK_DLSSG_Eval_Params& eval, int camera, const float* affine,
                        uint64_t& frameId, std::string& error);
@@ -236,14 +238,58 @@ inline void NgxVkRunner::copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize siz
   api_.cmdCopyBuffer(cmd_, src, dst, 1, &region);
 }
 
-inline void NgxVkRunner::packColor(const fg::PlaneView& frame, uint16_t* dst) {
+inline void NgxVkRunner::packColor(const fg::PlaneView& frame, const fg::ColorFormat& format,
+                                   uint16_t* dst) {
   const __m128i alpha = _mm_set1_epi16(0x3C00);  // 1.0 in half
+  const bool yuv = format.isYuv();
+  const bool hdr = fg::transferIsHdr(format.transfer);
+  const int transfer = format.transfer;
+  // Colour-buffer convention, kept in step with the D3D12 path (ngx_color_io.cpp):
+  //  - RGBA16F (default): linear light. yuv.h already decodes PQ/HLG; RGBS arrives still encoded and
+  //    is decoded here with toLinear().
+  //  - VDLSSG_HDR_RGB10 (rgb10_): DLSSG.ColorBuffersHDR is set and the buffer holds PQ/HLG code
+  //    values (the HDR10 convention). RGBS is already code; yuv.h's linear output is re-encoded.
+  const bool decodeRgb = hdr && !yuv && !rgb10_;
+  const bool encodeYuv = hdr && yuv && rgb10_;
+  const bool curve = decodeRgb || encodeYuv;
+  const fg::YuvQuant quant = yuv ? fg::yuvQuant(format.bits, format.fullRange) : fg::YuvQuant{};
+  const fg::YuvCoefficients co = yuv ? fg::yuvCoefficients(format.matrix) : fg::YuvCoefficients{};
   vkmfg::parallelRows(height_, [&](uint32_t y0, uint32_t y1) {
+    // YUV rows are converted into float RGB first, so the packing loop below reads the same layout
+    // for either input kind.
+    std::vector<float> rgb(yuv ? size_t(width_) * 3 : 0);
+    float* rowR = yuv ? rgb.data() : nullptr;
+    float* rowG = yuv ? rgb.data() + width_ : nullptr;
+    float* rowB = yuv ? rgb.data() + size_t(width_) * 2 : nullptr;
     for (uint32_t y = y0; y < y1; ++y) {
-      const float* r = reinterpret_cast<const float*>(frame.data[0] + ptrdiff_t(y) * frame.stride[0]);
-      const float* g = reinterpret_cast<const float*>(frame.data[1] + ptrdiff_t(y) * frame.stride[1]);
-      const float* b = reinterpret_cast<const float*>(frame.data[2] + ptrdiff_t(y) * frame.stride[2]);
+      const float* r;
+      const float* g;
+      const float* b;
+      if (yuv) {
+        yuvRowToRgb(frame, format, int(width_), int(height_), int(y), quant, co, rowR, rowG,
+                          rowB);
+        r = rowR;
+        g = rowG;
+        b = rowB;
+      } else {
+        r = reinterpret_cast<const float*>(frame.data[0] + ptrdiff_t(y) * frame.stride[0]);
+        g = reinterpret_cast<const float*>(frame.data[1] + ptrdiff_t(y) * frame.stride[1]);
+        b = reinterpret_cast<const float*>(frame.data[2] + ptrdiff_t(y) * frame.stride[2]);
+      }
       uint16_t* d = dst + size_t(y) * width_ * 4;
+      if (curve) {
+        // HDR curve applied per channel; same scalar toLinear/fromLinear loop the D3D12 upload uses.
+        const auto cv = [&](float v) {
+          return decodeRgb ? fg::toLinear(transfer, v) : fg::fromLinear(transfer, v);
+        };
+        for (uint32_t x = 0; x < width_; ++x) {
+          d[4 * x + 0] = vkmfg::floatToHalf(cv(r[x]));
+          d[4 * x + 1] = vkmfg::floatToHalf(cv(g[x]));
+          d[4 * x + 2] = vkmfg::floatToHalf(cv(b[x]));
+          d[4 * x + 3] = 0x3C00u;  // alpha = 1.0
+        }
+        continue;
+      }
       uint32_t x = 0;
       // 8 pixels at a time: F16C converts r/g/b to half, unpack/shuffle interleaves RGBA16F.
       for (; x + 8 <= width_; x += 8) {
@@ -289,9 +335,69 @@ inline void NgxVkRunner::packMotion(const fg::PlaneView& mv, uint16_t* dst, uint
   });
 }
 
-inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink) {
+inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format) {
   const auto* src = static_cast<const uint16_t*>(readPtr_);
   const size_t rowWords = size_t(width_) * 4;
+  if (format.isYuv()) {
+    // Fused RGBA16F -> planar YUV with the same arithmetic as the D3D12 readback
+    // (ngx_color_io.cpp ReadbackColorImpl): luma per pixel, chroma as a box average of each
+    // subW x subH block. Linear light only goes back through the transfer curve when the buffer
+    // holds linear light (not the VDLSSG_HDR_RGB10 code-value convention).
+    const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
+    const fg::YuvCoefficients co = fg::yuvCoefficients(format.matrix);
+    const bool hdr = fg::transferIsHdr(format.transfer) && !rgb10_;
+    const int transfer = format.transfer;
+    const auto enc = [&](float v) { return hdr ? fg::fromLinear(transfer, v) : v; };
+    const int subW = format.subW, subH = format.subH;
+    const int chromaWidth = int((width_ + uint32_t(subW) - 1) / uint32_t(subW));
+    const int chromaHeight = int((height_ + uint32_t(subH) - 1) / uint32_t(subH));
+    const int bytes = format.bytesPerSample();
+    vkmfg::parallelRows(uint32_t(chromaHeight), [&](uint32_t c0, uint32_t c1) {
+      for (uint32_t cy = c0; cy < c1; ++cy) {
+        const uint32_t y0 = cy * uint32_t(subH);
+        const uint32_t rows = (y0 + uint32_t(subH) <= height_) ? uint32_t(subH) : height_ - y0;
+        for (int cx = 0; cx < chromaWidth; ++cx) {
+          const uint32_t x0 = uint32_t(cx) * uint32_t(subW);
+          const uint32_t cols = (x0 + uint32_t(subW) <= width_) ? uint32_t(subW) : width_ - x0;
+          float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+          for (uint32_t dy = 0; dy < rows; ++dy) {
+            const uint32_t y = y0 + dy;
+            const uint16_t* s = src + size_t(y) * rowWords + size_t(x0) * 4;
+            for (uint32_t dx = 0; dx < cols; ++dx) {
+              // One 64-bit load = one pixel's RGBA halves; F16C converts all four in one step.
+              const __m128 f =
+                  _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + dx * 4)));
+              alignas(16) float p[4];
+              _mm_store_ps(p, f);
+              const float r = enc(p[0]), g = enc(p[1]), b = enc(p[2]);
+              const float Y = co.kr * r + co.kg * g + co.kb * b;
+              fg::yuvStoreSample(sink.data[0], sink.stride[0], int(x0 + dx), int(y), bytes,
+                                 fg::yuvWriteClamp(quant.lumaOutOffset + Y * quant.lumaOutScale,
+                                                   quant.maxValue));
+              sr += r;
+              sg += g;
+              sb += b;
+            }
+          }
+          const float inv = 1.0f / float(rows * cols);
+          const float R = sr * inv, G = sg * inv, B = sb * inv;
+          const float Y = co.kr * R + co.kg * G + co.kb * B;
+          const float cb = (B - Y) / (2.0f * (1.0f - co.kb));
+          const float cr = (R - Y) / (2.0f * (1.0f - co.kr));
+          fg::yuvStoreSample(sink.data[1], sink.stride[1], cx, int(cy), bytes,
+                             fg::yuvWriteClamp(quant.chromaOutOffset + cb * quant.chromaOutScale,
+                                               quant.maxValue));
+          fg::yuvStoreSample(sink.data[2], sink.stride[2], cx, int(cy), bytes,
+                             fg::yuvWriteClamp(quant.chromaOutOffset + cr * quant.chromaOutScale,
+                                               quant.maxValue));
+        }
+      }
+    });
+    return;
+  }
+  // RGBS float planes; the transfer curve is put back when the buffer holds linear light.
+  const bool hdr = fg::transferIsHdr(format.transfer) && !rgb10_;
+  const int transfer = format.transfer;
   // Byte masks that pick the R/G/B halves of the two pixels packed in one 16-byte load.
   const __m128i maskR = _mm_setr_epi8(0, 1, 8, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
   const __m128i maskG = _mm_setr_epi8(2, 3, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -325,6 +431,13 @@ inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink) {
         r[x] = vkmfg::halfToFloat(s[4 * x + 0]);
         g[x] = vkmfg::halfToFloat(s[4 * x + 1]);
         b[x] = vkmfg::halfToFloat(s[4 * x + 2]);
+      }
+      if (hdr) {
+        for (uint32_t x2 = 0; x2 < width_; ++x2) {
+          r[x2] = fg::fromLinear(transfer, r[x2]);
+          g[x2] = fg::fromLinear(transfer, g[x2]);
+          b[x2] = fg::fromLinear(transfer, b[x2]);
+        }
       }
     }
   });
@@ -436,10 +549,6 @@ inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& featur
     error = "vdlssg: vulkan channel: the runner is not initialised";
     return false;
   }
-  if (format.space != fg::ColorSpace::Rgb) {
-    error = "vdlssg: vulkan channel supports RGBS (float RGB) frames only";
-    return false;
-  }
   // Stack descriptors stay valid for the synchronous EvaluateFeature calls inside this function.
   NVSDK_NGX_Resource_VK resColor =
       imageViewResource(color_.view, color_.image, VK_FORMAT_R16G16B16A16_SFLOAT, width_, height_, false);
@@ -468,7 +577,7 @@ inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& featur
     const auto up0 = std::chrono::steady_clock::now();
     if (!nextPair) {
       // New pair, not adjacent to the cached one: upload prev and run a reset pass on it.
-      packColor(prev, static_cast<uint16_t*>(colorUpPtr_));
+      packColor(prev, format, static_cast<uint16_t*>(colorUpPtr_));
       if (prevMv) packMotion(*prevMv, static_cast<uint16_t*>(motionUpPtr_), mvWidth, mvHeight);
       if (!beginCommand(error)) return false;
       memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -495,7 +604,7 @@ inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& featur
     uploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - up0).count();
     // Current frame upload + pair evaluate + readback copy in one submission.
     const auto ev0 = std::chrono::steady_clock::now();
-    packColor(cur, static_cast<uint16_t*>(colorUpPtr_));
+    packColor(cur, format, static_cast<uint16_t*>(colorUpPtr_));
     if (curMv) packMotion(*curMv, static_cast<uint16_t*>(motionUpPtr_), mvWidth, mvHeight);
     if (!beginCommand(error)) return false;
     memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -523,7 +632,7 @@ inline bool NgxVkRunner::generate(NgxProvider& provider, NgxDlssgFeature& featur
   const uint32_t disable = disableReadPtr_ ? *reinterpret_cast<const volatile uint32_t*>(disableReadPtr_) : 0u;
   result.suppressed = (disable != 0) && mfCount <= 1;
   const auto rb0 = std::chrono::steady_clock::now();
-  if (!result.suppressed) unpackColor(out);
+  if (!result.suppressed) unpackColor(out, format);
   result.readbackMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rb0).count();
   result.uploadMs = uploadMs;
   result.evaluateMs = evaluateMs;

@@ -96,14 +96,11 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     refit(curMv, s.affineCur);
   }
 
-  // mfg provider's Vulkan channel: CPU RGBS planes only. The pair caches mirror those of the host
-  // scheduler (seed pass once per pair, follow-ups reuse the uploaded pair), so a seek or an
-  // out-of-order request re-seeds instead of trusting a stale VkImage.
+  // mfg provider's Vulkan channel: CPU planes only (RGBS or planar YUV; the runner converts YUV to
+  // and from float RGB on the host). The pair caches mirror those of the host scheduler (seed pass
+  // once per pair, follow-ups reuse the uploaded pair), so a seek or an out-of-order request
+  // re-seeds instead of trusting a stale VkImage.
   if (s.vkRunner) {
-    if (format.space != fg::ColorSpace::Rgb) {
-      error = "vdlssg: the mfg Vulkan channel supports RGBS frames only";
-      return false;
-    }
     const bool nextPair = s.lastPairValid && pairIndex == s.lastPairIndex + 1;
     const bool samePair = s.pairSeeded && pairIndex == s.seededPairIndex;
     if (!s.vkRunner->generate(*s.provider, s.featureHandle, prev, cur, prevMv, curMv, format,
@@ -159,7 +156,7 @@ bool NgxSession::generateTextures(void* prev, void* cur, uint64_t streamId, int6
     return false;
   }
   if (!s.gpu) {
-    error = "vdlssg: the mfg Vulkan channel does not support shared texture generation (CPU RGBS frames only)";
+    error = "vdlssg: the mfg Vulkan channel does not support shared texture generation (CPU frames only)";
     return false;
   }
   if (multiFrameCount < 1) multiFrameCount = 1;
@@ -274,7 +271,7 @@ bool NgxSession::generateTexturesMulti(void* prev, void* cur, uint64_t streamId,
     return false;
   }
   if (!s.gpu) {
-    error = "vdlssg: the mfg Vulkan channel does not support shared texture generation (CPU RGBS frames only)";
+    error = "vdlssg: the mfg Vulkan channel does not support shared texture generation (CPU frames only)";
     return false;
   }
   // One intermediate frame is a legal request: multiFrameCount = 1 puts index 1 at the midpoint.
