@@ -164,6 +164,17 @@ bool loadSm86Proxy(const std::wstring& proxyDir, HMODULE& module, std::string& e
 }
 
 bool NgxSession::Impl::init(const Config& config, std::string& error) {
+  // Resolve the provider kind first: the MfgUnlocker provider brings its own NGX runtime and must
+  // not load the sm86 proxy or write the preset INI (that path is Sm86 only).
+  providerKind = NgxProviderKind::Sm86;
+  if (engine == Engine::Dlss && !config.provider.empty()) {
+    if (!parseProviderKind(config.provider, providerKind)) {
+      error = std::string("vdlssg: unknown provider \"") + config.provider + "\"";
+      return false;
+    }
+  }
+  const bool mfgProvider = engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker;
+
   // VDLSSG_ASYNC=0 restores the old submit-and-wait-every-pass shape (output reference).
   const char* asyncEnvValue = std::getenv("VDLSSG_ASYNC");
   asyncEnv = !(asyncEnvValue && *asyncEnvValue && *asyncEnvValue == '0');
@@ -203,7 +214,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // proxy's .rdata fault), and that is what decides whether a crash lives in the proxy or the runtime.
   const bool stockEngine = std::getenv("VDLSSG_NO_PROXY") != nullptr;
   PresetLock presetLock;
-  if (engine == Engine::Dlss && !stockEngine) {
+  if (engine == Engine::Dlss && !stockEngine && !mfgProvider) {
     if (!presetLock.acquire(error)) return false;
     preset = applyPreset(config.proxyDir, config.preset, error);
     if (!error.empty()) return false;
@@ -214,7 +225,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
 
-  if (!stockEngine && !loadSm86Proxy(config.proxyDir, proxyModule, error)) return false;
+  if (!stockEngine && !mfgProvider && !loadSm86Proxy(config.proxyDir, proxyModule, error)) return false;
 
   if (stockEngine && config.log) {
     FGLOG_I("vdlssg", "VDLSSG_NO_PROXY: running on the stock engine (no sm_86 pack)");
@@ -331,18 +342,10 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // The provider seam: capability query + feature create go through it instead of calling
   // ngxLeaseAcquire + NVSDK_NGX_D3D12_GetCapabilityParameters + NGX_D3D12_CREATE_DLSSG inline. The
   // default Sm86 provider performs exactly the calls that used to be here.
-  providerKind = NgxProviderKind::Sm86;
-
-  if (engine == Engine::Dlss && !config.provider.empty()) {
-    if (!parseProviderKind(config.provider, providerKind)) {
-      error = std::string("vdlssg: unknown provider \"") + config.provider + "\"";
-      return false;
-    }
-  }
-  if (engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker) {
-    // The MFG-Unlocker provider owns its own runtime selection: the sm86 proxy is not loaded and
-    // the preset INI does not apply. It is still a skeleton and reports not-implemented in
-    // activate().
+  if (mfgProvider) {
+    // The MFG-Unlocker provider owns its own runtime selection: no sm86 proxy, no preset INI and
+    // no shared NGX lease. Its capability object is host-owned, so only the provider's reported
+    // MultiFrameCountMax is used.
     provider = createNgxProvider(providerKind);
     if (!provider) {
       error = "vdlssg: provider mfg is not available in this build";
@@ -374,23 +377,39 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     if (!provider->activate(pc, error)) return false;
   }
 
-  NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities);
-  if (NVSDK_NGX_FAILED(r)) {
-    error = describe("GetCapabilityParameters", r);
-    return false;
-  }
-
-  int maxInterp = 1;
-  if (!NVSDK_NGX_FAILED(capabilities->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,
-                                          &maxInterp)) &&
-      maxInterp > 0) {
-    multiFrameCountMax = uint32_t(maxInterp);
+  capsHostOwned = provider && provider->capabilitiesHostOwned();
+  if (capsHostOwned) {
+    // The provider owns its capability parameter object (host-owned, never destroyed by the
+    // runtime's DestroyParameters); the session only reads its max frame count back from it.
+    capabilities = provider->capabilities();
+    int maxInterp = 1;
+    if (capabilities && !NVSDK_NGX_FAILED(capabilities->Get(
+                            NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &maxInterp)) &&
+        maxInterp > 0) {
+      multiFrameCountMax = uint32_t(maxInterp);
+    } else {
+      multiFrameCountMax = 1;
+    }
+    const uint32_t providerMax = provider->multiFrameCountMax();
+    if (providerMax > 0) multiFrameCountMax = providerMax;
   } else {
-    // The parameter is optional; without it only the plain 2x midpoint is safe to ask for.
-    multiFrameCountMax = 1;
+    NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities);
+    if (NVSDK_NGX_FAILED(r)) {
+      error = describe("GetCapabilityParameters", r);
+      return false;
+    }
+    int maxInterp = 1;
+    if (!NVSDK_NGX_FAILED(capabilities->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,
+                                            &maxInterp)) &&
+        maxInterp > 0) {
+      multiFrameCountMax = uint32_t(maxInterp);
+    } else {
+      // The parameter is optional; without it only the plain 2x midpoint is safe to ask for.
+      multiFrameCountMax = 1;
+    }
+    const uint32_t providerMax = provider ? provider->multiFrameCountMax() : 0;
+    if (providerMax > 0) multiFrameCountMax = providerMax;
   }
-  const uint32_t providerMax = provider ? provider->multiFrameCountMax() : 0;
-  if (providerMax > 0) multiFrameCountMax = providerMax;
 
   if (!gpu->begin(error)) return false;
   NgxDlssgFeature createdFeature;
@@ -438,9 +457,10 @@ void NgxSession::Impl::shutdown() {
     feature = nullptr;
   }
   if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
-  if (capabilities) NVSDK_NGX_D3D12_DestroyParameters(capabilities);
+  if (capabilities && !capsHostOwned) NVSDK_NGX_D3D12_DestroyParameters(capabilities);
   params = nullptr;
   capabilities = nullptr;
+  capsHostOwned = false;
   // Release this session's reference. NGX itself only comes down when the last holder (this
   // generator or a live SR session) lets go, so neither can strand the other's runtime.
   if (provider) {
@@ -741,7 +761,13 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   eval.pOutputInterpFrame = gpu->outputTexture();
   eval.pOutputDisableInterpolation = gpu->disableTexture();
 
-  params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
+  // The provider path keeps its parameters in a host-owned object (the provider frees nothing);
+  // the Sm86 path still sets the key on the runtime parameter object the runtime allocated.
+  if (provider && provider->kind() == NgxProviderKind::MfgUnlocker) {
+    featureHandle.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
+  } else {
+    params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
+  }
   const auto tEval = std::chrono::steady_clock::now();
   const NVSDK_NGX_Result r =
       provider ? provider->evaluate(gpu->list(), featureHandle, eval, opt)

@@ -70,6 +70,9 @@ struct NgxSession::Impl : fg::HostSession {
   // config.provider or the VDLSSG_PROVIDER environment variable.
   std::unique_ptr<NgxProvider> provider;
   NgxProviderKind providerKind = NgxProviderKind::Sm86;
+  // True when capabilities points at a provider-owned parameter object (MfgUnlocker): the session
+  // must not destroy it via NVSDK_NGX_D3D12_DestroyParameters.
+  bool capsHostOwned = false;
   // The created DLSS-G feature's parameters; owned by the feature, mirrored here for the per-pass
   // BackbufferFrameID update. The NGX handle itself lives inside featureHandle.
   NVSDK_NGX_Parameter* params = nullptr;

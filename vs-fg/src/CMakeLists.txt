@@ -13,7 +13,7 @@
 # VFG_GPU detection.
 
 cmake_minimum_required(VERSION 3.20)
-project(vs_fg LANGUAGES CXX)
+project(vs_fg LANGUAGES C CXX)
 
 # ---------------------------------------------------------------- paths
 function(fg_default var default)
@@ -74,7 +74,10 @@ set(FG_CORE
 # build; the provider sources compile there but the Sm86 provider is never reached for XeSS).
 set(FG_NGX_PROVIDERS
   engines/ngx/ngx_provider.cpp engines/ngx/ngx_provider_sm86.cpp
-  engines/ngx/ngx_provider_mfg.cpp engines/ngx/ngx_provider_mfg_scan.cpp)
+  engines/ngx/ngx_provider_mfg.cpp engines/ngx/ngx_provider_mfg_scan.cpp
+  engines/ngx/mfg/ampere_gpu.cpp engines/ngx/mfg/ampere_mask_transform.cpp
+  engines/ngx/mfg/ampere_provider_arch.cpp engines/ngx/mfg/dlssg_provider_policy.cpp
+  engines/ngx/mfg/third_party/minhook/src/hde/hde64.c)
 
 set(FG_NGX
   engines/ngx/ngx_session.cpp engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
@@ -145,7 +148,7 @@ function(fg_plugin NAME PROFILE VS_INC)
   target_link_libraries(${NAME} PRIVATE
     "${NGX_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
     d3d12 d3d11 dxgi d3dcompiler
-    advapi32 user32 shell32 ole32 version wintrust crypt32)
+    advapi32 user32 shell32 ole32 version wintrust crypt32 bcrypt psapi)
   foreach(dir IN LISTS P_LIBDIRS)
     if(EXISTS "${dir}/vulkan-1.lib")
       target_link_directories(${NAME} PRIVATE "${dir}")

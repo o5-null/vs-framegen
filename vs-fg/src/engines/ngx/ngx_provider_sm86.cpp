@@ -39,14 +39,14 @@ class Sm86Provider final : public NgxProvider {
       ngxLease = ngxLeaseAcquire(config.device, config.proxyDir, config.log, error);
       if (!ngxLease) return false;
     }
-    if (!capabilities) {
-      const NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities);
+    if (!capabilities_) {
+      const NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities_);
       if (NVSDK_NGX_FAILED(r)) {
         error = describeNgx("GetCapabilityParameters", r);
         return false;
       }
       int maxInterp = 1;
-      if (!NVSDK_NGX_FAILED(capabilities->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,
+      if (!NVSDK_NGX_FAILED(capabilities_->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax,
                                               &maxInterp)) &&
           maxInterp > 0) {
         multiFrameCountMax_ = uint32_t(maxInterp);
@@ -59,9 +59,9 @@ class Sm86Provider final : public NgxProvider {
   }
 
   void deactivate() override {
-    if (capabilities) {
-      NVSDK_NGX_D3D12_DestroyParameters(capabilities);
-      capabilities = nullptr;
+    if (capabilities_) {
+      NVSDK_NGX_D3D12_DestroyParameters(capabilities_);
+      capabilities_ = nullptr;
     }
     if (ngxLease) {
       ngxLeaseRelease(ngxLease);
@@ -70,6 +70,7 @@ class Sm86Provider final : public NgxProvider {
   }
 
   uint32_t multiFrameCountMax() override { return multiFrameCountMax_; }
+  NVSDK_NGX_Parameter* capabilities() override { return capabilities_; }
 
   bool createFeature(ID3D12GraphicsCommandList* list, uint32_t width, uint32_t height,
                       DXGI_FORMAT backbufferFormat, NgxDlssgFeature& out,
@@ -120,7 +121,7 @@ class Sm86Provider final : public NgxProvider {
 
  private:
   void* ngxLease = nullptr;
-  NVSDK_NGX_Parameter* capabilities = nullptr;
+  NVSDK_NGX_Parameter* capabilities_ = nullptr;
   uint32_t multiFrameCountMax_ = 1;
 };
 

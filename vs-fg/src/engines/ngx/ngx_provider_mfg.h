@@ -59,4 +59,11 @@ bool mfgInspectProvider(const std::wstring& path, MfgCandidate& out);
 // inspection and load cannot slip through.
 bool mfgMappedProviderMatches(HMODULE module, const MfgProviderVersion& expected);
 
+// Loads the NVIDIA NGX runtime (`_nvngx.dll`) from the system/DriverStore, the way MFG-Unlocker
+// does (adapter_discovery::DriverNgxRuntimePath). The DLSS-G provider's Init_Ext refuses callers
+// that are not the runtime ("Error: Not called from NGX runtime"), so the second argument is the
+// runtime module handle it expects to see as the caller. Returns nullptr when no driver runtime is
+// installed. The module is deliberately pinned for the process lifetime.
+HMODULE mfgLoadDriverRuntime(std::wstring* outPath);
+
 }  // namespace vdlssg

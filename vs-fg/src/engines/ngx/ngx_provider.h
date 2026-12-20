@@ -4,8 +4,10 @@
 // (device init, capability parameters, feature create/evaluate/release). Two providers exist:
 //   - Sm86: the historical dlssg_for_sm86 pack (version.dll proxy + dlssg_sm86\backend). It is the
 //     default and behaves exactly as the code before the provider split did.
-//   - MfgUnlocker: an MFG-Unlocker style provider (see ngx_provider_mfg.cpp). Still a skeleton:
-//     identity/version checks and load/error plumbing are real, feature create/evaluate is TODO.
+//   - MfgUnlocker: an MFG-Unlocker style provider (see ngx_provider_mfg.cpp). It owns its own
+//     D3D12 channel: the selected nvngx_dlssg.dll is loaded and patched directly (Ampere
+//     declaration + SM86 PTX programs) and called through its exports with host-owned parameters,
+//     never through the stock NGX runtime the static nvsdk_ngx_d.lib shim resolves.
 //
 // The public surface is deliberately narrow: the DLSS-G session uses one provider per process; the
 // process-wide NGX lifetime (Init/Shutdown, shared with the DLSS SR session) stays in ngx_lease.cpp,
@@ -28,7 +30,7 @@ namespace vdlssg {
 
 enum class NgxProviderKind {
   Sm86,        // dlssg_for_sm86 pack: version.dll proxy, default
-  MfgUnlocker  // MFG-Unlocker style NGX provider (skeleton)
+  MfgUnlocker  // MFG-Unlocker style NGX provider (own D3D12 channel, host-owned parameters)
 };
 
 const char* providerKindName(NgxProviderKind kind);
@@ -73,6 +75,15 @@ class NgxProvider {
 
   // DLSSG.MultiFrameCountMax reported by the runtime; 1 when the parameter is absent/optional.
   virtual uint32_t multiFrameCountMax() = 0;
+
+  // Capability parameters (the object the session reads DLSSG.MultiFrameCountMax from). The Sm86
+  // provider returns the stock runtime's NVSDK_NGX_D3D12_GetCapabilityParameters object, which the
+  // session still destroys through the runtime; the MfgUnlocker provider returns its own
+  // host-owned parameter object, so the session must not pass it to NVSDK_NGX_D3D12_DestroyParameters.
+  // Null when the provider has no capability object (the session then only uses multiFrameCountMax()).
+  virtual NVSDK_NGX_Parameter* capabilities() { return nullptr; }
+  // True when the object from capabilities() is owned elsewhere (do not call DestroyParameters).
+  virtual bool capabilitiesHostOwned() const { return false; }
 
   // Creates the DLSS-G feature on the given command list, the same shape ngx_session.cpp used
   // before the split: allocate parameters, fill width/height/backbuffer format, submit the create

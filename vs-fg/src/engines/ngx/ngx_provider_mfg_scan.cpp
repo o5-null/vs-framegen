@@ -349,4 +349,152 @@ bool mfgMappedProviderMatches(HMODULE module, const MfgProviderVersion& expected
          !ModuleExportsName(module, kDirectSrCreateExport);
 }
 
+// The driver's NGX runtime, `_nvngx.dll`, is owned by the display driver: System32\_nvngx.dll on
+// older installs, or the DriverStore store as System32\DriverStore\FileRepository\<dir>\_nvngx.dll
+// on current drivers (adapter_discovery::DriverNgxRuntimePath). A game-local copy never qualifies.
+namespace {
+bool IsSystemRelative(const std::wstring& path, const wchar_t* tail) {
+  wchar_t systemDir[MAX_PATH + 1]{};
+  const UINT len = GetSystemDirectoryW(systemDir, MAX_PATH + 1);
+  if (!len || len >= MAX_PATH + 1) return false;
+  if (_wcsnicmp(path.c_str(), systemDir, len) != 0 || path.size() <= len + 1 ||
+      path[len] != L'\\')
+    return false;
+  const std::wstring relative = path.substr(len + 1);
+  if (_wcsicmp(relative.c_str(), tail) == 0) return true;
+  // System32\DriverStore\FileRepository\<one directory>\_nvngx.dll
+  static const wchar_t kStore[] = L"DriverStore\\FileRepository\\";
+  static const size_t kStoreLen = sizeof(kStore) / sizeof(wchar_t) - 1;
+  if (relative.size() <= kStoreLen || _wcsnicmp(relative.c_str(), kStore, kStoreLen) != 0)
+    return false;
+  const std::wstring dir = relative.substr(kStoreLen);
+  const size_t lastSlash = dir.rfind(L'\\');
+  if (lastSlash == std::wstring::npos || lastSlash == 0) return false;
+  return _wcsicmp(dir.c_str() + lastSlash + 1, tail) == 0;
+}
+
+// Finds the newest `_nvngx.dll` inside the DriverStore's nv_dispi stores (the file next to the
+// installed display driver). Returns an empty string when none is present.
+std::wstring NewestDriverStoreRuntime() {
+  wchar_t systemDir[MAX_PATH + 1]{};
+  const UINT len = GetSystemDirectoryW(systemDir, MAX_PATH + 1);
+  if (!len || len >= MAX_PATH + 1) return {};
+  std::wstring stores(systemDir, len);
+  stores += L"\\DriverStore\\FileRepository";
+  WIN32_FIND_DATAW data{};
+  HANDLE find = FindFirstFileW((stores + L"\\*").c_str(), &data);
+  if (find == INVALID_HANDLE_VALUE) return {};
+  std::wstring best;
+  uint64_t bestTime = 0;
+  do {
+    if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+    if (_wcsnicmp(data.cFileName, L"nv_dispi.inf_", 13) != 0) continue;
+    const std::wstring candidate = stores + L"\\" + data.cFileName + L"\\_nvngx.dll";
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(candidate.c_str(), GetFileExInfoStandard, &info)) continue;
+    const uint64_t time = (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime;
+    if (best.empty() || time > bestTime) {
+      best = candidate;
+      bestTime = time;
+    }
+  } while (FindNextFileW(find, &data));
+  FindClose(find);
+  return best;
+}
+
+// The provider's PopulateParameters_Impl gate requires the module that contains the caller
+// address to have a file name starting with "nvngx" ("_nvngx.dll" does not). The runtime is
+// therefore mapped through a temp alias named nvngx_runtime.dll that refers to the same system
+// binary: a hard link when possible, otherwise a copy.
+HMODULE LoadRuntimeByAlias(const std::wstring& sourcePath) {
+  // The file name must be nvngx.dll: the provider's gate looks for the substring "nvngx.dll" in
+  // the module path. Use a dedicated temp directory so no other copy is touched.
+  wchar_t tmpDir[MAX_PATH + 1]{};
+  if (!GetTempPathW(MAX_PATH, tmpDir)) return nullptr;
+  const std::wstring dir = std::wstring(tmpDir) + L"nvngx_mfg";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  const std::wstring aliasPath = dir + L"\\nvngx.dll";
+  DeleteFileW(aliasPath.c_str());
+  if (!CreateHardLinkW(aliasPath.c_str(), sourcePath.c_str(), nullptr) &&
+      !CopyFileW(sourcePath.c_str(), aliasPath.c_str(), FALSE))
+    return nullptr;
+  HMODULE module = LoadLibraryExW(aliasPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+  if (!module) module = LoadLibraryW(aliasPath.c_str());
+  if (!module) return nullptr;
+  wchar_t mapped[MAX_PATH + 1]{};
+  const DWORD mappedLen = GetModuleFileNameW(module, mapped, MAX_PATH + 1);
+  if (!mappedLen || _wcsicmp(mapped, aliasPath.c_str()) != 0) {
+    FreeLibrary(module);
+    return nullptr;
+  }
+  return module;
+}
+}  // namespace
+
+HMODULE mfgLoadDriverRuntime(std::wstring* outPath) {
+  wchar_t systemDir[MAX_PATH + 1]{};
+  const UINT len = GetSystemDirectoryW(systemDir, MAX_PATH + 1);
+  if (!len || len >= MAX_PATH + 1) return nullptr;
+  // The NGX runtime is usually already mapped by the driver's own initialization; look for the
+  // loaded module first. A game-local copy never qualifies: the mapped path must be the System32
+  // leaf or the DriverStore nv_dispi store.
+  if (HMODULE alias = GetModuleHandleW(L"nvngx.dll")) {
+    if (outPath) *outPath = L"alias-already-loaded";
+    return alias;
+  }
+  HMODULE loaded = GetModuleHandleW(L"_nvngx.dll");
+  if (loaded) {
+    wchar_t mapped[MAX_PATH + 1]{};
+    const DWORD mappedLen = GetModuleFileNameW(loaded, mapped, MAX_PATH + 1);
+    if (mappedLen && mappedLen < MAX_PATH + 1) {
+      const std::wstring mappedPath(mapped, mappedLen);
+      if (IsSystemRelative(mappedPath, L"_nvngx.dll")) {
+        if (HMODULE alias = LoadRuntimeByAlias(mappedPath)) {
+          if (outPath) *outPath = mappedPath + L" (alias)";
+          return alias;
+        }
+        if (outPath) *outPath = mappedPath;
+        return loaded;
+      }
+      if (outPath) *outPath = L"already-mapped=" + mappedPath;
+    }
+    return nullptr;  // a non-system runtime is mapped; never use it
+  }
+  // Not mapped yet: load the current driver's DriverStore copy (newest nv_dispi.inf_* store),
+  // then the System32 leaf on older installs. The DriverStore copy resolves its siblings from
+  // the same store through LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR.
+  std::vector<std::wstring> candidates;
+  const std::wstring store = NewestDriverStoreRuntime();
+  if (!store.empty()) candidates.push_back(store);
+  candidates.push_back(std::wstring(systemDir, len) + L"\_nvngx.dll");
+  for (const std::wstring& path : candidates) {
+    HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+    const DWORD firstError = GetLastError();
+    if (!module) module = LoadLibraryW(path.c_str());
+    if (!module) {
+      if (outPath)
+        *outPath += path + L" err1=" + std::to_wstring(firstError) +
+                    L" err2=" + std::to_wstring(GetLastError()) + L";";
+      continue;
+    }
+    wchar_t mapped[MAX_PATH + 1]{};
+    const DWORD mappedLen = GetModuleFileNameW(module, mapped, MAX_PATH + 1);
+    const std::wstring mappedPath =
+        mappedLen && mappedLen < MAX_PATH + 1 ? std::wstring(mapped, mappedLen) : std::wstring();
+    if (mappedPath.empty() || !IsSystemRelative(mappedPath, L"_nvngx.dll")) {
+      FreeLibrary(module);
+      if (outPath) *outPath += L" rejected=" + mappedPath + L";";
+      continue;
+    }
+    FreeLibrary(module);
+    if (HMODULE alias = LoadRuntimeByAlias(mappedPath)) {
+      if (outPath) *outPath = mappedPath + L" (alias)";
+      return alias;
+    }
+    if (outPath) *outPath = mappedPath;
+    return LoadLibraryExW(mappedPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+  }
+  return nullptr;
+}
+
 }  // namespace vdlssg
