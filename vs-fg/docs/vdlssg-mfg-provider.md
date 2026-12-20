@@ -155,6 +155,12 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   Vulkan `out[5] vs src[1]=0.391`、`out[11] vs src[2]=0.441`，D3D12 为 `0.393`/`0.435`。
 - D3D12 回归（`VDLSSG_CHANNEL=d3d12`，同 env）：退出码 0、`frames=36`、slot=1/5..5/5、日志
   `activated ... (version 310.9.16, ..., multiFrameCountMax=5, ngx=0x00000001)`，MAD 与上一致。
+- 乱序/seek（`order_test.py`，Trim 90–96、`multi=6`、节点 A 顺序取全部 42 帧，节点 B 首次乱序
+  29/5/41/0/17/35/11/23 再重排）：退出码 0，所有采样帧 MAD 为 0.0000，乱序不改变输出。
+- 10-bit/HDR（`hdr_test.py`，`VDLSSG_HDR_RGB10=1`）：`output3.mkv`（1080p 10-bit）`multi=2` 输出
+  6 帧正常（插帧 MAD 0.035/0.034/0.031/0.031）；`output2.mkv`（4K 10-bit PQ BT.2020，`T_MATRIX=2020ncl`）
+  `multi=2` 输出 4 帧，Vulkan 与 D3D12 帧均值（0.1699/0.1698/0.1699/0.1699）一致、MAD 0.0010/0.0009/0.0000
+  一致，4K 下 `up_ms≈17`、`rb_ms≈12`、`wall_ms≈54`（单插帧）。
 
 ## 限制
 
