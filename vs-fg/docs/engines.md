@@ -384,6 +384,50 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
 - 实测（RTX 3080 Vulkan，1080p sintel，30 源帧，`log=0`，新构建 `vflyhigh.dll`）：`multi=2` 约 19.3 ms/输出帧（38.5 ms/源帧），`multi=3` 约 15.1 ms/输出帧（45.3 ms/源帧），`multi=4` 约 14.3 ms/输出帧（57.2 ms/源帧），`multi=7` 约 11.9 ms/输出帧（83.5 ms/源帧）；720p `multi=3` 约 8 ms/输出帧。`log=1` 分解：每对首槽 `up_ms≈14–15`（打包+上传+pair）、`eval_ms≈5–12`、`rb_ms≈4.5–4.7`（解包）、`wall_ms≈28–33`，预取槽 `up_ms=0`、`eval_ms≈3.5–4`、`rb_ms≈4.5`、`wall_ms≈8`；与旧文档的约 13–20 ms/输出帧持平（旧数据含 R82 核口径）。
 - 许可：引擎代码 Apache-2.0；模型权重（`models\flyhighfg2`）为 CC BY-NC 4.0，仅限非商业使用；`dxcompiler.dll`/`dxil.dll` 为 Microsoft 许可（见发布包 LICENSE）。
 
+### 公共主机调度层：NGX CPU 路径接入 `HostScheduler`（2026-12-20）
+
+`vdlssg` / `vxessfg` 的 CPU `generate()` 路径（`ngx_generate.cpp` 的 `NgxSession::generate`）从
+内联的 round-robin 槽位与 `prefetch` 字段改为复用 `common/cpu_schedule.h` 的 `fg::HostScheduler`
+（与 `vlsfg`/`vvfg`/`flyhigh` 同一实现）。`NgxSession::Impl` 实现 `fg::HostSession` 五个钩子
+（`ngx_session.cpp`），`HostRequest` 不含运动矢量，故 `generate()` 在 `scheduler.run()` 前把
+`prevMv`/`curMv` 存到 `hookPrevMv`/`hookCurMv`（持 `g_lock`，仅在本次调用有效）：
+
+- `hostPreparePair`：按 `lastPairValid/lastPairIndex` 与 `pairSeeded/seededPairIndex` 计算
+  `nextPair`/`samePair`，执行与旧代码相同的上传顺序（`nextPair` 为假时 `prev` 经 SR 或
+  `uploadColor`、`prevMv` 上传 → reset pass → `cur` 经 SR 或 `uploadColor` → `curMv` 上传），
+  再 `pairSeeded=false`。reset pass 在 `hostSubmit` 第一次调用之前提交：异步模式下放在
+  `resetSlot=(lastHostSubmitSlot+2)%2`（即下一次 `hostSubmit` 所用槽的下一个槽），同步模式
+  （`VDLSSG_ASYNC=0` 或 SR 激活）直接 `runPass(... slot<0)` 并同步取 `gpu->timings()`。
+- `hostSubmit(mfIndex, slot)`：若 `resetPassPending` 仍为真，先用 `gpu->resolveSlot(resetSlot)`
+  把 reset pass 的时间戳读走累加到 `resetEvalMs/resetTotalMs/resetCopyMs`——两槽环下预取必然
+  复用 reset 槽，`beginSlot()` 会重置该槽查询回读；之后才 `runPass(false,true,copyColor,copyMotion,
+  hookMfCount,mfIndex,affineCur,error,false,slot,async)`。`copyColor=firstOfPair&&!upscalingActive()`、
+  `copyMotion=firstOfPair&&hookCurMv`，并记录 `slotPass[slot]=gpu->slotTimings(slot)`（或同步时
+  `gpu->timings()`）供 `hostUnpack` 用，因为 reset 计时读取会让 `timings()` 留在 reset pass 上。
+- `hostWait(slot)`：`gpu->waitSlot` → `readColorProbe()` → `gpu->readDisable(error, slot)` 存
+  `slotSuppressed`。
+- `hostUnpack`：`gpuMs=resetTotal+wt.total`、`copyMs=resetCopy+wt.copy`、`suppressed=slotSuppressed
+  && mfCount<=1`、`srMs/srGpuMs` 取本次 `hookSr*`；未抑制时 `readbackColor(*gpu,*req.sink,...)`；
+  最后写 `lastPairIndex/lastPairValid/seededPairIndex/pairSeeded`、`result.valid=true` 并清零累计。
+- `hostDrain`：`gpu->drain()` + 清空 reset 累计/标志 + 清空四个 pair 缓存（放弃的 pass 可能已覆盖纹理）。
+- 生命周期：`shutdown()` 先 `scheduler.reset(*this)` 再释放 SR/feature/params/lease；`resetHistory()`
+  先 `scheduler.reset(s)` 再清 pair 缓存和 `lastHostSubmitSlot`；streamId 变化在 `generate()` 开头
+  清 pair 缓存，过期预取由 `HostScheduler::run` 按键不匹配 `hostWait` 等掉。`VDLSSG_ASYNC` 在 `init()`
+  读取一次存入 `asyncEnv`（`#if FG_PLUGIN_VDLSSG` 下 SR 激活时 `asyncRing()` 恒假）。
+- `generateTextures`/`generateTexturesMulti`（共享纹理/批量路径）与 GPU 驻留 `residentRun` 未改，
+  仍直接用 `runPass` 与 pair 缓存；批量的 `lastPair*` 写入与调度路径共用同一组字段。
+- 时序口径变化：调度器覆盖 `uploadMs=prepare 段墙钟`、`evaluateMs=eval0→wait1 墙钟`、
+  `readbackMs=wait1→unpack 结束`、`wallMs=整调用`；`gpuMs/copyMs` 仍来自时间戳 query（含 reset）。
+
+验证（RTX 3080、1080p `sintel_trailer_1080p.mp4` trim 90..、R74 `.venv`、`ngx_host.py`）：
+
+- 正确性：`vdlssg` multi=2/3/4 逐帧 md5 与改动前基线 DLL 完全一致；`VDLSSG_ASYNC=0` 与默认同样
+  一致。`vxessfg`（代理包 `dev\mpv\vs-plugins\xessfg`）multi=2 异步与 `VDLSSG_ASYNC=0` 一致，multi=3 正常。
+- 性能（multi=2，120 输出帧，`wall_ms_per_frame`）：基线 DLL 8.13–8.82 ms，新 DLL 8.26–8.67 ms，
+  `VDLSSG_ASYNC=0` 9.58 ms（单次测量，噪声内持平；调度器的预取与旧内联 prefetch 同为两槽重叠，
+  宿主瓶颈在 50 MB/帧回读带宽）。
+- 测试宿主进程退出码偶发 `0xC0000005`（0x40000015 终止）在基线 DLL 上同样可见，与改动无关。
+
 ## 每帧开销分解（1080p，RTX 3080）
 
 `test\engine_bench.py` 的 `LOG=1` 把插件自报的毫秒数（stderr）和墙钟一起抓出来，宿主时间 = 墙钟 − 自报：

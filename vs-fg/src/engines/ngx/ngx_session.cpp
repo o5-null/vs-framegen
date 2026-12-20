@@ -114,6 +114,9 @@ void NVSDK_CONV ngxLogCallback(const char* message, int level, int source) {
 
 
 bool NgxSession::Impl::init(const Config& config, std::string& error) {
+  // VDLSSG_ASYNC=0 restores the old submit-and-wait-every-pass shape (output reference).
+  const char* asyncEnvValue = std::getenv("VDLSSG_ASYNC");
+  asyncEnv = !(asyncEnvValue && *asyncEnvValue && *asyncEnvValue == '0');
   width = config.width;
   height = config.height;
   format = config.format;
@@ -331,6 +334,9 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   return true;
 }
 void NgxSession::Impl::shutdown() {
+  // Drop any prefetched pass before the feature and the GPU go away. The scheduler's reset
+  // already waits the ring slot and calls hostDrain() (Gpu::drain).
+  if (gpu) scheduler.reset(*this);
 #if defined(FG_PLUGIN_VDLSSG)
   if (srSession) {
     SrSession::release(srSession);
@@ -356,6 +362,245 @@ void NgxSession::Impl::shutdown() {
   gpu.reset();
   // The proxy stays loaded on purpose: unloading it while NGX still holds pointers is unsafe,
   // and it is re-used by any later session in the same process.
+}
+
+namespace {
+#if defined(FG_PLUGIN_VDLSSG)
+#endif
+}  // namespace
+
+// Pass 1 (reset) of a new pair, plus the uploads that belong to the pair: previous frame through SR
+// (when it is not already in the colour texture from the previous pair), its motion field, the
+// reset pass itself, then the current frame and its motion field, and finally pass 2's first
+// in-between is left to hostSubmit. See the legacy block preserved in git history of this file for
+// the original inline sequence (commit 6e46614).
+bool NgxSession::Impl::hostPreparePair(const fg::HostRequest& req, std::string& error) {
+  const bool nextPair = lastPairValid && req.pairIndex == lastPairIndex + 1;
+  const bool samePair = pairSeeded && req.pairIndex == seededPairIndex;
+  hookNextPair = nextPair;
+  hookSamePair = samePair;
+  hookMfCount = req.mfCount;
+  hookUploadMs = 0.0;
+  hookSrMs = 0.0;
+  hookSrGpuMs = 0.0;
+  resetSlot = -1;
+  resetPassPending = false;
+  resetEvalMs = resetTotalMs = resetCopyMs = 0.0;
+
+#if defined(FG_PLUGIN_VDLSSG)
+  const bool upscaling = srSession != nullptr;
+#else
+  const bool upscaling = false;
+#endif
+  const ColorFormat& format = *req.format;
+  const PlaneView& prev = *req.prev;
+  const PlaneView& cur = *req.cur;
+  const PlaneView* prevMv = hookPrevMv;
+  const PlaneView* curMv = hookCurMv;
+  const bool async = asyncRing();
+  const bool srReset = !nextPair && !samePair;
+
+  // Two kinds of reuse, both saving an upload: the next pair (the colour texture still holds this
+  // pair's previous frame) and another slot of the same pair (it holds `cur`, and the reset pass
+  // already seeded the temporal history).
+  if (!samePair) {
+    // Pass 1: previous frame. It resets the temporal history; its output is thrown away. Its
+    // picture is upscaled here too when this is not the pair that pass 2 just left behind
+    // (`nextPair`).
+    if (!nextPair) {
+      const auto t = std::chrono::steady_clock::now();
+      GenerateResult upPrev{};
+      if (upscaling) {
+#if defined(FG_PLUGIN_VDLSSG)
+        if (prev.data[0] &&
+            !srSession->upload(prev, prevMv, mvWidth, mvHeight, format, error))
+          return false;
+        if (!upscale(PlaneView{}, format, upPrev, srReset, error)) return false;
+#else
+        return false;
+#endif
+      } else if (!uploadColor(*gpu, prev, width, height, format, error, nullptr, srcWidth,
+                               srcHeight)) {
+        return false;
+      }
+      hookUploadMs += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t)
+                          .count();
+      hookSrMs += upPrev.evaluateMs;
+      hookSrGpuMs += upPrev.gpuMs;
+      // Same reuse rule as the colour texture: the previous pair's pass 2 left its current
+      // frame's motion field in the texture, and that frame is this pair's previous frame.
+      if (prevMv && !nextPair) {
+        const auto m = std::chrono::steady_clock::now();
+        if (!uploadMotion(*gpu, *prevMv, error, nullptr, mvWidth, mvHeight)) return false;
+        hookUploadMs += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - m)
+                            .count();
+      }
+    }
+    // The reset pass goes on the slot after the one hostSubmit is about to use: with a two-slot
+    // ring the scheduler alternates slots on every hostSubmit and reset is submitted from this
+    // hook before the first hostSubmit of the pair, so the other slot is free here.
+    const int nextSubmitSlot = (lastHostSubmitSlot + 1) % Gpu::kRingSlots;
+    resetSlot = (nextSubmitSlot + 1) % Gpu::kRingSlots;
+    if (async) {
+      if (!runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, affinePrev,
+                   error, false, resetSlot, true)) {
+        return false;
+      }
+      resetPassPending = true;
+    } else {
+      if (!runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, affinePrev,
+                   error)) {
+        return false;
+      }
+      const GpuTimings& rt = gpu->timings();
+      resetEvalMs += rt.evaluateMs;
+      resetTotalMs += rt.totalMs;
+      resetCopyMs += rt.copyMs;
+    }
+
+    // The current frame. With SR on it goes through the SR session; otherwise it is uploaded.
+    // With the ring on this packing runs while pass 1 is on the GPU (its staging stage is the
+    // other one, so the copy in flight reads untouched memory).
+    const auto t = std::chrono::steady_clock::now();
+    if (upscaling) {
+#if defined(FG_PLUGIN_VDLSSG)
+      if (cur.data[0] && !srSession->upload(cur, curMv, mvWidth, mvHeight, format, error))
+        return false;
+      GenerateResult upResult{};
+      if (!upscale(PlaneView{}, format, upResult, srReset, error)) return false;
+      hookSrGpuMs += upResult.gpuMs;
+      hookSrMs += upResult.evaluateMs;
+#else
+      return false;
+#endif
+    } else if (!uploadColor(*gpu, cur, width, height, format, error, nullptr, srcWidth,
+                             srcHeight)) {
+      return false;
+    }
+    hookUploadMs += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t)
+                        .count();
+    pairSeeded = false;
+  }
+
+  // Pass 2's inputs: the frame generator always uploads its own field, with or without SR.
+  // Another slot of the same pair finds both textures already holding this frame.
+  if (curMv && !samePair) {
+    const auto m = std::chrono::steady_clock::now();
+    if (!uploadMotion(*gpu, *curMv, error, nullptr, mvWidth, mvHeight)) return false;
+    hookUploadMs += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - m)
+                        .count();
+  }
+  return true;
+}
+
+bool NgxSession::Impl::hostSubmit(uint32_t mfIndex, int slot, std::string& error) {
+  // Collect the reset pass timings from its slot's timestamp readback before recording on a slot
+  // can overwrite them: with a two-slot ring the prefetched in-between always reuses the reset
+  // slot, and beginSlot() resets that slot's query readback. hostWait already waited the output
+  // pass that was submitted after the reset pass on the same queue, so the reset pass has
+  // completed and its timestamps only need to be read out (resolveSlot updates timings()).
+  if (resetPassPending) {
+    gpu->resolveSlot(uint32_t(resetSlot));
+    const GpuTimings& rt = gpu->slotTimings(uint32_t(resetSlot));
+    resetEvalMs += rt.evaluateMs;
+    resetTotalMs += rt.totalMs;
+    resetCopyMs += rt.copyMs;
+    resetPassPending = false;
+  }
+  const bool firstOfPair = !hookSamePair && !pairSeeded;
+  const bool copyColor = firstOfPair && !upscalingActive();
+  const bool copyMotion = firstOfPair && hookCurMv != nullptr;
+  const bool async = asyncRing();
+  if (!runPass(false, true, copyColor, copyMotion, hookMfCount, mfIndex, affineCur, error, false,
+               slot, async)) {
+    return false;
+  }
+  // Remember this pass's GPU durations: the reset-timing read above can leave Gpu::timings()
+  // holding the reset pass instead of this one (hostUnpack reports from here).
+  slotPass[slot] = async ? gpu->slotTimings(uint32_t(slot)) : gpu->timings();
+  lastHostSubmitSlot = slot;
+  return true;
+}
+
+bool NgxSession::Impl::hostWait(int slot, std::string& error) {
+  if (!gpu->waitSlot(uint32_t(slot), error)) return false;
+  gpu->readColorProbe();
+  const bool suppressed = gpu->readDisable(error, uint32_t(slot));
+  if (!error.empty()) return false;
+  slotSuppressed = suppressed;
+  slotWaited = true;
+  return true;
+}
+
+bool NgxSession::Impl::hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
+                                  std::string& error) {
+  const GpuTimings& wt = slotPass[slot];
+  double spent = resetEvalMs + wt.evaluateMs;
+  double gpuSpent = resetTotalMs + wt.totalMs;
+  double copySpent = resetCopyMs + wt.copyMs;
+  result.gpuMs = gpuSpent;
+  // The flag is the game's "do not present this frame" hint. Past the first slot of a pair the
+  // runtime sets it even though the interpolation texture is written correctly (a slot evaluated
+  // on its own matches the mid-sequence result bit for bit), so only the 2x path obeys it.
+  result.suppressed = slotWaited && slotSuppressed && req.mfCount <= 1;
+  result.copyMs = copySpent;
+  // Super resolution runs on its own device, so its cost is reported apart from the engine's:
+  // summed into evaluateMs it would look like the frame generator got slower.
+  result.srMs = hookSrMs;
+  result.srGpuMs = hookSrGpuMs;
+  lastPairIndex = req.pairIndex;
+  lastPairValid = true;
+  seededPairIndex = req.pairIndex;
+  pairSeeded = true;
+  if (!result.suppressed) {
+    if (!readbackColor(*gpu, *req.sink, width, height, *req.format, error)) return false;
+  }
+  // Reset the per-call accumulators for the next run; timings were consumed above.
+  resetEvalMs = resetTotalMs = resetCopyMs = 0.0;
+  resetSlot = -1;
+  hookSrMs = 0.0;
+  hookSrGpuMs = 0.0;
+  slotWaited = false;
+  slotSuppressed = false;
+  result.valid = true;
+  return true;
+}
+
+void NgxSession::Impl::hostDrain() {
+  if (gpu) gpu->drain();
+  resetPassPending = false;
+  resetEvalMs = resetTotalMs = resetCopyMs = 0.0;
+  resetSlot = -1;
+  hookSrMs = 0.0;
+  hookSrGpuMs = 0.0;
+  slotWaited = false;
+  slotSuppressed = false;
+  lastHostSubmitSlot = -1;
+  // The colour/motion textures may have been overwritten by passes the caller abandoned: forget
+  // the pair caches so the next call seeds a fresh pair.
+  lastPairIndex = -1;
+  lastPairValid = false;
+  seededPairIndex = -1;
+  pairSeeded = false;
+}
+
+bool NgxSession::Impl::upscalingActive() const {
+#if defined(FG_PLUGIN_VDLSSG)
+  return srSession != nullptr;
+#else
+  return false;
+#endif
+}
+
+bool NgxSession::Impl::asyncRing() const {
+  // sr_order 0: the SR session's hand-off records on slot 0 through begin(), so the ring stays
+  // off while super resolution is active.
+  if (upscalingActive()) return false;
+  return asyncEnv;
 }
 
 bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
@@ -537,10 +782,13 @@ ID3D12CommandQueue* NgxSession::queue() const {
 void NgxSession::resetHistory() {
   std::lock_guard<std::mutex> guard(g_lock);
   Impl& s = *impl_;
+  // Wait out / drop whatever the scheduler still holds, then forget the pair caches.
+  if (s.gpu) s.scheduler.reset(s);
   s.lastPairIndex = -1;
   s.lastPairValid = false;
   s.seededPairIndex = -1;
   s.pairSeeded = false;
+  s.lastHostSubmitSlot = -1;
 }
 
 void NgxSession::releaseSharedResources() {

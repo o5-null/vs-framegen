@@ -64,25 +64,23 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     return false;
   }
 
-  // A different filter means different frames. Both caches describe a pair of the previous clip
-  // and their indices collide, because every clip starts at pair 0; keeping them would make the
-  // new clip skip its reset pass and interpolate from the old clip's history and colours.
+  // The pair caches decide whether the pair's uploads/reset can be reused. The shared scheduler
+  // keys its prefetched pass by stream/pair/count/format itself; a stale prefetch (different clip,
+  // seek, out-of-order request) is waited out inside HostScheduler::run before the buffers are
+  // overwritten. `nextPair`/`samePair` are recomputed in hostPreparePair from these caches, so the
+  // stream change below must clear them first.
   if (streamId != s.cacheStreamId) {
     s.cacheStreamId = streamId;
     s.lastPairValid = false;
     s.pairSeeded = false;
     s.lastPairIndex = -1;
     s.seededPairIndex = -1;
-    // The prefetched pass belongs to the old clip; its slot is waited when the ring reuses it.
-    s.prefetch.valid = false;
   }
+  // Request fields the HostSession hooks read (HostRequest carries no motion fields, and the
+  // request pointer is only valid for the duration of scheduler.run()).
+  s.hookPrevMv = prevMv;
+  s.hookCurMv = curMv;
 
-  // Two kinds of reuse, both saving an upload: the next pair (the colour texture still holds this
-  // pair's previous frame) and another slot of the same pair (it holds `cur`, and the reset pass
-  // already seeded the temporal history). The second one is what makes multi>2 cost a single
-  // reset pass per pair instead of one per generated frame.
-  const bool nextPair = s.lastPairValid && pairIndex == s.lastPairIndex + 1;
-  const bool samePair = s.pairSeeded && pairIndex == s.seededPairIndex;
 
   // Camera mode 2/3 needs the camera motion between the two frames; the field that belongs to each
   // pass's own frame describes exactly that, so fit one per pass. A failed fit falls back to the
@@ -102,264 +100,24 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // Refresh the shader constants before either pass so pass 2 uses this frame's encoding.
   if (s.gpu->yuv420Enabled()) s.gpu->setYuvColor(format);
 
-  // Host-side split: uploads, the readback (map + conversion + plane writes) and the whole call.
-  // evaluateMs alone made the engine look like the bottleneck when most of the frame was spent
-  // moving pixels on the CPU.
-  const auto clockNow = [] { return std::chrono::steady_clock::now(); };
-  const auto sinceMs = [](std::chrono::steady_clock::time_point start) {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-        .count();
-  };
-  const auto wallStart = clockNow();
-  double uploadMs = 0.0;
-  double readbackMs = 0.0;
-
-  // Async pass ring (see Gpu::beginSlot/submit/waitSlot): the reset pass and the output pass of a
-  // pair are submitted back to back, the next in-between is submitted before the host unpacks the
-  // current one, and the host readback overlaps the GPU work of the next frame. VDLSSG_ASYNC=0
-  // restores the old submit-and-wait-every-pass shape (also the reference for output comparisons).
-  static const bool asyncEnv = [] {
-    const char* v = std::getenv("VDLSSG_ASYNC");
-    return !(v && *v && *v == '0');
-  }();
-  const auto allocSlot = [&s]() -> int {
-    const int slot = int(s.nextRingSlot);
-    s.nextRingSlot = (s.nextRingSlot + 1) % Gpu::kRingSlots;
-    return slot;
-  };
-#if defined(FG_PLUGIN_VDLSSG)
-  const bool upscaling = s.srSession != nullptr;
-#else
-  const bool upscaling = false;
-#endif
-
-  // sr_order 0: the engine works at the target size, so each picture the filter hands in has to be
-  // reconstructed through DLSS SR first, and the motion field the filter supplies goes to the SR
-  // session with it (stageUpscale). This session keeps its own motion texture too: uploadMotion
-  // resamples the clip-sized field into the target-sized texture, and the SR session uploads the
-  // field from the same planes independently. The two Never share a texture -- each Gpu tracks its
-  // own resource state and runs its own queue, so a cross-session write desynchronises the states
-  // and leaves the command list invalid at Close (0x80070057).
-  //
-  // The SR session is not compiled into the other engines (see FG_PLUGIN_VDLSSG).
-  // `fromPlanes` copies the caller's planes in first; otherwise the frame is already in this
-  // session's colour texture and only has to be handed to the SR side. Either way the SR result ends
-  // up in this session's colour texture, ready for the pass that follows. An empty result means no
-  // upscale ran.
-  // `resetSr` restarts the super resolution history on this evaluation; the caller decides from the
-  // frame generator's own reset rule so both sides forget the past at the same frame.
-  // When the upscale runs, its SR pass is also the pass that uploads the picture and its motion
-  // field, so the planes are handed over here once and no other pass carries them.
-  const auto stageUpscale = [&s, &format, &error, upscaling](const PlaneView& src, bool fromPlanes,
-                                                            const PlaneView* mv, uint32_t mvWidth,
-                                                            uint32_t mvHeight,
-                                                            GenerateResult& srResult,
-                                                            bool resetSr) {
-    if (upscaling) {
-      // The picture enters through the SR session. There are two shapes, decided by the caller, not
-      // by this session's sizes: sr_order 0 (the plugin's path) runs the engine at the target, so
-      // every frame it is handed still has to be reconstructed by DLSS SR before it can be used,
-      // and the filter hands the *clip* frames -- smaller than this session's colour texture. That
-      // is why the planes are uploaded rather than copied out of the colour texture. The motion
-      // field goes with them: DLSS SR reconstructs the picture with it, and it is the same field the
-      // frame generator's passes describe with the camera metadata.
-#if defined(FG_PLUGIN_VDLSSG)
-      if (src.data[0] && !s.srSession->upload(src, mv, mvWidth, mvHeight, format, error)) return false;
-#endif
-      if (!s.upscale(PlaneView{}, format, srResult, resetSr, error)) return false;
-    }
-    if (!fromPlanes) {
-      // The frame is already in this session's colour texture: it was upscaled on the way in, or
-      // another slot of the same pair left both textures ready.
-      return true;
-    }
-    // `src` is the caller's own frame, so its size is not necessarily this session's: sr_order 0
-    // runs the engine at the target while the filter still hands clip-sized planes. Walk the source
-    // with its own geometry (srcWidth/srcHeight) and write the destination at this session's size --
-    // reading a 640-wide picture as 1280 wide is what ran off the end of the buffer.
-    return uploadColor(*s.gpu, src, s.width, s.height, format, error, nullptr, s.srcWidth,
-                       s.srcHeight);
-  };
-
-  double spent = 0.0;
-  double gpuSpent = 0.0;
-  double copySpent = 0.0;
-  // The SR evaluations of this call, so the numbers they produced join this call's totals instead of
-  // being reported as engine time.
-  GenerateResult upResult{};
-  double srSpent = 0.0;
-  double srGpuSpent = 0.0;
-  // sr_order 0 hands SR the picture the frame generator is about to interpolate from, so its history
-  // is only meaningful while that picture is the same chain of frames. A pair the engine starts over
-  // (a new clip, a seek, or any pair that is not the immediate successor of the last one) starts the
-  // SR history over as well; dropping it mid-chain is what produced the first NVSDK_NGX_Result_Fail.
-  // The SR session's hand-off (upscaleOnce) records on slot 0 through begin(), so the ring stays
-  // off while super resolution is active.
-  const bool asyncRing = asyncEnv && !upscaling;
-  const bool srReset = !nextPair && !samePair;
-
-  // A prefetched pass only serves the call it was recorded for; anything else (out-of-order slot
-  // request, a cut, a different clip or a changed count) waits it out and drops it.
-  int prefetchedSlot = -1;
-  if (s.prefetch.valid) {
-    const Impl::PrefetchPass& pf = s.prefetch;
-    if (asyncRing && samePair && pf.pairIndex == pairIndex && pf.mfIndex == multiFrameIndex &&
-        pf.mfCount == multiFrameCount && pf.format.matches(format)) {
-      prefetchedSlot = int(pf.slot);
-    } else if (!s.gpu->waitSlot(pf.slot, error)) {
-      return false;
-    }
-    s.prefetch.valid = false;
-  }
-
-  // Slot holding this pair's reset pass (pair start only), and the slot holding the output pass.
-  int resetSlot = -1;
-  if (!samePair) {
-    // Pass 1: previous frame. It resets the temporal history; its output is thrown away. Its picture
-    // is upscaled here too when this is not the pair that pass 2 just left behind (`nextPair`).
-    if (!nextPair) {
-      const auto t = clockNow();
-      GenerateResult upPrev{};
-      if (!stageUpscale(prev, true, prevMv, s.mvWidth, s.mvHeight, upPrev, srReset)) return false;
-      uploadMs += sinceMs(t);
-      srSpent += upPrev.evaluateMs;
-      srGpuSpent += upPrev.gpuMs;
-      // Same reuse rule as the colour texture: the previous pair's pass 2 left its current frame's
-      // motion field in the texture, and that frame is this pair's previous frame. Upload the field
-      // here, resampled from the clip's geometry to the engine-sized texture -- the same path with or
-      // without SR. SR must not write this session's texture: the two Gpu instances track resource
-      // states independently and sit on different queues, so a cross-session copy desynchronises the
-      // state and leaves the command list invalid on Close.
-      if (prevMv && !nextPair) {
-        const auto m = clockNow();
-        if (!uploadMotion(*s.gpu, *prevMv, error, nullptr, s.mvWidth, s.mvHeight)) return false;
-        uploadMs += sinceMs(m);
-      }
-    }
-    if (asyncRing) {
-      resetSlot = allocSlot();
-      if (!s.runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, s.affinePrev,
-                     error, false, resetSlot, true)) {
-        return false;
-      }
-    } else {
-      if (!s.runPass(true, false, !nextPair && !upscaling, prevMv && !nextPair, 1, 1, s.affinePrev,
-                     error)) {
-        return false;
-      }
-      spent += s.gpu->timings().evaluateMs;
-      gpuSpent += s.gpu->timings().totalMs;
-      copySpent += s.gpu->timings().copyMs;
-    }
-
-    // The current frame. With SR on it is already in the colour texture from the shared-texture
-    // host; otherwise it has to be uploaded. With the ring on this packing runs while pass 1 is on
-    // the GPU (its staging stage is the other one, so the copy in flight reads untouched memory).
-    const auto t = clockNow();
-    if (!stageUpscale(cur, true, curMv, s.mvWidth, s.mvHeight, upResult, srReset)) return false;
-    uploadMs += sinceMs(t);
-    srGpuSpent += upResult.gpuMs;
-    srSpent += upResult.evaluateMs;
-    s.pairSeeded = false;
-  }
-
-  // Pass 2: current frame, whose interpolation result is what we read back. Another slot of the
-  // same pair finds both the colour and the motion texture already holding this frame.
-  // The frame generator always uploads its own field, with or without SR. Under SR the same field
-  // also went to the SR session with the picture above; the two sessions keep separate textures and
-  // separate Gpu state tracking, so neither writes the other's motion field.
-  const bool uploadCurMv = curMv && !samePair;
-  if (uploadCurMv) {
-    const auto m = clockNow();
-    if (!uploadMotion(*s.gpu, *curMv, error, nullptr, s.mvWidth, s.mvHeight)) return false;
-    uploadMs += sinceMs(m);
-  }
-  // With SR the picture reached the colour texture through borrowSrOutput, so there is no upload to
-  // put on it; only the plain path (uploadColor above) has to copy its staging buffer in.
-  if (!asyncRing) {
-    if (!s.runPass(false, true, !samePair && !upscaling, uploadCurMv, multiFrameCount,
-                   multiFrameIndex, s.affineCur, error)) {
-      return false;
-    }
-    spent += s.gpu->timings().evaluateMs;
-    gpuSpent += s.gpu->timings().totalMs;
-    copySpent += s.gpu->timings().copyMs;
-  } else {
-    int outSlot = prefetchedSlot;
-    if (!samePair) {
-      outSlot = allocSlot();
-      if (!s.runPass(false, true, !samePair && !upscaling, uploadCurMv, multiFrameCount,
-                     multiFrameIndex, s.affineCur, error, false, outSlot, true)) {
-        return false;
-      }
-    } else if (outSlot < 0) {
-      // No prefetched pass matched: record this slot now and wait for it below.
-      outSlot = allocSlot();
-      if (!s.runPass(false, true, false, false, multiFrameCount, multiFrameIndex, s.affineCur,
-                     error, false, outSlot, true)) {
-        return false;
-      }
-    }
-    if (!s.gpu->waitSlot(uint32_t(outSlot), error)) return false;
-    const GpuTimings outTimings = s.gpu->slotTimings(uint32_t(outSlot));
-    spent += outTimings.evaluateMs;
-    gpuSpent += outTimings.totalMs;
-    copySpent += outTimings.copyMs;
-    if (resetSlot >= 0) {
-      // The queue runs in order, so this pass completed before the output pass above did; its
-      // timestamps only need to be read out.
-      s.gpu->resolveSlot(uint32_t(resetSlot));
-      const GpuTimings resetTimings = s.gpu->slotTimings(uint32_t(resetSlot));
-      spent += resetTimings.evaluateMs;
-      gpuSpent += resetTimings.totalMs;
-      copySpent += resetTimings.copyMs;
-    }
-  }
-  s.lastPairIndex = pairIndex;
-  s.lastPairValid = true;
-  s.seededPairIndex = pairIndex;
-  s.pairSeeded = true;
-  result.evaluateMs = spent;
-
-  const bool suppressed = s.gpu->readDisable(error);
-  if (!error.empty()) return false;
-  // The flag is the game's "do not present this frame" hint. Past the first slot of a pair the
-  // runtime sets it even though the interpolation texture is written correctly (a slot evaluated
-  // on its own matches the mid-sequence result bit for bit), so only the 2x path obeys it.
-  result.suppressed = suppressed && multiFrameCount <= 1;
-  result.uploadMs = uploadMs;
-  result.gpuMs = gpuSpent;
-  result.copyMs = copySpent;
-  // Super resolution runs on its own device, so its cost is reported apart from the engine's: summed
-  // into evaluateMs it would look like the frame generator got slower.
-  result.srMs = srSpent;
-  result.srGpuMs = srGpuSpent;
-  if (result.suppressed) {
-    result.wallMs = sinceMs(wallStart);
-    return true;
-  }
-
-  // Submit the next in-between of this pair before unpacking this one so the GPU works while the
-  // host converts the readback. Skipped for the last slot (and for the 2x path, count == 1).
-  if (asyncRing && multiFrameIndex < multiFrameCount) {
-    const int nextSlot = allocSlot();
-    if (!s.runPass(false, true, false, false, multiFrameCount, multiFrameIndex + 1, s.affineCur,
-                   error, false, nextSlot, true)) {
-      return false;
-    }
-    s.prefetch.valid = true;
-    s.prefetch.slot = uint32_t(nextSlot);
-    s.prefetch.pairIndex = pairIndex;
-    s.prefetch.mfIndex = multiFrameIndex + 1;
-    s.prefetch.mfCount = multiFrameCount;
-    s.prefetch.format = format;
-  }
-
-  const auto rb = clockNow();
-  const bool ok = readbackColor(*s.gpu, out, s.width, s.height, format, error);
-  readbackMs = sinceMs(rb);
-  result.readbackMs = readbackMs;
-  result.wallMs = sinceMs(wallStart);
+  // Run the CPU path through the shared host scheduler (common/cpu_schedule.h): hostPreparePair
+  // (ngx_session.cpp) uploads the pair and submits the reset pass, hostSubmit records the
+  // requested in-between and the next one as a prefetch, hostWait/hostUnpack collect its timings,
+  // readback and suppression flag. The scheduler also fills uploadMs/evaluateMs/readbackMs/wallMs
+  // from its own wall-clock points (evaluateMs is therefore the eval0->wait1 wall span, not just
+  // the GPU timestamps; gpuMs/copyMs/srMs come from the hooks).
+  fg::HostRequest req;
+  req.prev = &prev;
+  req.cur = &cur;
+  req.streamId = streamId;
+  req.pairIndex = pairIndex;
+  req.mfCount = multiFrameCount;
+  req.mfIndex = multiFrameIndex;
+  req.format = &format;
+  req.sink = &out;
+  const bool ok = s.scheduler.run(s, req, result, error);
+  s.hookPrevMv = nullptr;
+  s.hookCurMv = nullptr;
   return ok;
 }
 

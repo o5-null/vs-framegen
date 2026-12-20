@@ -11,6 +11,7 @@
 #include "engines/ngx/ngx_internal.h"
 #include "engines/ngx/ngx_lease.h"
 #include "engines/ngx/sr_session.h"
+#include "common/cpu_schedule.h"
 #include "nvof/nvof_motion.h"
 #include "common/yuv.h"
 #include <Windows.h>
@@ -56,7 +57,7 @@ bool runBridgeUpscale(NgxSession::Impl& s, void* shared, const ColorFormat& form
 struct Impl;
 #endif
 
-struct NgxSession::Impl {
+struct NgxSession::Impl : fg::HostSession {
   std::unique_ptr<Gpu> gpu;
   std::unique_ptr<NvOfMotion> nvof;
   MotionMode motion = MotionMode::Off;
@@ -149,25 +150,61 @@ struct NgxSession::Impl {
   bool upscaleOnce(const fg::PlaneView& src, const ColorFormat& fmt, GenerateResult& srResult,
                    bool reset, std::string& error);
 
-  // Async pass ring (CPU generate() path): a pass submitted ahead of the host consumption. One
-  // entry at most: the next in-between of the pair whose output pass the host is about to unpack.
-  struct PrefetchPass {
-    bool valid = false;
-    uint32_t slot = 0;
-    int64_t pairIndex = -1;
-    uint32_t mfIndex = 0;
-    uint32_t mfCount = 0;
-    ColorFormat format;
-  };
-  PrefetchPass prefetch;
-  // Ring slot the next submitted pass is allocated from (round robin over Gpu::kRingSlots).
-  uint32_t nextRingSlot = 0;
+  // CPU generate() host scheduler state (guarded by g_lock): the shared HostScheduler decides when
+  // a pair is prepared, which in-between is prefetched and when to wait. The fields below are what
+  // the hooks serve; batching (generateTextures/generateTexturesMulti) and the resident path do not
+  // use the scheduler, they read/write the pair caches above directly.
+  fg::HostScheduler scheduler;
+  // Reset pass of the pair currently being prepared (pair start only; -1 when none). It is
+  // submitted from hostPreparePair without waiting and its timings are collected before the slot
+  // is reused -- with a two-slot ring the prefetched in-between always reuses it, and beginSlot()
+  // would overwrite the slot's timestamp query readback.
+  int resetSlot = -1;
+  bool resetPassPending = false;
+  double resetEvalMs = 0.0;
+  double resetTotalMs = 0.0;
+  double resetCopyMs = 0.0;
+  // Last slot hostSubmit was given (scheduler alternates 0,1); picks the reset slot below.
+  int lastHostSubmitSlot = -1;
+  // Per-generate() inputs the hooks need: the motion fields only live in HostRequest's caller for
+  // the duration of the call, and the reset pass (in hostPreparePair) needs them. Valid until
+  // scheduler.run() returns.
+  const PlaneView* hookPrevMv = nullptr;
+  const PlaneView* hookCurMv = nullptr;
+  // Pair the scheduler hooks are preparing (set by hostPreparePair from the pair caches before the
+  // hooks clear them) and the request fields hostSubmit needs.
+  bool hookNextPair = false;
+  bool hookSamePair = false;
+  uint32_t hookMfCount = 1;
+  // Timing accumulators for the current scheduler.run() call.
+  double hookUploadMs = 0.0;
+  double hookSrMs = 0.0;
+  double hookSrGpuMs = 0.0;
+  // hostWait leaves the waited slot's suppression flag here for hostUnpack.
+  bool slotSuppressed = false;
+  bool slotWaited = false;
+  // hostPreparePair/hostSubmit/hostWait/hostUnpack/hostDrain: fg::HostSession hooks (CPU path).
+  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override;
+  bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override;
+  bool hostWait(int slot, std::string& error) override;
+  bool hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
+                  std::string& error) override;
+  void hostDrain() override;
   // residentRun(..., async=true) does not report the pass's suppression flag (it is not waited yet);
   // waitResident uses this bound to decide whether the flag applies (only the 2x path obeys it).
   uint32_t residentMultiBound = 1;
   // Resident pass ring: waitResident(slot) resolves the timings and the suppression flag of the
   // async pass recorded on this slot.
   uint32_t residentNextSlot = 0;
+  // Async ring for the CPU path: on unless VDLSSG_ASYNC=0 (which restores the old
+  // submit-and-wait-every-pass shape, kept as the output reference).
+  bool asyncEnv = true;
+  bool upscalingActive() const;
+  bool asyncRing() const;
+  // Engine pass duration (gpuMs/copyMs) per ring slot of the last pass recorded there. The slot's
+  // timestamp readback can be overwritten by hostSubmit's reset-timing wait of the same slot.
+  GpuTimings slotPass[Gpu::kRingSlots];
+
 
   bool init(const Config& config, std::string& error);
   void shutdown();
