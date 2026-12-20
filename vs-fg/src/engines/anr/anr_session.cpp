@@ -26,6 +26,7 @@
 // why the engine caps itself at 2x (fg_types.h, engineMaxMulti).
 
 #include "engines/anr/anr_session.h"
+#include "common/cpu_schedule.h"
 #include "common/fg_log.h"
 
 #include "d3d12/d3d12_ctx.h"
@@ -638,7 +639,7 @@ double nowMs() {
 
 }  // namespace
 
-struct AnrSession::Impl {
+struct AnrSession::Impl : fg::HostSession {
   std::unique_ptr<Gpu> gpu;
   AnrProvider provider;
   std::unique_ptr<AnrParameter> params;
@@ -668,10 +669,6 @@ struct AnrSession::Impl {
   // intermediate slots of one pair and advances once per pair, when a new frame is uploaded.
   unsigned long long pushFrameId = 0;
 
-  double passGpuEvalMs = 0.0;
-  double passGpuTotalMs = 0.0;
-  double passCopyMs = 0.0;
-
   int64_t lastPairIndex = -1;
   bool lastPairValid = false;
   int64_t seededPairIndex = -1;
@@ -686,9 +683,8 @@ struct AnrSession::Impl {
 
   // Official-shape batch: one pair's `count` generated frames, decoded once and reused by every
   // slot of that pair. A new pair (newFrame) runs `count` EvaluateFeature calls in a single command
-  // list, each into its own output UAV, then one submit and one segmented readback. `fg_filter`
-  // still calls generate() once per output slot; the later slots hit this cache instead of evaluating
-  // again, which is what keeps the pack's multi-frame state machine in the shape its host expects.
+  // list, each into its own output UAV, then one submit and one segmented readback. The scheduler
+  // drives one index per call; the batch stays valid only for the pair it was submitted for.
   struct BatchCache {
     bool valid = false;
     int64_t pairIndex = -1;
@@ -704,6 +700,42 @@ struct AnrSession::Impl {
   uint32_t pushedFrames = 0;
   bool initialized = false;
 
+  // ---- shared HostScheduler hooks (common/cpu_schedule.h) -------------------------------------
+  // The multi-frame batch keeps the pack's official one-submit shape: hostSubmit(mfIndex=1) records
+  // and submits the whole count-index batch onto one Gpu ring slot (ringSlot = slot), and the later
+  // indexes of the same pair are members of that already-submitted batch (no second evaluate).
+  // hostWait waits the batch's fence once and maps the segmented readback into batch.bytes before
+  // hostUnpack decodes any index from it. The single-pass paths (2x count==1 and YUV) run one
+  // evaluate per hostSubmit via runPassAsync.
+  fg::HostScheduler scheduler;
+  // Request fields the HostRequest does not carry, valid only for the duration of scheduler.run().
+  const PlaneView* hookCurMv = nullptr;
+  // Per host slot: what hostSubmit recorded there and which Gpu ring slot backs it.
+  struct HostSlot {
+    bool used = false;      // hostSubmit filled this host slot for the current scheduler pass
+    bool batch = false;     // this submit belongs to the whole-pair batch
+    uint32_t mfIndex = 0;
+    bool pending = false;   // submitted (single path); hostWait not yet waited it
+  };
+  HostSlot hostSlots[fg::kHostSlots];
+  // The whole-pair batch in flight. Legacy `batch` (above) caches its decoded bytes for the pair.
+  bool batchPending = false;   // hostSubmit(1) submitted the batch, hostWait/hostDrain not yet waited
+  int batchRingSlot = -1;      // Gpu ring slot the batch was recorded on
+  uint32_t batchCount = 0;
+  uint32_t batchStride = 0;
+  // Per-call timing accumulators filled by the hooks and reported through GenerateResult.
+  double slotEvalMs = 0.0, slotGpuMs = 0.0, slotCopyMs = 0.0;
+  // The batch's timing accumulators (sum of slotTimings over the batch's one submit).
+  double batchEvalMs = 0.0, batchGpuMs = 0.0, batchCopyMs = 0.0;
+  // Reset flag and copy-motion flag of the pair currently being submitted by the scheduler; set by
+  // hostPreparePair and consumed by hostSubmit.
+  bool hookReset = false;
+  bool hookCopyMotion = false;
+  bool hookUseBatch = false;
+  uint32_t hookMfCount = 1;
+  // What the disable buffer said for a slot (2x suppression).
+  bool slotSuppressed[fg::kHostSlots] = {false, false};
+
   bool init(const Config& config, std::string& error);
   void shutdown();
   bool nvofReady() const { return nvof != nullptr && !nvofDisabled; }
@@ -712,12 +744,29 @@ struct AnrSession::Impl {
   // 打开的命令列表由这里自己 begin/end，调用方只需在 fgUploadColor 之后调用。
   // fresh 非空时写“本组真的量出了一份流”；首帧、跳组、失败都会写 false。
   bool estimateMotion(std::string& error, bool manualField = false, bool* fresh = nullptr);
-  bool runPass(bool reset, bool copyColor, bool copyMotion, uint32_t multiFrameCount,
-               uint32_t multiFrameIndex, const float* cameraAffine, std::string& error);
   // Official multi-frame shape: `count` evaluates in one command list, each into its own output UAV,
-  // one submit, then copy all segments into `batch`. `color`/`motion` must already be uploaded.
-  bool runPassBatch(bool reset, bool copyColor, bool copyMotion, uint32_t count,
-                    const float* cameraAffine, std::string& error);
+  // one submit, then copy all segments into `batch`. Recorded on a specific Gpu ring slot and
+  // submitted without waiting; hostWait waits the slot and maps the segmented readback.
+  bool runPassBatchAsync(bool reset, bool copyColor, bool copyMotion, uint32_t count, int ringSlot,
+                         const float* cameraAffine, std::string& error);
+  // Single-pass (2x count==1 / YUV), recorded on a specific Gpu ring slot and submitted without
+  // waiting. hostWait waits the slot and maps the readback for the caller's hostUnpack.
+  bool runPassAsync(bool reset, bool copyColor, bool copyMotion, uint32_t multiFrameCount,
+                    uint32_t multiFrameIndex, int ringSlot, const float* cameraAffine,
+                    std::string& error);
+
+  // HostSession hooks (the caller holds g_lock).
+  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override;
+  bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override;
+  bool hostWait(int slot, std::string& error) override;
+  bool hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
+                  std::string& error) override;
+  void hostDrain() override;
+
+  // New-pair uploads + motion decision shared by hostPreparePair: uploads the colour plane, bumps
+  // pushFrameId, and picks the motion source (host mv, NVOF estimate, or the zero field). Sets
+  // hookCopyMotion. Does not run the evaluate.
+  bool preparePairFrame(const fg::HostRequest& req, std::string& error);
 };
 
 AnrSession::AnrSession() : impl_(std::make_unique<Impl>()) {}
@@ -863,6 +912,8 @@ bool AnrSession::Impl::init(const Config& config, std::string& error) {
 }
 
 void AnrSession::Impl::shutdown() {
+  // Drop any prefetched/in-flight pass before the feature and the GPU go away.
+  if (gpu != nullptr) scheduler.reset(*this);
   if (gpu != nullptr) {
     if (feature != nullptr && provider.releaseFeature != nullptr) {
       provider.releaseFeature(feature);
@@ -944,78 +995,26 @@ bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool
   return true;
 }
 
-bool AnrSession::Impl::runPass(bool reset, bool copyColor, bool copyMotion,
-                               uint32_t multiFrameCount, uint32_t multiFrameIndex,
-                               const float* cameraAffine, std::string& error) {
+// Records the official multi-frame batch onto a Gpu ring slot and submits it without waiting.
+// The map/assign of the segmented readback happens in finishBatchSubmit after the fence is
+// waited by hostWait. The Gpu has one multiOutputs_/multiReadback_ pair (not per ring slot), so
+// this ring slot stays reserved until the batch is waited and drained.
+bool AnrSession::Impl::runPassBatchAsync(bool reset, bool copyColor, bool copyMotion, uint32_t count,
+                                         int ringSlot, const float* cameraAffine,
+                                         std::string& error) {
   if (!initialized) {
     error = "vanr: the session is not initialised";
     return false;
   }
-  if (!gpu->begin(error)) {
-    return false;
-  }
-  gpu->recordDisableReset();
-  // Same texture sharing as NgxSession: the colour texture already holds the frame this pass must
-  // use whenever the previous generated frame ended on the next real frame.
-  if (copyColor) gpu->recordUploadColor();
-  gpu->recordPreEvaluate(copyColor, copyMotion);
-
-  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
-  vdlssg::fgBuildEvalOptions(opt, width, height, reset, camera, cameraAffine);
-  opt.multiFrameCount = multiFrameCount;
-  opt.multiFrameIndex = multiFrameIndex;
-  // The ANR pack ships colour programs for 8-bit sRGB, 16-bit scRGB and 10-bit PQ only, and it picks
-  // between them by (format, HDR). Our colour texture is R16G16B16A16_FLOAT, which the pack only
-  // offers as scRGB16 - reported as HDR, because scRGB is linear light above 1.0 by design. Without
-  // this flag the pack answers "no program for RGBA16F colors (format 10, HDR 0)" and the evaluate
-  // fails. The flag does not change our pixel values; the host still writes linear float.
-  opt.colorBuffersHDR = (vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R16G16B16A16_FLOAT);
-
-  NVSDK_NGX_D3D12_DLSSG_Eval_Params eval{};
-  eval.pBackbuffer = gpu->colorTexture();
-  eval.pHudless = gpu->colorTexture();
-  eval.pDepth = gpu->depthTexture();
-  eval.pMVecs = gpu->motionTexture();
-  eval.pOutputInterpFrame = gpu->outputTexture();
-  eval.pOutputRealFrame = gpu->realTexture();
-  eval.pOutputDisableInterpolation = gpu->disableTexture();
-
-  params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, pushFrameId);
-
-  const NVSDK_NGX_Result result =
-      evaluateDlssg(*params, provider, gpu->list(), feature, eval, opt);
-  if (NVSDK_NGX_FAILED(result)) {
-    error = describe("EvaluateFeature", result);
-    return false;
-  }
-
-  gpu->recordEvaluated();
-  gpu->recordPostEvaluate();
-  gpu->recordDisableReadback();
-  if (!gpu->endAndWait(error)) {
-    return false;
-  }
-
-  const GpuTimings timings = gpu->timings();
-  if (timings.valid) {
-    passGpuEvalMs += timings.evaluateMs;
-    passGpuTotalMs += timings.totalMs;
-    passCopyMs += timings.copyMs;
-  }
-  return true;
-}
-
-bool AnrSession::Impl::runPassBatch(bool reset, bool copyColor, bool copyMotion, uint32_t count,
-                                    const float* cameraAffine, std::string& error) {
-  if (!initialized) {
-    error = "vanr: the session is not initialised";
+  if (ringSlot < 0 || ringSlot >= int(Gpu::kRingSlots)) {
+    error = "vanr: host ring slot out of range";
     return false;
   }
   const uint32_t stride = gpu->ensureMultiOutput(count, error);
   if (stride == 0) {
     return false;
   }
-  if (!gpu->begin(error)) {
+  if (!gpu->beginSlot(uint32_t(ringSlot), error)) {
     return false;
   }
   gpu->recordDisableReset();
@@ -1054,31 +1053,315 @@ bool AnrSession::Impl::runPassBatch(bool reset, bool copyColor, bool copyMotion,
   }
   gpu->recordMultiPostEvaluate(count);
   gpu->recordDisableReadback();
-  if (!gpu->endAndWait(error)) {
+  if (!gpu->submit(error)) {
     return false;
   }
-
-  const GpuTimings timings = gpu->timings();
-  if (timings.valid) {
-    passGpuEvalMs += timings.evaluateMs;
-    passGpuTotalMs += timings.totalMs;
-    passCopyMs += timings.copyMs;
-  }
-
-  // Copy the whole segmented readback to host memory in one map. The per-slot decode no longer needs
-  // the GPU, so the intermediate slots of this pair are pure memory reads.
-  const uint8_t* base = gpu->mapMultiReadback(error);
-  if (!base) {
-    return false;
-  }
+  batchPending = true;
+  batchRingSlot = ringSlot;
+  batchCount = count;
+  batchStride = stride;
   batch.stride = stride;
   batch.count = count;
-  batch.bytes.assign(base, base + size_t(stride) * count);
-  batch.evalMs = passGpuEvalMs;
-  batch.gpuMs = passGpuTotalMs;
-  batch.copyMs = passCopyMs;
-  gpu->unmapMultiReadback();
+  batchEvalMs = batchGpuMs = batchCopyMs = 0.0;
+  batch.valid = false;  // hostWait will fill the cache after the fence
   return true;
+}
+
+// Single-evaluate pass (2x count==1 and the YUV paths), recorded on a specific Gpu ring slot and
+// submitted without waiting. hostWait waits the slot and maps the readback for hostUnpack.
+bool AnrSession::Impl::runPassAsync(bool reset, bool copyColor, bool copyMotion,
+                                    uint32_t multiFrameCount, uint32_t multiFrameIndex, int ringSlot,
+                                    const float* cameraAffine, std::string& error) {
+  if (!initialized) {
+    error = "vanr: the session is not initialised";
+    return false;
+  }
+  if (ringSlot < 0 || ringSlot >= int(Gpu::kRingSlots)) {
+    error = "vanr: host ring slot out of range";
+    return false;
+  }
+  if (!gpu->beginSlot(uint32_t(ringSlot), error)) {
+    return false;
+  }
+  gpu->recordDisableReset();
+  if (copyColor) gpu->recordUploadColor();
+  gpu->recordPreEvaluate(copyColor, copyMotion);
+
+  NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
+  vdlssg::fgBuildEvalOptions(opt, width, height, reset, camera, cameraAffine);
+  opt.multiFrameCount = multiFrameCount;
+  opt.multiFrameIndex = multiFrameIndex;
+  // The ANR pack ships colour programs for 8-bit sRGB, 16-bit scRGB and 10-bit PQ only, and it
+  // picks between them by (format, HDR). Our colour texture is R16G16B16A16_FLOAT, which the pack
+  // only offers as scRGB16 - reported as HDR, because scRGB is linear light above 1.0 by design.
+  opt.colorBuffersHDR =
+      (vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+  NVSDK_NGX_D3D12_DLSSG_Eval_Params eval{};
+  eval.pBackbuffer = gpu->colorTexture();
+  eval.pHudless = gpu->colorTexture();
+  eval.pDepth = gpu->depthTexture();
+  eval.pMVecs = gpu->motionTexture();
+  eval.pOutputInterpFrame = gpu->outputTexture();
+  eval.pOutputRealFrame = gpu->realTexture();
+  eval.pOutputDisableInterpolation = gpu->disableTexture();
+
+  params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, pushFrameId);
+  const NVSDK_NGX_Result result =
+      evaluateDlssg(*params, provider, gpu->list(), feature, eval, opt);
+  if (NVSDK_NGX_FAILED(result)) {
+    error = describe("EvaluateFeature", result);
+    return false;
+  }
+  gpu->recordEvaluated();
+  gpu->recordPostEvaluate();
+  gpu->recordDisableReadback();
+  if (!gpu->submit(error)) {
+    return false;
+  }
+  return true;
+}
+
+// ---- HostSession hooks (common/cpu_schedule.h) ---------------------------------------------
+// The hooks keep the legacy generate() semantics split across the scheduler:
+//   - hostPreparePair: new-pair colour/motion upload and the motion-source decision (host mv,
+//     NVOF estimate, or the zero field), exactly like the old inline newFrame block.
+//   - hostSubmit: the multi-frame batch is submitted whole at mfIndex==1 (runPassBatchAsync on
+//     the scheduler's ring slot); later indexes of the same pair are members that do not touch
+//     the GPU again. The single-pass paths (2x and YUV) run one evaluate per hostSubmit.
+//   - hostWait: waits the batch fence once (members skip it) or the slot's single fence, and
+//     reads the runtime suppression flag from the disable buffer.
+//   - hostUnpack: decodes the batch segment (or the single readback) and fills result.
+
+bool AnrSession::Impl::preparePairFrame(const fg::HostRequest& req, std::string& error) {
+  const double begin = nowMs();
+  if (!vdlssg::fgUploadColor(*gpu, *req.cur, width, height, *req.format, error)) {
+    return false;
+  }
+  double uploadMs = nowMs() - begin;
+  pairSeeded = false;
+  // One real frame per pair, and every intermediate slot of that pair evaluates against it. The
+  // pack keys "this is the same real frame as the last evaluate" on BackbufferFrameID, so bumping
+  // it per slot made each intermediate look like a new frame pushed into the history: with 4x the
+  // history raced to the end of the clip and every slot returned the last pair's midpoint.
+  pushFrameId = frameId++;
+  // firstPush is the reset flag for this pair's evaluates: it is only true before any frame has
+  // been pushed in the stream (after stream change / resetHistory, pushedFrames counts from 0).
+  const bool firstPush = pushedFrames == 0;
+  ++pushedFrames;
+  hookReset = firstPush;
+
+  // Motion source priority: the host's mv for this frame; otherwise the NVOF estimate; otherwise
+  // the zero field (the host's mv crop lacks this frame). A self-measured flow is "this frame ->
+  // the previously pushed frame", matching the engine's stored history order; a jump (seek, filter
+  // restart) makes the two frames non-adjacent and seeds again from a zero field.
+  bool nvofMotion = false;
+  const bool nv = nvofReady();
+  zeroMotion = false;
+  if (hookCurMv != nullptr) {
+    const double m0 = nowMs();
+    if (!vdlssg::fgUploadMotion(*gpu, *hookCurMv, error)) {
+      return false;
+    }
+    uploadMs += nowMs() - m0;
+    if (nvofPrevValid || nvofLumaPending) {
+      // The luminance history no longer follows; re-seed when we estimate again.
+      nvofPrevValid = false;
+      nvofLumaPending = false;
+    }
+  } else if (nv) {
+    if (nvofPrevValid && lastPairValid && req.pairIndex != lastPairIndex + 1) {
+      nvofPrevValid = false;
+      nvofLumaPending = false;
+      nvofArmed = true;
+    }
+    const double t0 = nowMs();
+    bool fresh = false;
+    if (!estimateMotion(error, false, &fresh)) {
+      return false;
+    }
+    uploadMs += nowMs() - t0;
+    if (fresh) {
+      nvofFails = 0;
+    } else if (!nvofArmed && zeroMotion && nvofFails < 8) {
+      // Recent pairs were zero fields: run zero this pair too, and quietly retry later.
+      ++nvofFails;
+    } else {
+      zeroMotion = false;
+      nvofFails = 0;
+    }
+    nvofMotion = !zeroMotion;
+    if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
+      FGLOG_I("vanr", "NVOF frame=%llu estimate=%.2f ms zero=%d", pushFrameId, nowMs() - t0,
+                   (int)zeroMotion);
+    }
+  } else {
+    zeroMotion = true;
+  }
+
+  // Whether this pair's motion buffer was just written (host field, self-measured field, or the
+  // explicit zero). Later indexes of the same pair do not copyMotion again.
+  hookCopyMotion = hookCurMv != nullptr || nvofMotion || zeroMotion;
+  return true;
+}
+
+bool AnrSession::Impl::hostPreparePair(const fg::HostRequest& req, std::string& error) {
+  if (!initialized) {
+    error = "vanr: the session is not initialised";
+    return false;
+  }
+  hookUseBatch = req.mfCount > 1 && !gpu->yuv420Enabled();
+  hookMfCount = req.mfCount;
+  return preparePairFrame(req, error);
+}
+
+bool AnrSession::Impl::hostSubmit(uint32_t mfIndex, int slot, std::string& error) {
+  if (slot < 0 || slot >= fg::kHostSlots) {
+    error = "vanr: host slot out of range";
+    return false;
+  }
+  HostSlot& hs = hostSlots[slot];
+  hs.used = true;
+  hs.mfIndex = mfIndex;
+  if (hookUseBatch) {
+    hs.batch = true;
+    hs.pending = false;
+    if (mfIndex == 1) {
+      if (!runPassBatchAsync(hookReset, true, hookCopyMotion, hookMfCount, slot, affineCur,
+                             error)) {
+        return false;
+      }
+      batchPending = true;
+      batchRingSlot = slot;
+      batchCount = hookMfCount;
+      batchStride = batch.stride;
+      batch.valid = false;
+      batchEvalMs = batchGpuMs = batchCopyMs = 0.0;
+    }
+    // A later index of the same pair is a member of the batch already submitted at mfIndex==1.
+    return true;
+  }
+  hs.batch = false;
+  // Single-pass shape: one evaluate per index. A pair's later index (YUV multi-frame) only
+  // re-evaluates with the same history flags (no colour re-upload, no motion copy, no reset).
+  const bool first = mfIndex == 1;
+  if (!runPassAsync(first ? hookReset : false, first, first && hookCopyMotion, hookMfCount, mfIndex,
+                    slot, affineCur, error)) {
+    return false;
+  }
+  hs.pending = true;
+  return true;
+}
+
+bool AnrSession::Impl::hostWait(int slot, std::string& error) {
+  if (slot < 0 || slot >= fg::kHostSlots) {
+    error = "vanr: host slot out of range";
+    return false;
+  }
+  HostSlot& hs = hostSlots[slot];
+  if (hs.batch) {
+    if (batchPending) {
+      if (!gpu->waitSlot(uint32_t(batchRingSlot), error)) {
+        return false;
+      }
+      const GpuTimings& tm = gpu->slotTimings(uint32_t(batchRingSlot));
+      if (tm.valid) {
+        batchEvalMs += tm.evaluateMs;
+        batchGpuMs += tm.totalMs;
+        batchCopyMs += tm.copyMs;
+      }
+      // Map the whole segmented readback once; later member indexes read the same host copy.
+      const uint8_t* base = gpu->mapMultiReadback(error);
+      if (!base) {
+        return false;
+      }
+      batch.stride = batchStride;
+      batch.count = batchCount;
+      batch.bytes.assign(base, base + size_t(batchStride) * batchCount);
+      batch.evalMs = batchEvalMs;
+      batch.gpuMs = batchGpuMs;
+      batch.copyMs = batchCopyMs;
+      gpu->unmapMultiReadback();
+      batch.valid = true;
+      batchPending = false;
+    }
+    slotEvalMs = batchEvalMs;
+    slotGpuMs = batchGpuMs;
+    slotCopyMs = batchCopyMs;
+    slotSuppressed[slot] = gpu->readDisable(error, batchRingSlot);
+    return error.empty();
+  }
+  if (!gpu->waitSlot(uint32_t(slot), error)) {
+    return false;
+  }
+  const GpuTimings& tm = gpu->slotTimings(uint32_t(slot));
+  slotEvalMs = slotGpuMs = slotCopyMs = 0.0;
+  if (tm.valid) {
+    slotEvalMs = tm.evaluateMs;
+    slotGpuMs = tm.totalMs;
+    slotCopyMs = tm.copyMs;
+  }
+  slotSuppressed[slot] = gpu->readDisable(error, slot);
+  hs.pending = false;
+  return error.empty();
+}
+
+bool AnrSession::Impl::hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
+                                  std::string& error) {
+  const HostSlot& hs = hostSlots[slot];
+  // The provider reports suppression through a 4-byte UAV that the host resets before every
+  // evaluation. With more than one intermediate frame the slot still interpolates, so only the
+  // 2x case is allowed to listen to it. An evaluate can only answer with the interpolation of the
+  // two frames already in its history, so the first two pushes of a stream have nothing to
+  // interpolate: the host keeps the real frame there instead of reading back.
+  const bool primed = pushedFrames > 2;
+  result.suppressed = !primed || (slotSuppressed[slot] && req.mfCount <= 1);
+  result.valid = true;
+  result.gpuMs = slotGpuMs;
+  result.copyMs = slotCopyMs;
+
+  lastPairIndex = req.pairIndex;
+  lastPairValid = true;
+  seededPairIndex = req.pairIndex;
+  pairSeeded = true;
+
+  if (result.suppressed) {
+    return true;
+  }
+  if (hs.batch) {
+    if (req.mfIndex == 0 || req.mfIndex > batch.count) {
+      error = "vanr: batch slot out of range";
+      return false;
+    }
+    const uint8_t* raw = batch.bytes.data() + size_t(req.mfIndex - 1) * batch.stride;
+    const bool tenBit = vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R10G10B10A2_UNORM;
+    vdlssg::fgReadbackColorFromRaw(raw, size_t(gpu->colorRowPitch()), tenBit, width, height,
+                                   *req.sink);
+    return true;
+  }
+  return vdlssg::fgReadbackColor(*gpu, *req.sink, width, height, *req.format, error);
+}
+
+void AnrSession::Impl::hostDrain() {
+  if (gpu != nullptr) {
+    gpu->drain();
+  }
+  batchPending = false;
+  batchRingSlot = -1;
+  batch.valid = false;
+  batch.bytes.clear();
+  for (HostSlot& hs : hostSlots) {
+    hs = HostSlot{};
+  }
+  for (int i = 0; i < fg::kHostSlots; ++i) {
+    slotSuppressed[i] = false;
+  }
+  slotEvalMs = slotGpuMs = slotCopyMs = 0.0;
+  batchEvalMs = batchGpuMs = batchCopyMs = 0.0;
+  lastPairIndex = -1;
+  lastPairValid = false;
+  seededPairIndex = -1;
+  pairSeeded = false;
 }
 
 AnrSession::~AnrSession() = default;
@@ -1144,10 +1427,7 @@ void AnrSession::resetHistory() {
   FGLOG_I("vanr", "diag: resetHistory called");
   std::fflush(stderr);
   std::lock_guard<std::mutex> guard(g_lock);
-  impl_->lastPairIndex = -1;
-  impl_->lastPairValid = false;
-  impl_->seededPairIndex = -1;
-  impl_->pairSeeded = false;
+  impl_->scheduler.reset(*impl_);
   impl_->pushedFrames = 0;
   impl_->nvofPrevValid = false;
   impl_->nvofLumaPending = false;
@@ -1195,16 +1475,12 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     impl.cacheStreamId = streamId;
     FGLOG_I("vanr", "diag: stream change -> %llu", (unsigned long long)streamId);
     std::fflush(stderr);
-    impl.lastPairIndex = -1;
-    impl.lastPairValid = false;
-    impl.seededPairIndex = -1;
-    impl.pairSeeded = false;
+    impl.scheduler.reset(impl);
     impl.pushedFrames = 0;
     impl.nvofPrevValid = false;
     impl.nvofLumaPending = false;
   }
 
-  const bool samePair = impl.pairSeeded && pairIndex == impl.seededPairIndex;
   const bool yuv420 = impl.gpu->yuv420Enabled();
   if (yuv420) {
     impl.gpu->setYuvColor(format);
@@ -1223,188 +1499,16 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     }
   }
 
-  const double wallStart = nowMs();
-  double uploadMs = 0.0;
-
-  // One pass now: the accumulators have a single evaluate to hold, cleared once so the caller sees
-  // only this pair's cost.
-  impl.passGpuEvalMs = 0.0;
-  impl.passGpuTotalMs = 0.0;
-  impl.passCopyMs = 0.0;
-
-  // One evaluate per pair, pushing cur. The pack interpolates the transition it has seen complete:
-  // an evaluate that pushes frame X returns the interpolation of the two frames pushed before X, so
-  // the push of X is the "frame after" that lets it finish the previous transition. frame_gen hands
-  // us prev = srcA+1 and cur = srcA+2 while kFeedAhead is on, so pushing cur makes the readback the
-  // interpolation of (srcA, srcA+1) - this pair.
-  // The previous shape pushed prev as well (a pass of its own, with the reset flag). With the frame
-  // fed ahead that pass re-pushed the frame the last pair's evaluate had already pushed, so the
-  // history held two identical backbuffers in a row and the pack, seeing no motion between them,
-  // returned the real frame at every midpoint - measured on a bar moving 80 px per frame, where each
-  // midpoint slot came back exactly on prev instead of halfway between the two.
-  const bool newFrame = !samePair;
-  const bool firstPush = newFrame && impl.pushedFrames == 0;
-  // The official replay host evaluates all `count` indices of a real frame in one command list, each
-  // into its own output UAV, then submits once. Our legacy shape (one evaluate + submit per slot)
-  // breaks the pack's multi-frame state machine for count>1. Use the batch shape for RGB multi-frame;
-  // 2x (count==1) keeps the proven single-evaluate path, and YUV keeps the fused readback path.
-  const bool useBatch = multiFrameCount > 1 && !yuv420;
-
-  bool nvofMotion = false;
-  if (newFrame) {
-    const double begin = nowMs();
-    if (!vdlssg::fgUploadColor(*impl.gpu, cur, impl.width, impl.height, format, error)) {
-      return false;
-    }
-    uploadMs += nowMs() - begin;
-    impl.pairSeeded = false;
-    // One real frame per pair, and every intermediate slot of that pair evaluates against it. The
-    // pack keys "this is the same real frame as the last evaluate" on BackbufferFrameID, so bumping
-    // it per slot made each intermediate look like a new frame pushed into the history: with 4x the
-    // history raced to the end of the clip and every slot returned the last pair's midpoint.
-    impl.pushFrameId = impl.frameId++;
-    ++impl.pushedFrames;
-    // 运动来源，按优先级：宿主给了这一帧的 mv；否则 NVOF 自己量；否则宿主没给全（mv 裁剪里缺
-    // 这一帧的场）就用零场，而不是沿用上一帧留下的缓冲。
-    // 自测量的是“这一帧 -> 上一次 push 的帧”，与引擎存下来的历史顺序一致；跳组（seek、滤镜重启）
-    // 会让两帧不再相邻，这时按首帧处理，先落一个零场再重新播种。
-    // 选运动来源：
-    //  * 宿主 mv 有这一帧的真值 -> 直接上传，估算器不参与；
-    //  * 估算器可用 -> 自己测（自己的亮度历史，与引擎存下的帧顺序一致）；
-    //  * 什么都没有 -> 零场。
-    // 测不出来时零场先跑几组再重试，而不是逐帧重试。宿主 mv 不做“真值”判断：剪辑/SVP 的场本来就
-    // 常是同一帧摊出来的恒零场或近似值，替它猜只会更糟。
-    const bool nv = impl.nvofReady();
-    impl.zeroMotion = false;
-    nvofMotion = false;
-    if (curMv != nullptr) {
-      const double begin = nowMs();
-      if (!vdlssg::fgUploadMotion(*impl.gpu, *curMv, error)) {
-        return false;
-      }
-      uploadMs += nowMs() - begin;
-      if (impl.nvofPrevValid || impl.nvofLumaPending) {
-        // 这个组的亮度历史不再跟随，回到自测时重新播种。
-        impl.nvofPrevValid = false;
-        impl.nvofLumaPending = false;
-      }
-    } else if (nv) {
-      if (impl.nvofPrevValid && impl.lastPairValid && pairIndex != impl.lastPairIndex + 1) {
-        impl.nvofPrevValid = false;
-        impl.nvofLumaPending = false;
-        impl.nvofArmed = true;
-      }
-      const double t0 = nowMs();
-      bool fresh = false;
-      // [diag] 进入估算前的历史状态：prevValid 一直是 0 说明上一组没有被标成“已播种”。
-      FGLOG_I("vanr", "diag: preEstimate mem=%p", (void*)&impl.nvofPrevValid);
-    FGLOG_I("vanr", "diag: preEstimate val=%d", (int)impl.nvofPrevValid);
-    if (std::getenv("VDLSSG_ANR_RESET_TRACE")) {
-      static int last = -1;
-      if (last != (int)impl.nvofPrevValid) {
-        FGLOG_I("vanr", "diag: prevValid changed %d -> %d", last,
-                     (int)impl.nvofPrevValid);
-        std::fflush(stderr);
-      }
-      last = (int)impl.nvofPrevValid;
-    }
-      std::fflush(stderr);
-      if (!impl.estimateMotion(error, false, &fresh)) {
-        return false;
-      }
-      uploadMs += nowMs() - t0;
-      if (fresh) {
-        impl.nvofFails = 0;
-      } else if (!impl.nvofArmed && impl.zeroMotion && impl.nvofFails < 8) {
-        // 最近几组都是零场：这一组也零着跑，等零场显示出来再悄悄重试一次。
-        ++impl.nvofFails;
-      } else {
-        impl.zeroMotion = false;
-        impl.nvofFails = 0;
-      }
-      nvofMotion = !impl.zeroMotion;
-      if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
-        FGLOG_I("vanr", "NVOF frame=%llu estimate=%.2f ms zero=%d",
-                     impl.pushFrameId, nowMs() - t0, (int)impl.zeroMotion);
-      }
-    } else {
-      impl.zeroMotion = true;
-    }
-  }
-
-  // 这一组的运动缓冲是否刚被写过：宿主场、自测场，或显式清零。
-  const bool copyMotion = !samePair && (curMv != nullptr || nvofMotion || impl.zeroMotion);
-
-  bool batchBuilt = false;
-  if (useBatch) {
-    if (newFrame || !impl.batch.valid || impl.batch.pairIndex != pairIndex ||
-        impl.batch.count != multiFrameCount || impl.batch.streamId != streamId) {
-      if (!impl.runPassBatch(firstPush, !samePair, copyMotion, multiFrameCount, impl.affineCur,
-                             error)) {
-        return false;
-      }
-      impl.batch.valid = true;
-      impl.batch.pairIndex = pairIndex;
-      impl.batch.streamId = streamId;
-      impl.batch.count = multiFrameCount;
-      batchBuilt = true;
-    }
-    impl.passGpuEvalMs = impl.batch.evalMs;
-    impl.passGpuTotalMs = impl.batch.gpuMs;
-    impl.passCopyMs = impl.batch.copyMs;
-    (void)batchBuilt;
-  } else {
-    if (!impl.runPass(firstPush, !samePair, copyMotion, multiFrameCount, multiFrameIndex,
-                      impl.affineCur, error)) {
-      return false;
-    }
-  }
-  impl.lastPairIndex = pairIndex;
-  impl.lastPairValid = true;
-  impl.seededPairIndex = pairIndex;
-  impl.pairSeeded = true;
-
-  // The provider reports suppression through a 4-byte UAV that the host resets before every
-  // evaluation. With more than one intermediate frame the slot still interpolates, so only the
-  // 2x case is allowed to listen to it.
-  // An evaluate can only answer with the interpolation of the two frames already in its history, so
-  // the first two pushes of a stream have nothing to interpolate and their target stays untouched:
-  // the host must keep the real frame there instead of reading back.
-  const bool suppressed = impl.gpu->readDisable(error);
-  if (!error.empty()) {
-    return false;
-  }
-  const bool primed = impl.pushedFrames > 2;
-  result.suppressed = !primed || (suppressed && multiFrameCount <= 1);
-
-  result.uploadMs = uploadMs;
-  result.evaluateMs = impl.passGpuEvalMs;
-  result.gpuMs = impl.passGpuTotalMs;
-  result.copyMs = impl.passCopyMs;
-
-  if (result.suppressed) {
-    result.wallMs = nowMs() - wallStart;
-    return true;
-  }
-
-  const double readbackStart = nowMs();
-  if (useBatch) {
-    // `count` generated frames sit in the cache as `count` segments; multiFrameIndex is 1-based.
-    if (multiFrameIndex == 0 || multiFrameIndex > impl.batch.count) {
-      error = "vanr: batch slot out of range";
-      return false;
-    }
-    const uint8_t* raw = impl.batch.bytes.data() + size_t(multiFrameIndex - 1) * impl.batch.stride;
-    const bool tenBit =
-        vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R10G10B10A2_UNORM;
-    vdlssg::fgReadbackColorFromRaw(raw, size_t(impl.gpu->colorRowPitch()), tenBit, impl.width,
-                                   impl.height, out);
-  } else if (!vdlssg::fgReadbackColor(*impl.gpu, out, impl.width, impl.height, format, error)) {
-    return false;
-  }
-  result.readbackMs = nowMs() - readbackStart;
-  result.wallMs = nowMs() - wallStart;
-  return true;
+  // The shared host scheduler drives the split: hostPreparePair on a new pair (colour/motion
+  // uploads + motion source), hostSubmit (the whole multi-frame batch on mfIndex==1 of a batch
+  // pair, one evaluate per submit on the single-pass paths), hostWait (fence + disable read), and
+  // hostUnpack (decode into `out`). The request carries everything HostRequest defines.
+  const fg::HostRequest req{&prev, &cur, streamId, pairIndex, multiFrameCount, multiFrameIndex,
+                            &format, &out};
+  impl.hookCurMv = curMv;
+  const bool ok = impl.scheduler.run(impl, req, result, error);
+  impl.hookCurMv = nullptr;
+  return ok;
 }
 
 }  // namespace anr

@@ -428,6 +428,57 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
   宿主瓶颈在 50 MB/帧回读带宽）。
 - 测试宿主进程退出码偶发 `0xC0000005`（0x40000015 终止）在基线 DLL 上同样可见，与改动无关。
 
+### 公共主机调度层：ANR CPU 路径接入 `HostScheduler`（2026-12-20）
+
+`vanr` 的 CPU `generate()`（`engines\anr\anr_session.cpp`）从内联的 newFrame/批量缓存/回读
+流程改为复用 `common/cpu_schedule.h` 的 `fg::HostScheduler`。`AnrSession::Impl` 实现
+`fg::HostSession` 五个钩子；`generate()` 只做参数规范化、streamId 变化时 `scheduler.reset()`、
+`setYuvColor` 与 camera affine 计算，然后构造 `HostRequest` 调 `scheduler.run()`（`curMv`
+经 `hookCurMv` 传给 `hostPreparePair`）。
+
+- `hostPreparePair`：等价旧 newFrame 块——上传 `cur` 颜色（`fgUploadColor`）→ `pushFrameId=frameId++`
+  / `++pushedFrames`（`hookReset = pushedFrames==0` 即旧 `firstPush`）→ 运动来源决策（宿主
+  `curMv` → `fgUploadMotion` 并清 NVOF 历史；否则 NVOF `estimateMotion` 含跳组重播种与
+  `nvofFails` 计数；否则 `zeroMotion=true`），`hookCopyMotion = curMv||nvofMotion||zeroMotion`。
+  同时算 `hookUseBatch = req.mfCount>1 && !gpu->yuv420Enabled()`。
+- `hostSubmit(mfIndex, slot)`：批量路径（RGB `multi>2`）只在 `mfIndex==1` 调
+  `runPassBatchAsync(hookReset, true, hookCopyMotion, mfCount, slot, affineCur)`——整对 `count`
+  个 `EvaluateFeature`（index 1..count）在一条 command list 内、提交到 Gpu ring 槽 `slot` 且
+  不等待；同一对的后续 `mfIndex`（2..count）只是批次成员，不动 GPU。单帧路径（2x `count==1`
+  与 YUV，含 YUV 多帧逐 index）每次 `hostSubmit` 调 `runPassAsync`（非首 index 传
+  `reset=false/copyColor=false/copyMotion=false`，与旧 `runPass` 对同对第二 slot 的调用一致）。
+- `hostWait(slot)`：批量成员在首次等待（`batchPending`）时 `waitSlot(batchRingSlot)` 一次、累计
+  `slotTimings` 到 `batchEvalMs/GpuMs/CopyMs`、`mapMultiReadback`→`batch.bytes`（一次），后续成员
+  跳过等待直接读同一 host 拷贝；单帧路径 `waitSlot(slot)` 累计 `slotTimings(slot)`。两种路径最后
+  都 `gpu->readDisable(error, batch?batchRingSlot:slot)` 存 `slotSuppressed[slot]`。
+- `hostUnpack(req, slot, result, error)`：`suppressed = !(pushedFrames>2) || (slotSuppressed &&
+  req.mfCount<=1)`、`result.valid=true`、`result.gpuMs/copyMs` 取本次槽/批的 `slotTimings` 累计；
+  批量未抑制时按 `(mfIndex-1)*batch.stride` 取段走 `fgReadbackColorFromRaw`，单帧走
+  `fgReadbackColor`。写 `lastPairIndex/lastPairValid/seededPairIndex/pairSeeded`。
+- `hostDrain`：`gpu->drain()` + 清批量 pending/`batch.valid`/`batch.bytes`、各 `HostSlot`、
+  `slotSuppressed`、计时累计与四个 pair 缓存（对应放弃的 pass 可能已覆盖纹理）；**不清
+  `pushedFrames`/NVOF 历史**（旧代码只在 stream 变化或 `resetHistory()` 清）。
+- 生命周期：`shutdown()` 先 `scheduler.reset(*this)` 再释放 feature/params/GPU；`resetHistory()`
+  与 `generate()` 的 streamId 变化分支调 `scheduler.reset(*this)` 后再清 `pushedFrames`/NVOF 状态；
+  旧同步 `runPass`/`runPassBatch` 已删除，`runPassAsync`/`runPassBatchAsync` 为唯一路径。
+- Gpu 限制：`Gpu` 只有 `kRingSlots=2` 个 ring 槽且 `multiOutputs_/multiReadback_` 为全局单份
+  （非每槽），因此批次在飞期间同一时刻只允许一个批次占用其 ring 槽；HostScheduler 对同一对
+  只提交一次批次（成员不触 GPU）、等待后才进入下一对，满足该约束。
+- 时序口径变化：调度器覆盖 `uploadMs`=hostPreparePair 墙钟（含颜色上传与 NVOF
+  estimateMotion 的 submit+wait）、`evaluateMs`=eval0→wait1 墙钟、`readbackMs`=wait1→unpack
+  结束、`wallMs`=整调用；`gpuMs/copyMs` 取 GPU 时间戳（批量成员复用首次等待的批次累计值，与
+  旧代码对每个 slot 报同一批 `passGpuTotalMs` 一致）。
+
+验证（RTX 3080、R74 `.venv` Core API 4.2、`测试数据\1080p` PNG 序列 960×540 输出、
+`proxy_dir` 指向 `bin\anr` 包副本、`log=1`；临时脚本 `anr_host.py`/`anr_phase.py`/`anr_seek.py`）：
+
+- 正确性：`rgb` multi=2/3/4/5/6、`yuv420p8` multi=2/3、`yuv420p10` multi=2 逐帧平面 md5
+  与改动前基线 DLL 全部一致；`VDLSSG_ANR_NVOF=0`（零场分支）multi=3 一致；乱序 seek 序列
+  （forward/backward/far）、Fresh `FrameGen` 新 stream 序列与基线一致。
+- 修复记录：首版批量路径崩溃 `0xC0000005`——`runPassBatchAsync` 未把 `ensureMultiOutput`
+  返回的 stride 写回 `batch.stride`，`hostWait` 的 `batch.bytes.assign` 长度算成 0/旧值导致
+  `hostUnpack` 越界；补 `batch.stride/batch.count` 后全部通过。
+
 ## 每帧开销分解（1080p，RTX 3080）
 
 `test\engine_bench.py` 的 `LOG=1` 把插件自报的毫秒数（stderr）和墙钟一起抓出来，宿主时间 = 墙钟 − 自报：
