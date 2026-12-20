@@ -6,11 +6,15 @@
 // helpers are header-only and inline so no shared build file (CMakeLists) has to change.
 
 #include <Windows.h>
+#include <immintrin.h>
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -71,6 +75,84 @@ inline uint16_t floatToHalf(float f) {
 
 // --- Row parallel helper ------------------------------------------------------------------------
 
+// Persistent worker pool: the per-call thread creation of the first version cost roughly as much
+// as the pack/unpack work itself on 1080p frames. The instance is intentionally leaked so its
+// worker threads are never joined from a static destructor during DLL unload.
+class ThreadPool {
+ public:
+  static ThreadPool& instance() {
+    static ThreadPool* pool = new ThreadPool();
+    return *pool;
+  }
+
+  // Runs fn(0..jobs-1) on the calling thread and the workers; serialised between callers.
+  void run(uint32_t jobs, const std::function<void(uint32_t)>& fn) {
+    if (jobs == 0) return;
+    if (jobs == 1) {
+      fn(0);
+      return;
+    }
+    std::lock_guard<std::mutex> runLock(runMu_);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_ = &fn;
+      jobs_ = jobs;
+      active_ = jobs;
+      next_ = 0;
+      ++generation_;
+    }
+    cv_.notify_all();
+    work();
+    std::unique_lock<std::mutex> lk(mu_);
+    cvDone_.wait(lk, [this] { return active_ == 0; });
+    job_ = nullptr;
+  }
+
+ private:
+  ThreadPool() {
+    const uint32_t n = (std::max)(1u, (std::min)(16u, std::thread::hardware_concurrency()));
+    workers_.reserve(n > 1 ? n - 1 : 0);
+    for (uint32_t i = 1; i < n; ++i) workers_.emplace_back([this] { workerLoop(); });
+  }
+
+  void work() {
+    for (;;) {
+      uint32_t idx = 0;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (next_ >= jobs_) return;
+        idx = next_++;
+      }
+      (*job_)(idx);
+      std::lock_guard<std::mutex> lk(mu_);
+      if (--active_ == 0) cvDone_.notify_all();
+    }
+  }
+
+  void workerLoop() {
+    uint32_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this, &seen] { return generation_ != seen; });
+        seen = generation_;
+      }
+      work();
+    }
+  }
+
+  std::mutex runMu_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable cvDone_;
+  std::vector<std::thread> workers_;
+  const std::function<void(uint32_t)>* job_ = nullptr;
+  uint32_t jobs_ = 0;
+  uint32_t active_ = 0;
+  uint32_t next_ = 0;
+  uint32_t generation_ = 0;
+};
+
 template <class Fn>
 inline void parallelRows(uint32_t rows, Fn&& fn) {
   if (rows == 0) return;
@@ -79,20 +161,13 @@ inline void parallelRows(uint32_t rows, Fn&& fn) {
     fn(0u, rows);
     return;
   }
-  std::vector<std::thread> pool;
-  pool.reserve(threads - 1);
   const uint32_t chunk = (rows + threads - 1) / threads;
-  for (uint32_t t = 0; t < threads; ++t) {
+  const uint32_t chunks = (rows + chunk - 1) / chunk;
+  ThreadPool::instance().run(chunks, [&fn, chunk, rows](uint32_t t) {
     const uint32_t y0 = t * chunk;
-    if (y0 >= rows) break;
     const uint32_t y1 = (std::min)(rows, y0 + chunk);
-    if (t + 1 == threads) {
-      fn(y0, y1);
-    } else {
-      pool.emplace_back([&fn, y0, y1]() { fn(y0, y1); });
-    }
-  }
-  for (std::thread& th : pool) th.join();
+    fn(y0, y1);
+  });
 }
 
 // --- Dynamic loader -----------------------------------------------------------------------------

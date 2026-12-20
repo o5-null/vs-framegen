@@ -145,12 +145,12 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   `ampere Ampere vulkan adapter verification: luid=0x000000000000EE29 capability=8.6 verified=1`、
   `device count gate: extended to generated count 5`、
   `activated vulkan ...\nvngx_dlssg.dll (version 3, LUID 0x000000000000EE29, multiFrameCountMax=5, runtime=1)`；
-- 帧日志：每对源帧 slot=1/5..5/5（`frame: n=2 src=0/1 slot=2/5 eval_ms=0.79 up_ms=0.00 rb_ms=2.45 gpu_ms=6.99 wall_ms=3.24`，
-  首槽 `eval_ms≈5–9 up_ms≈1.6–2.2`）；Vulkan 读回 `rb_ms≈2.0–2.7 ms`（初版曾约 50–76 ms，原因是 staging
-  缓冲未请求 `HOST_CACHED`，见下）。
+- 帧日志：每对源帧 slot=1/5..5/5（`frame: n=29 src=4/5 slot=5/5 eval_ms=1.77 up_ms=0.00 rb_ms=1.68 wall_ms=3.45`，
+  首槽 `eval_ms≈6–7 up_ms≈0.7–0.9`）；Vulkan 读回 `rb_ms≈1.6–2.1 ms`、上传 `up_ms≈0.7–0.9 ms`（持久线程池
+  与 AVX2/F16C pack/unpack；初版未加 `HOST_CACHED` 时 `rb_ms≈50–76 ms`，见下）。
 - 帧数值：`check_multi6.py`（Trim 90–92、`multi=6`）`out frames: 18`，相邻帧 MAD Vulkan
-  `0.319/0.346/0.254/0.291/0.156/0.488/0.303/0.308/0.221/0.269/0.137/0.441`（12–17 为 0），
-  D3D12 `1-2..11-12` 为 `0.334/0.226/0.290/0.146/0.393/0.305/0.308/0.220/0.271/0.136/0.435`；
+  `0.326/0.349/0.251/0.290/0.157/0.475/0.305/0.308/0.220/0.271/0.136/0.435`（12–17 为 0；F16C 舍入后与
+  D3D12 的 `1-2..11-12` 几乎一致），D3D12 旧记录 `0.334/0.226/0.290/0.146/0.393/0.305/0.308/0.220/0.271/0.136/0.435`；
   `compare_first.py`：源帧位置 `out[0]/out[6]/out[12]` 与对应源帧 MAD 均 0.000，插帧误差
   Vulkan `out[5] vs src[1]=0.391`、`out[11] vs src[2]=0.441`，D3D12 为 `0.393`/`0.435`。
 - D3D12 回归（`VDLSSG_CHANNEL=d3d12`，同 env）：退出码 0、`frames=36`、slot=1/5..5/5、日志
@@ -166,8 +166,8 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
 
 - Vulkan 通道仅支持 CPU RGBS 帧（上传/读回），不支持 shared texture 路径、GPU 驻留、SR、NVOF 与
   非 RGB 色彩空间；D3D12 通道保持原行为；
-- Vulkan 读回目前是同步 staging（`rb_ms≈2–3 ms`，已改用 `HOST_CACHED` 主机内存；初版未加该标志时
-  读回约 50–76 ms）；异步读回/GPU 侧回写留待后续；
+- Vulkan 读回目前是同步 staging（`rb_ms≈1.6–2.1 ms`，`HOST_CACHED` 主机内存 + 持久线程池 + AVX2/F16C
+  pack/unpack；初版未加该标志时读回约 50–76 ms）；异步读回/GPU 侧回写留待后续；
 - 一个 provider 一个 feature；DLSS 超分仍走 Sm86，mfg 会话拒绝 SR；
 - provider / runtime DLL 进程内常驻；
 - 6× 仅在 provider 310.9.16 上实测；其他版本若缺少 modern 门模式则回退原生上限。

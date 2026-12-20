@@ -237,13 +237,30 @@ inline void NgxVkRunner::copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize siz
 }
 
 inline void NgxVkRunner::packColor(const fg::PlaneView& frame, uint16_t* dst) {
+  const __m128i alpha = _mm_set1_epi16(0x3C00);  // 1.0 in half
   vkmfg::parallelRows(height_, [&](uint32_t y0, uint32_t y1) {
     for (uint32_t y = y0; y < y1; ++y) {
       const float* r = reinterpret_cast<const float*>(frame.data[0] + ptrdiff_t(y) * frame.stride[0]);
       const float* g = reinterpret_cast<const float*>(frame.data[1] + ptrdiff_t(y) * frame.stride[1]);
       const float* b = reinterpret_cast<const float*>(frame.data[2] + ptrdiff_t(y) * frame.stride[2]);
       uint16_t* d = dst + size_t(y) * width_ * 4;
-      for (uint32_t x = 0; x < width_; ++x) {
+      uint32_t x = 0;
+      // 8 pixels at a time: F16C converts r/g/b to half, unpack/shuffle interleaves RGBA16F.
+      for (; x + 8 <= width_; x += 8) {
+        const __m128i hr = _mm256_cvtps_ph(_mm256_loadu_ps(r + x), 0);  // round to nearest even
+        const __m128i hg = _mm256_cvtps_ph(_mm256_loadu_ps(g + x), 0);
+        const __m128i hb = _mm256_cvtps_ph(_mm256_loadu_ps(b + x), 0);
+        const __m128i rgLo = _mm_unpacklo_epi16(hr, hg);
+        const __m128i rgHi = _mm_unpackhi_epi16(hr, hg);
+        const __m128i baLo = _mm_unpacklo_epi16(hb, alpha);
+        const __m128i baHi = _mm_unpackhi_epi16(hb, alpha);
+        uint16_t* o = d + size_t(x) * 4;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm_unpacklo_epi32(rgLo, baLo));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 8), _mm_unpackhi_epi32(rgLo, baLo));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 16), _mm_unpacklo_epi32(rgHi, baHi));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(o + 24), _mm_unpackhi_epi32(rgHi, baHi));
+      }
+      for (; x < width_; ++x) {
         d[4 * x + 0] = vkmfg::floatToHalf(r[x]);
         d[4 * x + 1] = vkmfg::floatToHalf(g[x]);
         d[4 * x + 2] = vkmfg::floatToHalf(b[x]);
@@ -275,13 +292,36 @@ inline void NgxVkRunner::packMotion(const fg::PlaneView& mv, uint16_t* dst, uint
 inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink) {
   const auto* src = static_cast<const uint16_t*>(readPtr_);
   const size_t rowWords = size_t(width_) * 4;
+  // Byte masks that pick the R/G/B halves of the two pixels packed in one 16-byte load.
+  const __m128i maskR = _mm_setr_epi8(0, 1, 8, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i maskG = _mm_setr_epi8(2, 3, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  const __m128i maskB = _mm_setr_epi8(4, 5, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
   vkmfg::parallelRows(height_, [&](uint32_t y0, uint32_t y1) {
     for (uint32_t y = y0; y < y1; ++y) {
       const uint16_t* s = src + size_t(y) * rowWords;
       float* r = reinterpret_cast<float*>(sink.data[0] + ptrdiff_t(y) * sink.stride[0]);
       float* g = reinterpret_cast<float*>(sink.data[1] + ptrdiff_t(y) * sink.stride[1]);
       float* b = reinterpret_cast<float*>(sink.data[2] + ptrdiff_t(y) * sink.stride[2]);
-      for (uint32_t x = 0; x < width_; ++x) {
+      uint32_t x = 0;
+      // 8 pixels at a time: deinterleave the RGBA16F halves and convert with F16C.
+      for (; x + 8 <= width_; x += 8) {
+        const uint16_t* q = s + size_t(x) * 4;
+        const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+        const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 8));
+        const __m128i p2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16));
+        const __m128i p3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 24));
+        const auto gather = [&](const __m128i mask) {
+          const __m128i lo =
+              _mm_unpacklo_epi32(_mm_shuffle_epi8(p0, mask), _mm_shuffle_epi8(p1, mask));
+          const __m128i hi =
+              _mm_unpacklo_epi32(_mm_shuffle_epi8(p2, mask), _mm_shuffle_epi8(p3, mask));
+          return _mm_unpacklo_epi64(lo, hi);
+        };
+        _mm256_storeu_ps(r + x, _mm256_cvtph_ps(gather(maskR)));
+        _mm256_storeu_ps(g + x, _mm256_cvtph_ps(gather(maskG)));
+        _mm256_storeu_ps(b + x, _mm256_cvtph_ps(gather(maskB)));
+      }
+      for (; x < width_; ++x) {
         r[x] = vkmfg::halfToFloat(s[4 * x + 0]);
         g[x] = vkmfg::halfToFloat(s[4 * x + 1]);
         b[x] = vkmfg::halfToFloat(s[4 * x + 2]);
