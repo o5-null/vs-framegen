@@ -6,6 +6,7 @@
 
 #include "engines/flyhigh/flyhigh_session.h"
 
+#include "common/cpu_schedule.h"
 #include "common/fg_log.h"
 #include "common/yuv.h"
 
@@ -299,29 +300,103 @@ struct Api {
 
 }  // namespace
 
-struct FlyHighSession::Impl {
+struct FlyHighSession::Impl : fg::HostSession {
   Api api;
   FhEngine* engine = nullptr;
   FhModel* model = nullptr;
   FhSession* session = nullptr;
   int inPrev = -1;
   int inCur = -1;
-  int outSlot = -1;
+  // CPU-path ring slots; must match fg::kHostSlots (common/cpu_schedule.h). Each slot has its own
+  // engine output and host readback buffer so a prefetched mid never overwrites the current frame.
+  int outSlots[fg::kHostSlots] = {-1, -1};
+  bool slotPending[fg::kHostSlots] = {false, false};
   uint32_t width = 0;
   uint32_t height = 0;
   uint64_t streamCounter = 0;
   std::mutex lock;
 
-  // The pair currently held by the session; other slots of the same pair only run mid().
-  bool pairValid = false;
-  uint64_t pairStream = 0;
-  int64_t pairIndex = -1;
-  uint32_t pairCount = 0;
-  fg::ColorFormat pairFormat;
+  // CPU-path scheduler state (guarded by lock): the shared HostScheduler decides when a pair is
+  // prepared, which in-between to prefetch and when to wait.
+  fg::HostScheduler scheduler;
+  uint32_t hostMfCount = 0;
 
   std::vector<uint8_t> rgbaPrev;
   std::vector<uint8_t> rgbaCur;
-  std::vector<uint8_t> rgbaOut;
+  std::vector<uint8_t> rgbaOut[fg::kHostSlots];
+
+  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override {
+    const double u0 = nowMs();
+    packFrame(*req.prev, *req.format, width, height, rgbaPrev.data());
+    packFrame(*req.cur, *req.format, width, height, rgbaCur.data());
+    const size_t frameBytes = size_t(width) * size_t(height) * 4;
+    if (api.session_write_rgba(session, uint32_t(inPrev), rgbaPrev.data(), frameBytes) != 0 ||
+        api.session_write_rgba(session, uint32_t(inCur), rgbaCur.data(), frameBytes) != 0) {
+      error = api.errText("uploading a source frame failed");
+      return false;
+    }
+    const double p0 = nowMs();
+    if (api.session_pair(session, uint32_t(inPrev), uint32_t(inCur)) != 0) {
+      error = api.errText("pair stage failed");
+      return false;
+    }
+    const double p1 = nowMs();
+    hostMfCount = req.mfCount;
+    FGLOG_D("vflyhigh", "host prepare: upload=%.2f pair=%.2f", p0 - u0, p1 - p0);
+    return true;
+  }
+
+  bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override {
+    const float t = float(mfIndex) / float(hostMfCount + 1);
+    if (api.session_mid(session, t, uint32_t(outSlots[slot])) != 0) {
+      error = api.errText("phase render failed");
+      return false;
+    }
+    slotPending[slot] = true;
+    return true;
+  }
+
+  bool hostWait(int slot, std::string& error) override {
+    if (!slotPending[slot]) return true;  // nothing in flight in this slot
+    const double r0 = nowMs();
+    const size_t frameBytes = size_t(width) * size_t(height) * 4;
+    const int got = api.session_read_rgba(session, uint32_t(outSlots[slot]), rgbaOut[slot].data(), frameBytes);
+    if (got < 0) {
+      error = api.errText("reading the generated frame back failed");
+      return false;
+    }
+    if (size_t(got) != frameBytes) {
+      error = "reading the generated frame back returned " + std::to_string(got) + " bytes, expected " +
+              std::to_string(frameBytes);
+      return false;
+    }
+    slotPending[slot] = false;
+    FGLOG_D("vflyhigh", "host wait: slot=%d read=%.2f", slot, nowMs() - r0);
+    return true;
+  }
+
+  bool hostUnpack(const fg::HostRequest& req, int slot, fg::GenerateResult& result,
+                  std::string& error) override {
+    (void)error;
+    const double p0 = nowMs();
+    unpackFrame(rgbaOut[slot].data(), *req.format, width, height, *req.sink);
+    FGLOG_D("vflyhigh", "host unpack: slot=%d unpack=%.2f", slot, nowMs() - p0);
+    result.valid = true;
+    return true;
+  }
+
+  void hostDrain() override {
+    // The ABI has no explicit idle call: reading a pending output slot waits for the GPU, so drain
+    // every submitted slot this way and discard its result.
+    const size_t frameBytes = size_t(width) * size_t(height) * 4;
+    for (int slot = 0; slot < fg::kHostSlots; ++slot) {
+      if (!slotPending[slot]) continue;
+      if (api.session_read_rgba && session) {
+        api.session_read_rgba(session, uint32_t(outSlots[slot]), rgbaOut[slot].data(), frameBytes);
+      }
+      slotPending[slot] = false;
+    }
+  }
 
   // What a filter must agree on to share this session (besides the frame size).
   std::wstring proxyDir;
@@ -413,15 +488,21 @@ struct FlyHighSession::Impl {
     }
     inPrev = api.session_add_input(session);
     inCur = api.session_add_input(session);
-    outSlot = api.session_add_output(session);
-    if (inPrev < 0 || inCur < 0 || outSlot < 0) {
-      error = api.errText("adding the two input slots and the output slot failed");
+    if (inPrev < 0 || inCur < 0) {
+      error = api.errText("adding the two input slots failed");
       return false;
+    }
+    for (int i = 0; i < fg::kHostSlots; ++i) {
+      outSlots[i] = api.session_add_output(session);
+      if (outSlots[i] < 0) {
+        error = api.errText("adding the output slots failed");
+        return false;
+      }
     }
     const size_t frameBytes = size_t(width) * size_t(height) * 4;
     rgbaPrev.resize(frameBytes);
     rgbaCur.resize(frameBytes);
-    rgbaOut.resize(frameBytes);
+    for (int i = 0; i < fg::kHostSlots; ++i) rgbaOut[i].resize(frameBytes);
     if (so.fast_render != 0 && envU32("VFG_FLYHIGH_WARMUP", 1) != 0 && api.session_warm_up) {
       if (api.session_warm_up(session) != 0) {
         error = api.errText("fh_session_warm_up failed");
@@ -447,6 +528,8 @@ struct FlyHighSession::Impl {
 
   void shutdown() {
     if (session) {
+      // Retire any prefetched/in-flight pass before the engine session goes away.
+      scheduler.reset(*this);
       api.session_destroy(session);
       session = nullptr;
     }
@@ -461,7 +544,7 @@ struct FlyHighSession::Impl {
     api.unload();
     rgbaPrev.clear();
     rgbaCur.clear();
-    rgbaOut.clear();
+    for (int i = 0; i < fg::kHostSlots; ++i) rgbaOut[i].clear();
   }
 };
 
@@ -487,6 +570,8 @@ uint32_t FlyHighSession::height() const { return impl_->height; }
 
 uint64_t FlyHighSession::newStream() {
   std::lock_guard<std::mutex> guard(impl_->lock);
+  // Retire any prefetched pass of the previous stream before handing out a new id.
+  impl_->scheduler.reset(*impl_);
   return ++impl_->streamCounter;
 }
 
@@ -553,71 +638,16 @@ bool FlyHighSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cu
             " is out of range";
     return false;
   }
-  const float t = float(multiFrameIndex) / float(multiFrameCount + 1);
-  const double tStart = nowMs();
-
-  double uploadMs = 0.0, pairMs = 0.0, midMs = 0.0, readMs = 0.0, unpackMs = 0.0;
-  const bool needPair = !s.pairValid || s.pairStream != streamId || s.pairIndex != pairIndex ||
-                        s.pairCount != multiFrameCount || !s.pairFormat.matches(format);
-  if (needPair) {
-    const double u0 = nowMs();
-    packFrame(prev, format, s.width, s.height, s.rgbaPrev.data());
-    packFrame(cur, format, s.width, s.height, s.rgbaCur.data());
-    const size_t frameBytes = size_t(s.width) * size_t(s.height) * 4;
-    if (s.api.session_write_rgba(s.session, uint32_t(s.inPrev), s.rgbaPrev.data(), frameBytes) != 0 ||
-        s.api.session_write_rgba(s.session, uint32_t(s.inCur), s.rgbaCur.data(), frameBytes) != 0) {
-      error = s.api.errText("uploading a source frame failed");
-      return false;
-    }
-    const double p0 = nowMs();
-    uploadMs = p0 - u0;
-    if (s.api.session_pair(s.session, uint32_t(s.inPrev), uint32_t(s.inCur)) != 0) {
-      s.pairValid = false;
-      error = s.api.errText("pair stage failed");
-      return false;
-    }
-    pairMs = nowMs() - p0;
-    // linear_t runs its t-dependent network once per pair at the middle; other counts are still
-    // served from the same pair, so the cache is keyed by every input that shapes the motion.
-    s.pairValid = true;
-    s.pairStream = streamId;
-    s.pairIndex = pairIndex;
-    s.pairCount = multiFrameCount;
-    s.pairFormat = format;
-  }
-
-  const double m0 = nowMs();
-  if (s.api.session_mid(s.session, t, uint32_t(s.outSlot)) != 0) {
-    error = s.api.errText("phase render failed");
-    return false;
-  }
-  midMs = nowMs() - m0;
-
-  const double r0 = nowMs();
-  const size_t frameBytes = size_t(s.width) * size_t(s.height) * 4;
-  const int got = s.api.session_read_rgba(s.session, uint32_t(s.outSlot), s.rgbaOut.data(), frameBytes);
-  if (got < 0) {
-    error = s.api.errText("reading the generated frame back failed");
-    return false;
-  }
-  if (size_t(got) != frameBytes) {
-    error = "reading the generated frame back returned " + std::to_string(got) + " bytes, expected " +
-            std::to_string(frameBytes);
-    return false;
-  }
-  readMs = nowMs() - r0;
-
-  const double p0 = nowMs();
-  unpackFrame(s.rgbaOut.data(), format, s.width, s.height, out);
-  unpackMs = nowMs() - p0;
-
-  result.valid = true;
-  result.uploadMs = uploadMs;
-  result.readbackMs = readMs + unpackMs;
-  result.evaluateMs = pairMs + midMs;
-  result.gpuMs = pairMs + midMs;  // the ABI waits for the GPU inside pair()/mid()
-  result.wallMs = nowMs() - tStart;
-  return true;
+  fg::HostRequest req;
+  req.prev = &prev;
+  req.cur = &cur;
+  req.streamId = streamId;
+  req.pairIndex = pairIndex;
+  req.mfCount = multiFrameCount;
+  req.mfIndex = multiFrameIndex;
+  req.format = &format;
+  req.sink = &out;
+  return s.scheduler.run(s, req, result, error);
 }
 
 }  // namespace flyhigh
