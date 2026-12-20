@@ -161,6 +161,14 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   6 帧正常（插帧 MAD 0.035/0.034/0.031/0.031）；`output2.mkv`（4K 10-bit PQ BT.2020，`T_MATRIX=2020ncl`）
   `multi=2` 输出 4 帧，Vulkan 与 D3D12 帧均值（0.1699/0.1698/0.1699/0.1699）一致、MAD 0.0010/0.0009/0.0000
   一致，4K 下 `up_ms≈17`、`rb_ms≈12`、`wall_ms≈54`（单插帧）。
+- 4K 性能对比（`bench_4k.py`，3840x1632 10-bit HEVC `2160p_hevc_yuv420p10_10bit_sdr_189s_src_崩坏星穹铁道星神★阿哈角色PV——让骰子飞[rB.mp4`
+  第 100 帧起 16 帧，源帧预解码进 VS 缓存 `max_cache_size=2048`，两轮取中位；mfg 走 Vulkan 通道，
+  `proxy\mfg` 310.9.16）：
+  - `multi=2`（15 个插帧）：sm86 wall `34–36 ms`（eval `12–14`、up `4.3`、rb `18–20`），端到端 `49–53 fps`；
+    mfg Vulkan wall `24 ms`（eval `16`、up `1.2`、rb `6.5–7.0`），端到端 `62–69 fps`；
+  - `multi=6`（75 个插帧）：sm86 wall 中位 `10 ms`（均值 `14–15`，gpu `6–8`+cp `4`，批处理重叠），端到端 `52–56 fps`；
+    mfg Vulkan wall 中位 `13–15 ms`（均值 `15–16`，eval `7`+rb `6–7` 逐帧），端到端 `50–57 fps`；
+  - 创建节点：mfg `0.75–0.9 s`，sm86 `4.0–4.4 s`；sm86 测试进程退出时 teardown 崩溃（`-1073741819`），结果行完整。
 
 ## 限制
 
