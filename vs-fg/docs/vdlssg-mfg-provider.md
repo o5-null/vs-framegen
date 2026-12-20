@@ -76,12 +76,12 @@ runtime 报告 Ampere 的 `DLSSG.MultiFrameCountMax` 只有 1（仅 2×），原
 36 帧全流程无错（每对源帧 5 个生成帧 slot=1..5/5）；相邻帧 MAD 0.14–0.48（2× 时为 0.78–0.90，
 步长为 1/6 与 1/2 之比），最后输出帧与前一帧相同（与 2× 的收尾约定一致）。
 
-## Vulkan NGX 通道（`VDLSSG_CHANNEL=vulkan`）
+## Vulkan NGX 通道（默认；`VDLSSG_CHANNEL=d3d12` 可退回 D3D12）
 
 mfg provider 支持第二条 NGX 通道：不经过 D3D12 设备，而是自建一套私有 Vulkan 设备，直接调用
-provider 的 `NVSDK_NGX_VULKAN_*` 导出生成帧。默认仍是 D3D12；设环境变量 `VDLSSG_CHANNEL=vulkan`
-（`ngx_session.cpp` 读取 `NgxProviderConfig::channel`）即切到 Vulkan。新增文件（header-only，无需改
-`CMakeLists.txt`）：
+provider 的 `NVSDK_NGX_VULKAN_*` 导出生成帧。`provider=mfg` 时默认走 Vulkan（`ngx_session.cpp`
+按 `NgxProviderConfig::channel` 选择）；设环境变量 `VDLSSG_CHANNEL=d3d12` 退回 D3D12 通道。
+新增文件（header-only，无需改 `CMakeLists.txt`）：
 
 - `src/engines/ngx/mfg/vk_dyn.h`：动态加载 `vulkan-1.dll`，实例/设备/队列/命令/内存/图像/读回
   所需函数指针与最小 Vulkan 结构体声明（不链接 `vulkan-1.lib`，不依赖 Vulkan SDK 头）；
@@ -153,7 +153,7 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   D3D12 `1-2..11-12` 为 `0.334/0.226/0.290/0.146/0.393/0.305/0.308/0.220/0.271/0.136/0.435`；
   `compare_first.py`：源帧位置 `out[0]/out[6]/out[12]` 与对应源帧 MAD 均 0.000，插帧误差
   Vulkan `out[5] vs src[1]=0.391`、`out[11] vs src[2]=0.441`，D3D12 为 `0.393`/`0.435`。
-- D3D12 回归（不设 `VDLSSG_CHANNEL`，同 env）：退出码 0、`frames=36`、slot=1/5..5/5、日志
+- D3D12 回归（`VDLSSG_CHANNEL=d3d12`，同 env）：退出码 0、`frames=36`、slot=1/5..5/5、日志
   `activated ... (version 310.9.16, ..., multiFrameCountMax=5, ngx=0x00000001)`，MAD 与上一致。
 
 ## 限制

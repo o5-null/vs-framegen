@@ -174,12 +174,14 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
   const bool mfgProvider = engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker;
-  // VDLSSG_CHANNEL=vulkan selects the mfg provider's Vulkan NGX channel (private VkDevice + CPU
-  // RGBS upload path). Other engines and the sm86 provider stay on D3D12.
+  // The mfg provider prefers its Vulkan NGX channel (private VkDevice + CPU RGBS upload path);
+  // VDLSSG_CHANNEL=d3d12 opts back to the D3D12 channel. Other engines and the sm86 provider
+  // stay on D3D12.
   channel = NgxChannel::D3D12;
   if (mfgProvider) {
     const char* channelEnv = std::getenv("VDLSSG_CHANNEL");
-    if (channelEnv && (channelEnv[0] == 'v' || channelEnv[0] == 'V')) channel = NgxChannel::Vulkan;
+    const bool wantD3d12 = channelEnv && (channelEnv[0] == 'd' || channelEnv[0] == 'D');
+    channel = wantD3d12 ? NgxChannel::D3D12 : NgxChannel::Vulkan;
   }
 
   // VDLSSG_ASYNC=0 restores the old submit-and-wait-every-pass shape (output reference).
