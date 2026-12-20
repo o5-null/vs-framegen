@@ -286,6 +286,29 @@ GPU 驻留路径（`tweenDevice`）始终用 lane 0。CPU 打包缓冲为会话�
   8.3 GB 接近 10 GB 卡上限，不建议多 lane。显存不足时卫兵会自动回落，不会 OOM 崩溃。
 
 
+### 公共主机调度层：单 lane CPU 批处理接入 `HostScheduler`（2026-12-20）
+
+单 lane CPU 路径（默认 `lanes=1`、`VFG_BATCH` 未关）已从 `tweenLane0` 的整对批处理改为复用公共
+`common/cpu_schedule.h` 的 `fg::HostScheduler` 两槽环（与 `vlsfg` 同一实现）：`VfgSession::Impl`
+实现 `fg::HostSession` 的 `hostPreparePair`/`hostSubmit`/`hostWait`/`hostUnpack`/`hostDrain`，
+槽位直接映射到 lane 0 的 `dst[slot]`/`batchHost[slot]`/`runDone[slot]`/`done[slot]`（`kHostSlots=2`）。
+`hostPreparePair` 做一次 `drainLane` + `reserveHost` + `bindPair`；`hostSubmit` 在 `stream` 上提交
+`DstImage0`/`FrameIndex` 与 `run`，并在 `copyStream` 上排 D2H + `done[slot]`；`hostWait` 只等对应槽
+的 `done[slot]`；`hostUnpack` 解包到调用方平面。调度器在等待/解包当前中间帧前预取同一对的下一张，
+`eval_ms` 首张后降到 ≤~1 ms 即 GPU 算力与主机解包重叠。
+
+- 源帧/请求失配时，`HostScheduler` 先等待并丢弃过期预取，再准备新对；`hostSubmit` 遇到复用槽
+  的未决拷贝先等 `done[slot]`。
+- `newStream`、`~Impl`、`tweenDevice`（进入设备路径前）和出错路径统一走 `scheduler.reset` →
+  `hostDrain`（同步所有 lane 的 `stream`/`copyStream`），保证在途提交在清理前完成。
+- 多 lane（`lanes>1`）仍走 `tweenMulti`，`VFG_BATCH=0` 仍走 `tweenLane0` 直连；两条路径与默认
+  调度路径 1080p multi=4 全 16 帧逐字节 md5 完全一致（含同对跨槽预取）。
+- 实测（1080p 24 源帧 `Trim 90..113`、RTX 3080、medium，同一进程 warm 后稳态每输出帧）：
+  `multi=2` 4.86 ms、`multi=4` 4.11 ms、`multi=6` 3.40 ms；`VFG_BATCH=0` 直连为 5.22 / 5.51 / 4.73 ms
+  （调度器约 −7% / −25% / −28%）。`lanes=2` 为 `multi=4` 4.85、`multi=6` 3.97 ms。
+  `multi=2/3/4/5/7/8` 主体无重复帧，乱序/逆序 seek 与顺序结果逐字节一致。
+
+
 ### GPU 驻留路径：Vulkan ↔ CUDA 零拷贝（2026-12-09）
 
 VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeResidency`、

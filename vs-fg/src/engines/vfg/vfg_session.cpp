@@ -11,6 +11,7 @@
 // format; 10 bits keeps the float input from quantising to 8).
 
 #include "common/fg_debug_log.h"
+#include "common/cpu_schedule.h"
 #include "engines/vfg/vfg_session.h"
 #include "common/row_pack.h"
 #include "common/yuv.h"
@@ -293,7 +294,7 @@ bool adapterLuid(int index, unsigned char luid[8]) {
 }  // namespace
 
 // ---------------------------------------------------------------- session
-struct VfgSession::Impl {
+struct VfgSession::Impl : fg::HostSession {
   Config config;
   CudaApi cuda;
   NvVfxApi nvf;
@@ -376,6 +377,15 @@ struct VfgSession::Impl {
   // Everything below this point is session-wide.
   Lane& lane0() { return *laneList[0]; }
   bool batch = true;  // VFG_BATCH=0 turns the pair pipeline off for A/B runs (acquire reads it)
+  // Single-lane batch CPU path goes through the shared host scheduler (common/cpu_schedule.h):
+  // HostScheduler splits pair prepare / submit / wait / unpack across two in-flight slots. The
+  // scheduler owns its ring state; hostCount/hostSlotPending map the slots onto lane0's
+  // dst[slot]/batchHost[slot]/done[slot]. cpuHostTouched is set once the scheduler has used lane0
+  // and is cleared by hostDrain, so teardown/newStream/tweenDevice only drain when needed.
+  fg::HostScheduler scheduler;
+  unsigned hostCount = 0;
+  bool hostSlotPending[fg::kHostSlots] = {};
+  bool cpuHostTouched = false;
   // Set for the native-filter bridge: the lane's context is a D3D11 interop one
   CUdevice device = 0;
   void* d3d11Device = nullptr;
@@ -394,6 +404,9 @@ struct VfgSession::Impl {
   bool diag = false;             // also unpack twice, to separate the kernel from a cold frame buffer (VFG_DIAG)
 
   ~Impl() {
+    // A scheduler pass may still hold prefetched work on lane 0; retire it before the lanes are torn down.
+    if (cpuHostTouched)
+      scheduler.reset(*this);
     // Every lane created gets its own context/stream/effect/allocation torn down here, in creation order.
     for (size_t li = 0; li < laneList.size(); li++) {
       auto& lp = laneList[li];
@@ -767,6 +780,9 @@ struct VfgSession::Impl {
       return fail(error, "the number of in-betweens is out of range");
     if (!ensureLane(error))
       return false;
+    // A CPU scheduler pass may still own lane 0's dst/host slots; drain it before the device path reuses them.
+    if (cpuHostTouched)
+      scheduler.reset(*this);
     // The device/resident path always runs on lane 0 (one context; lanes > 1 only widens the CPU path).
     Lane& l = lane0();
     CUcontext prevCtx = nullptr;
@@ -1210,6 +1226,130 @@ struct VfgSession::Impl {
     return ok;
   }
 
+  // ---- shared host scheduler hooks (single-lane batch CPU path) ----
+  // Slot indices 0..kHostSlots-1 map onto lane0's dst[slot], batchHost[slot], runDone[slot] and
+  // done[slot]. A pair is prepared once (drain + reserve + bindPair); each in-between is submitted
+  // on `stream` with its copy queued on `copyStream`, and hostWait waits for that slot's copy event.
+
+  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override {
+    const double t0 = timing ? nowMs() : 0.0;
+    if (!ensureLane(error))
+      return false;
+    if (laneList.empty())
+      return fail(error, "no lane was created");
+    Lane& l = lane0();
+    // batchHost must hold at least kHostSlots slots even for a pair with one in-between, because the
+    // scheduler may reuse the ring across calls; pairs with more in-betweens keep one slot per frame.
+    const unsigned slots = req.mfCount > static_cast<unsigned>(fg::kHostSlots)
+                               ? req.mfCount
+                               : static_cast<unsigned>(fg::kHostSlots);
+    if (!drainLane(l, error) || !reserveHost(l, slots, error) ||
+        !bindPair(l, req.pairIndex, *req.prev, *req.cur, *req.format, req.mfCount, error))
+      return false;
+    hostCount = req.mfCount;
+    for (int i = 0; i < fg::kHostSlots; i++)
+      hostSlotPending[i] = false;
+    cpuHostTouched = true;
+    if (timing)
+      std::fprintf(fglog::debug_stream(), "[vvfg] host prepare count=%u %.2f ms\n", req.mfCount, nowMs() - t0);
+    return true;
+  }
+
+  bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override {
+    if (slot < 0 || slot >= fg::kHostSlots)
+      return fail(error, "the host slot index is out of range");
+    if (mfIndex < 1 || mfIndex > hostCount)
+      return fail(error, "the frame index is out of range");
+    Lane& l = lane0();
+    const double t0 = timing ? nowMs() : 0.0;
+    CUcontext prevCtx = nullptr;
+    if (cuda.ctxPushCurrent(l.ctx) != 0)
+      return fail(error, "the CUDA context could not be bound");
+    bool ok = true;
+    // Out-of-order requests can reuse a slot whose previous copy is still pending; wait for it
+    // before overwriting the pinned buffer and destination surface.
+    if (hostSlotPending[slot]) {
+      if (cuda.eventSynchronize(l.done[slot]) != 0)
+        ok = fail(error, "the result could not be copied back");
+      else
+        hostSlotPending[slot] = false;
+    }
+    if (ok && nvf.setImage(l.effect, "DstImage0", &l.imgDst[slot]) != 0)
+      ok = fail(error, "DstImage0 was refused");
+    if (ok && nvf.setU32(l.effect, "FrameIndex", mfIndex) != 0)
+      ok = fail(error, "FrameIndex was refused");
+    if (ok && nvf.run(l.effect, 0) != 0)
+      ok = fail(error, "the run failed");
+    if (ok && cuda.eventRecord(l.runDone[slot], l.stream) != 0)
+      ok = fail(error, "recording a run event failed");
+    if (ok && cuda.streamWaitEvent(l.copyStream, l.runDone[slot], 0) != 0)
+      ok = fail(error, "the copy stream could not wait for a run");
+    if (ok && cuda.memcpyDtoHAsync(l.batchHost[slot], l.dst[slot], frameBytes, l.copyStream) != 0)
+      ok = fail(error, "copying an in-between back failed");
+    if (ok && cuda.eventRecord(l.done[slot], l.copyStream) != 0)
+      ok = fail(error, "recording an in-between event failed");
+    if (ok)
+      hostSlotPending[slot] = true;
+    cuda.ctxPopCurrent(&prevCtx);
+    if (ok && timing)
+      std::fprintf(fglog::debug_stream(), "[vvfg] host submit index=%u slot=%d %.2f ms\n", mfIndex, slot,
+                   nowMs() - t0);
+    return ok;
+  }
+
+  bool hostWait(int slot, std::string& error) override {
+    if (slot < 0 || slot >= fg::kHostSlots)
+      return fail(error, "the host slot index is out of range");
+    if (!hostSlotPending[slot])
+      return true;
+    Lane& l = lane0();
+    const double t0 = timing ? nowMs() : 0.0;
+    CUcontext prevCtx = nullptr;
+    if (cuda.ctxPushCurrent(l.ctx) != 0)
+      return fail(error, "the CUDA context could not be bound");
+    const bool ok = cuda.eventSynchronize(l.done[slot]) == 0;
+    if (ok)
+      hostSlotPending[slot] = false;
+    cuda.ctxPopCurrent(&prevCtx);
+    if (!ok)
+      return fail(error, "the result could not be copied back");
+    if (timing)
+      std::fprintf(fglog::debug_stream(), "[vvfg] host wait slot=%d %.2f ms\n", slot, nowMs() - t0);
+    return true;
+  }
+
+  bool hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result, std::string& error) override {
+    if (slot < 0 || slot >= fg::kHostSlots)
+      return fail(error, "the host slot index is out of range");
+    const double t0 = timing ? nowMs() : 0.0;
+    Lane& l = lane0();
+    if (!unpack(l.batchHost[slot], *req.sink, *req.format))
+      return fail(error, "reading the generated frame back failed");
+    result.valid = true;
+    if (timing)
+      std::fprintf(fglog::debug_stream(), "[vvfg] host unpack slot=%d %.2f ms\n", slot, nowMs() - t0);
+    return true;
+  }
+
+  void hostDrain() override {
+    for (auto& lp : laneList) {
+      if (!lp || !lp->ctx)
+        continue;
+      CUcontext prevCtx = nullptr;
+      if (cuda.ctxPushCurrent(lp->ctx) != 0)
+        continue;
+      if (lp->stream)
+        cuda.streamSynchronize(lp->stream);
+      if (lp->copyStream)
+        cuda.streamSynchronize(lp->copyStream);
+      cuda.ctxPopCurrent(&prevCtx);
+    }
+    for (int i = 0; i < fg::kHostSlots; i++)
+      hostSlotPending[i] = false;
+    hostCount = 0;
+    cpuHostTouched = false;
+  }
+
   bool fail(std::string& error, const std::string& what) {
     // The effect reports the last status through errorString(0) only in some builds; name the step instead.
     error = "NVIDIA Video Frame Generation: " + what;
@@ -1410,6 +1550,8 @@ uint64_t VfgSession::newStream() {
   // numbers this filter hands in. The shared surfaces and the packed host frames are cached by that
   // number, so the caches of the previous stream must not be matched by a frame of this one: frame 0
   // of the new stream would otherwise return the bytes of an earlier stream's frame 0.
+  if (impl_->cpuHostTouched)
+    impl_->scheduler.reset(*impl_);
   for (auto& lp : impl_->laneList)
     if (lp)
       impl_->resetLaneCaches(*lp);
@@ -1527,7 +1669,7 @@ bool VfgSession::waitDeviceRuns(void* stream, std::string& error) {
 }
 
 bool VfgSession::generate(const PlaneView& prev, const PlaneView& cur, const PlaneView*, const PlaneView*,
-                          uint64_t, int64_t pairIndex, uint32_t multiFrameCount, uint32_t multiFrameIndex,
+                          uint64_t streamId, int64_t pairIndex, uint32_t multiFrameCount, uint32_t multiFrameIndex,
                           const fg::ColorFormat& format, const PlaneSink& out, GenerateResult& result,
                           std::string& error, uint32_t srcWidth, uint32_t srcHeight, bool superResolveOnly) {
   // Under super resolution with sr_order 0 the frame generator runs this session at the target size
@@ -1542,6 +1684,35 @@ bool VfgSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   const double t0 = nowMs();
 
   // multiFrameCount = 1 is the midpoint, 2 gives thirds, 3 quarters, and so on.
+  if (multiFrameIndex < 1 || multiFrameIndex > multiFrameCount || multiFrameCount < 1 || multiFrameCount > 7) {
+    error = "NVIDIA Video Frame Generation: the frame index is out of range";
+    return false;
+  }
+  if (!s.ensureLane(error))
+    return false;
+
+  // Single-lane batch CPU path: shared HostScheduler (two in-flight slots, next in-between of the
+  // same pair submitted before the current one is waited/unpacked). lanes > 1 and VFG_BATCH=0 keep
+  // their existing tween() paths.
+  if (s.batch && s.laneList.size() == 1) {
+    fg::HostRequest req;
+    req.prev = &prev;
+    req.cur = &cur;
+    req.streamId = streamId;
+    req.pairIndex = pairIndex;
+    req.mfCount = multiFrameCount;
+    req.mfIndex = multiFrameIndex;
+    req.format = &format;
+    req.sink = &out;
+    if (!s.scheduler.run(s, req, result, error)) {
+      if (error.empty())
+        error = "vvfg: reading the generated frame back failed";
+      return false;
+    }
+    result.suppressed = false;
+    return true;
+  }
+
   if (!s.tween(pairIndex, prev, cur, out, multiFrameIndex, multiFrameCount, format, error)) {
     if (error.empty())
       error = "vvfg: reading the generated frame back failed";
