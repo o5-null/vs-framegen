@@ -497,6 +497,32 @@ std::string lowerText(const char* text) {
   return out;
 }
 
+// provider: which NGX provider vdlssg drives for its DLSS-G feature. "sm86" (default, the historical
+// dlssg_for_sm86 version.dll proxy) or "mfg" (MFG-Unlocker style provider, still a skeleton). An
+// absent argument falls back to VDLSSG_PROVIDER, then to the default Sm86. Naming it on another
+// engine is an error rather than a silent no-op.
+bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+                  std::string& error) {
+  int err = 0;
+  const char* arg = vsapi->mapGetData(in, "provider", 0, &err);
+  const char* env = std::getenv("VDLSSG_PROVIDER");
+  const char* text = (err == 0 && arg && *arg) ? arg : (env && *env ? env : nullptr);
+  if (!text) return true;
+  if (engine != Engine::Dlss) {
+    error = std::string("provider only applies to vdlssg (DLSS-G); this plugin is ") +
+            engineName(engine);
+    return false;
+  }
+  std::string value = lowerText(text);
+  if (value != "sm86" && value != "mfg") {
+    error = "provider must be \"sm86\" (dlssg_for_sm86 proxy, default) or \"mfg\" (MFG-Unlocker "
+            "provider), got \"" + value + "\"";
+    return false;
+  }
+  config.provider = value;
+  return true;
+}
+
 // LSFG (vlsfg) knobs, mirroring lsfg-vk's global/profile configuration:
 //   lsfg_perf         -> performance_mode: the +24 shader set with fewer intermediate layers
 //   lsfg_fp16         -> allow_fp16: the +48 half-precision shader set (Vulkan 1.2 shaderFloat16)
@@ -828,6 +854,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   {
     std::string error;
     if (!readPreset(vsapi, in, engine, config, error) ||
+        !readProvider(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
         !readLanes(vsapi, in, engine, multi, config, error) ||
         !readSharpness(vsapi, in, engine, config, error) ||

@@ -69,17 +69,23 @@ set(FG_CORE
   common/cpu_schedule.cpp common/frame_gen.cpp common/fg_create.cpp common/fg_filter.cpp
   common/fg_pair.cpp common/fg_props.cpp common/fg_scene.cpp common/fg_schedule.cpp)
 
+# The provider layer: interface/registry plus both providers. Sm86 ties into ngx_lease.cpp, which
+# is in FG_NGX (vdlssg / sront); FG_NGX_CPU has the same set without ngx_lease (vxessfg's CPU
+# build; the provider sources compile there but the Sm86 provider is never reached for XeSS).
+set(FG_NGX_PROVIDERS
+  engines/ngx/ngx_provider.cpp engines/ngx/ngx_provider_sm86.cpp
+  engines/ngx/ngx_provider_mfg.cpp engines/ngx/ngx_provider_mfg_scan.cpp)
+
 set(FG_NGX
   engines/ngx/ngx_session.cpp engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
   engines/ngx/ngx_color_io.cpp engines/ngx/ngx_generate.cpp engines/ngx/ngx_sr_bridge.cpp
   engines/ngx/ngx_resident.cpp engines/ngx/ngx_lease.cpp engines/ngx/sr_session.cpp
-  engines/ngx/sr_ini.cpp)
+  engines/ngx/sr_ini.cpp ${FG_NGX_PROVIDERS})
 
-# vxessfg's CPU build leaves out ngx_lease.cpp, sr_session.cpp and sr_ini.cpp.
 set(FG_NGX_CPU
   engines/ngx/ngx_session.cpp engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
   engines/ngx/ngx_color_io.cpp engines/ngx/ngx_generate.cpp engines/ngx/ngx_sr_bridge.cpp
-  engines/ngx/ngx_resident.cpp)
+  engines/ngx/ngx_resident.cpp ${FG_NGX_PROVIDERS})
 
 set(FG_D3D12
   d3d12/d3d12_ctx.cpp d3d12/d3d12_ctx_yuv.cpp d3d12/d3d12_ctx_sr.cpp
@@ -138,7 +144,7 @@ function(fg_plugin NAME PROFILE VS_INC)
   target_link_libraries(${NAME} PRIVATE
     "${NGX_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
     d3d12 d3d11 dxgi d3dcompiler
-    advapi32 user32 shell32 ole32 version)
+    advapi32 user32 shell32 ole32 version wintrust crypt32)
   foreach(dir IN LISTS P_LIBDIRS)
     if(EXISTS "${dir}/vulkan-1.lib")
       target_link_directories(${NAME} PRIVATE "${dir}")

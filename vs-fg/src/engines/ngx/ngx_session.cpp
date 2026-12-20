@@ -14,6 +14,7 @@
 #include "engines/ngx/ngx_internal.h"
 #include "engines/ngx/ngx_session_impl.h"
 #include "engines/ngx/ngx_lease.h"
+#include "engines/ngx/ngx_provider.h"
 #if defined(FG_PLUGIN_VDLSSG)
 #include "engines/ngx/sr_session.h"
 #endif
@@ -112,6 +113,55 @@ void NVSDK_CONV ngxLogCallback(const char* message, int level, int source) {
   ngxLogCallbackLocal(message, NVSDK_NGX_Logging_Level(level), NVSDK_NGX_Feature(source));
 }
 
+// The proxy is a normal DLL proxy for version.dll; it must be pulled in explicitly before NGX
+// initialises, otherwise nothing intercepts the real runtime. Renamed from loadProxy when the
+// provider seam went in: it is the Sm86 provider's proxy loader, still a session concern because
+// the preset INI and VDLSSG_NO_PROXY diagnostic live here.
+bool loadSm86Proxy(const std::wstring& proxyDir, HMODULE& module, std::string& error) {
+  const std::wstring dll = proxyDir + L"\\version.dll";
+  if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    error = "proxy version.dll not found in the plugin directory";
+    return false;
+  }
+  // The proxy writes its log next to itself; make sure the folder exists before it starts.
+  CreateDirectoryW((proxyDir + L"\\dlssg_sm86").c_str(), nullptr);
+  CreateDirectoryW((proxyDir + L"\\dlssg_sm86\\logs").c_str(), nullptr);
+
+  // The proxy forwards everything it does not intercept to the real version.dll and resolves that
+  // one through its own module name. A host that already imports version.dll (mpv does) gives it the
+  // system copy to chain to; a host that does not (the interop build imports neither) would make the
+  // forwarder find itself and jump into its own data. Pulling the system copy in first makes both
+  // hosts look the same.
+  //
+  // Off by default: the preload changes what the proxy finds on its own, and the MPV host that works
+  // today already has the system copy. A host without the import opts in with VDLSSG_VERSION_PRELOAD=1.
+  const bool preloadSystemVersion =
+      std::getenv("VDLSSG_VERSION_PRELOAD") && std::string(std::getenv("VDLSSG_VERSION_PRELOAD")) != "0";
+  if (!GetModuleHandleW(L"version.dll") && preloadSystemVersion) {
+    HMODULE systemVersion = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!systemVersion) {
+      error = "could not load the system version.dll that the proxy forwards to";
+      return false;
+    }
+  }
+
+  module = LoadLibraryW(dll.c_str());
+  if (!module) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "LoadLibraryW(version.dll) failed (error %lu)",
+                  static_cast<unsigned long>(GetLastError()));
+    error = buf;
+    return false;
+  }
+  if (g_logEnabled.load(std::memory_order_relaxed)) {
+    // The pack's proxy only installs its hooks in some hosts; knowing whether the module even made
+    // it into the process is the first split when it stays silent.
+    FGLOG_I("vdlssg", "proxy version.dll loaded at %p (GetFileVersionInfoSizeW=%p)",
+                 static_cast<void*>(module),
+                 reinterpret_cast<void*>(GetProcAddress(module, "GetFileVersionInfoSizeW")));
+  }
+  return true;
+}
 
 bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // VDLSSG_ASYNC=0 restores the old submit-and-wait-every-pass shape (output reference).
@@ -164,7 +214,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
 
-  if (!stockEngine && !loadProxy(config.proxyDir, proxyModule, error)) return false;
+  if (!stockEngine && !loadSm86Proxy(config.proxyDir, proxyModule, error)) return false;
 
   if (stockEngine && config.log) {
     FGLOG_I("vdlssg", "VDLSSG_NO_PROXY: running on the stock engine (no sm_86 pack)");
@@ -278,11 +328,51 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     return false;
   }
 
-  // NGX's process-wide lifetime is the lease, shared with the SR session: this Init is a no-op
-  // acquisition when the SR session came up first, and the SR session later adopts this device. The
-  // search paths, project id and log sink all live there, so the two paths cannot drift apart.
-  ngxLease = ngxLeaseAcquire(gpu->device(), config.proxyDir, config.log, error);
-  if (!ngxLease) return false;
+  // The provider seam: capability query + feature create go through it instead of calling
+  // ngxLeaseAcquire + NVSDK_NGX_D3D12_GetCapabilityParameters + NGX_D3D12_CREATE_DLSSG inline. The
+  // default Sm86 provider performs exactly the calls that used to be here.
+  providerKind = NgxProviderKind::Sm86;
+
+  if (engine == Engine::Dlss && !config.provider.empty()) {
+    if (!parseProviderKind(config.provider, providerKind)) {
+      error = std::string("vdlssg: unknown provider \"") + config.provider + "\"";
+      return false;
+    }
+  }
+  if (engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker) {
+    // The MFG-Unlocker provider owns its own runtime selection: the sm86 proxy is not loaded and
+    // the preset INI does not apply. It is still a skeleton and reports not-implemented in
+    // activate().
+    provider = createNgxProvider(providerKind);
+    if (!provider) {
+      error = "vdlssg: provider mfg is not available in this build";
+      return false;
+    }
+    NgxProviderConfig pc;
+    pc.device = gpu->device();
+    pc.proxyDir = config.proxyDir;
+    pc.log = config.log;
+    pc.channel = NgxChannel::D3D12;
+    if (!provider->activate(pc, error)) return false;
+    ngxLease = ngxLeaseHandle();
+  } else {
+    // NGX's process-wide lifetime is the lease, shared with the SR session: this Init is a no-op
+    // acquisition when the SR session came up first, and the SR session later adopts this device.
+    // The search paths, project id and log sink all live there, so the two paths cannot drift.
+    ngxLease = ngxLeaseAcquire(gpu->device(), config.proxyDir, config.log, error);
+    if (!ngxLease) return false;
+    provider = createNgxProvider(providerKind);
+    if (!provider) {
+      error = "vdlssg: the NGX provider could not be created";
+      return false;
+    }
+    NgxProviderConfig pc;
+    pc.device = gpu->device();
+    pc.proxyDir = config.proxyDir;
+    pc.log = config.log;
+    pc.channel = NgxChannel::D3D12;
+    if (!provider->activate(pc, error)) return false;
+  }
 
   NVSDK_NGX_Result r = NVSDK_NGX_D3D12_GetCapabilityParameters(&capabilities);
   if (NVSDK_NGX_FAILED(r)) {
@@ -299,38 +389,30 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     // The parameter is optional; without it only the plain 2x midpoint is safe to ask for.
     multiFrameCountMax = 1;
   }
-
-  r = NVSDK_NGX_D3D12_AllocateParameters(&params);
-  if (NVSDK_NGX_FAILED(r)) {
-    error = describe("AllocateParameters", r);
-    return false;
-  }
-
-  NVSDK_NGX_DLSSG_Create_Params create{};
-  create.Width = create.RenderWidth = width;
-  create.Height = create.RenderHeight = height;
-  create.NativeBackbufferFormat = colorFormatFor(engine, rgb10);
-  create.DynamicResolutionScaling = 0;
-  params->Set(NVSDK_NGX_DLSSG_Parameter_Width, width);
-  params->Set(NVSDK_NGX_DLSSG_Parameter_Height, height);
+  const uint32_t providerMax = provider ? provider->multiFrameCountMax() : 0;
+  if (providerMax > 0) multiFrameCountMax = providerMax;
 
   if (!gpu->begin(error)) return false;
-  r = NGX_D3D12_CREATE_DLSSG(gpu->list(), 1, 1, &feature, params, &create);
+  NgxDlssgFeature createdFeature;
+  const bool created = provider->createFeature(gpu->list(), width, height,
+                                               colorFormatFor(engine, rgb10), createdFeature, error);
   if (!gpu->endAndWait(error)) return false;
-  if (NVSDK_NGX_FAILED(r) || !feature) {
+  if (!created || !createdFeature.handle) {
     // 0xbad0000b: the snippet arch check rejected the runtime -- the proxy did not patch
     // dlssg_sm86\runtime\nvngx_dlssg.dll in this process. 0xbad00002: the feature was created on a
     // device the proxy did not patch (see proxyInstallLuid).
-    error = describe("CreateDlssgFeature", r);
     if (config.log) FGLOG_I("vdlssg", "NGX: created=%s", error.c_str());
-    if (r == NVSDK_NGX_Result(0xbad00002) && !config.adapterAuto) {
+    if (error.find("0xbad00002") != std::string::npos && !config.adapterAuto) {
       error += ": the sm86 proxy patches one card only, and gpu=" +
                std::to_string(config.adapterIndex) +
                " is not it - drop gpu= to follow the proxy, or try another index";
     }
     return false;
   }
-  if (config.log) FGLOG_I("vdlssg", "NGX: feature created");
+  featureHandle = createdFeature;
+  feature = featureHandle.handle;
+  params = featureHandle.params;
+  if (config.log) FGLOG_I("vdlssg", "NGX: feature created (provider=%s)", providerKindName(providerKind));
   return true;
 }
 void NgxSession::Impl::shutdown() {
@@ -345,7 +427,13 @@ void NgxSession::Impl::shutdown() {
 #endif
   // Order matters for DLSS-G: the feature owns the snippet's queue state, so it goes before the
   // parameters it was created with (NVIDIA's samples release the feature first).
-  if (feature) {
+  if (provider && featureHandle.handle) {
+    provider->releaseFeature(featureHandle);
+    feature = nullptr;
+    params = nullptr;
+  } else if (feature) {
+    // XeSS-FG and other non-DLSS engines never create a DLSS-G provider feature; keep the direct
+    // release for that path.
     NVSDK_NGX_D3D12_ReleaseFeature(feature);
     feature = nullptr;
   }
@@ -355,6 +443,10 @@ void NgxSession::Impl::shutdown() {
   capabilities = nullptr;
   // Release this session's reference. NGX itself only comes down when the last holder (this
   // generator or a live SR session) lets go, so neither can strand the other's runtime.
+  if (provider) {
+    provider->deactivate();
+    provider.reset();
+  }
   if (ngxLease) {
     ngxLeaseRelease(ngxLease);
     ngxLease = nullptr;
@@ -651,7 +743,9 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
 
   params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
   const auto tEval = std::chrono::steady_clock::now();
-  const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSSG(gpu->list(), feature, params, &eval, &opt);
+  const NVSDK_NGX_Result r =
+      provider ? provider->evaluate(gpu->list(), featureHandle, eval, opt)
+               : NGX_D3D12_EVALUATE_DLSSG(gpu->list(), feature, params, &eval, &opt);
   const auto tEvalEnd = std::chrono::steady_clock::now();
   gpu->recordEvaluated();
   if (captureOutput) {

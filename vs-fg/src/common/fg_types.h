@@ -192,6 +192,10 @@ struct Config {
   bool adapterAuto = true;
   Engine engine = Engine::Dlss;
   std::wstring proxyDir;  // folder holding the engine's runtime files
+  // DLSS-G NGX provider selection ("sm86" default, or "mfg" = MFG-Unlocker style). Set from the
+  // `provider=` script argument or VDLSSG_PROVIDER; empty means the default Sm86 provider, which is
+  // the historical dlssg_for_sm86 version.dll proxy path. Only Engine::Dlss consults this.
+  std::string provider;
   bool log = false;
   // Force the DLSS-G GPU YUV readback to 8-bit even when the source is 10-bit (or wider).
   // The output frame keeps the caller's format; only the packed PCIe transfer is quantised,

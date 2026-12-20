@@ -10,6 +10,7 @@
 #include "common/mat4.h"
 #include "engines/ngx/ngx_internal.h"
 #include "engines/ngx/ngx_lease.h"
+#include "engines/ngx/ngx_provider.h"
 #include "engines/ngx/sr_session.h"
 #include "common/cpu_schedule.h"
 #include "nvof/nvof_motion.h"
@@ -64,7 +65,16 @@ struct NgxSession::Impl : fg::HostSession {
   HMODULE proxyModule = nullptr;
   Engine engine = Engine::Dlss;
   NVSDK_NGX_Parameter* capabilities = nullptr;
+  // DLSS-G NGX provider selection: empty/"sm86" (the historical dlssg_for_sm86 version.dll proxy) or
+  // "mfg" (MFG-Unlocker style provider, still a skeleton). Resolved in createNgxProvider() from
+  // config.provider or the VDLSSG_PROVIDER environment variable.
+  std::unique_ptr<NgxProvider> provider;
+  NgxProviderKind providerKind = NgxProviderKind::Sm86;
+  // The created DLSS-G feature's parameters; owned by the feature, mirrored here for the per-pass
+  // BackbufferFrameID update. The NGX handle itself lives inside featureHandle.
   NVSDK_NGX_Parameter* params = nullptr;
+  NgxDlssgFeature featureHandle;
+  // Kept for the existing feature-null checks and the resident path's s.feature access.
   NVSDK_NGX_Handle* feature = nullptr;
   uint32_t width = 0;
   uint32_t height = 0;

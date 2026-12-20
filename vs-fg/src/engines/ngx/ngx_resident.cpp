@@ -105,7 +105,9 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   eval.pOutputInterpFrame = s.gpu->outputTexture();
   eval.pOutputDisableInterpolation = s.gpu->disableTexture();
   s.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, s.frameId++);
-  const NVSDK_NGX_Result r = NGX_D3D12_EVALUATE_DLSSG(s.gpu->list(), s.feature, s.params, &eval, &opt);
+  const NVSDK_NGX_Result r =
+      s.provider ? s.provider->evaluate(s.gpu->list(), s.featureHandle, eval, opt)
+                 : NGX_D3D12_EVALUATE_DLSSG(s.gpu->list(), s.feature, s.params, &eval, &opt);
   s.gpu->recordEvaluated();
   // The capturing pass hands the picture back through the shared output buffer and signals the
   // fence after the copy, so the caller's stream knows when it may read it.
