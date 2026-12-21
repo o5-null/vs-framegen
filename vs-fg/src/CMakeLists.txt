@@ -81,6 +81,7 @@ engines/ngx/ngx_provider_mfg_runtime.cpp engines/ngx/ngx_provider_mfg_scan.cpp
   engines/ngx/mfg/third_party/minhook/src/hde/hde64.c)
 
 set(FG_NGX
+  engines/ngx/bridge.cpp engines/ngx/bridge_pipeline.cpp
   engines/ngx/ngx_session.cpp engines/ngx/ngx_session_init.cpp engines/ngx/ngx_session_vulkan.cpp
   engines/ngx/ngx_session_host.cpp engines/ngx/ngx_session_pass.cpp
   engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
@@ -255,8 +256,9 @@ else()
 endif()
 
 # sront: DLSS super resolution session alone, for the SR repro (no frame generation).
+# sront 自己去掉了 dispatch.cpp（只有 FG_NGX_CPU_EXTRA 那组），要带一份。
 fg_plugin(sront FG_PLUGIN_VDLSSG "${VS_INCLUDE}"
-  SOURCES ${FG_CORE} ${FG_NGX} ${FG_D3D12} ${FG_FLOW} gpu/vsgpu_cu.cpp
+  SOURCES ${FG_CORE} ${FG_NGX} ${FG_D3D12} ${FG_FLOW} gpu/vsgpu_cu.cpp common/dispatch.cpp
   DEFS FG_SR_ONLY
   INCS "${CUDA_PATH}/include"
   LIBDIRS "${CUDA_PATH}/lib/x64")
