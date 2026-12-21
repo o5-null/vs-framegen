@@ -48,8 +48,14 @@ struct Stage : StageBase {
   bool eightBit = false;
 
   // 一拍二/三：同一重复组只生成一次，组内各输出帧直接取 dst[j-1]。
+  // The cache key covers the pair, the group run, the multiplier, the stream and the colour format:
+  // any of them changing invalidates the generated dst slots.
   int cadenceG = -1;
+  int cadenceB = -1;
   int cadenceK = 0;
+  int cadenceMult = 0;
+  uint64_t cadenceStream = 0;
+  fg::ColorFormat cadenceFormat;
 
   // 每张源面（0 = prev / 组头，1 = cur / 组尾）当前装着哪个源帧的 RGBA。
   // 一拍二/三的组里组内每个输出帧都要求同一对源帧，转换本来会重复 k*multi 次；

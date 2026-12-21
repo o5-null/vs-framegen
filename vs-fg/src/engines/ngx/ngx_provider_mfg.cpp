@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -49,9 +50,40 @@ namespace {
 // Same project id the stock DLSS-G session reports (ngx_lease.cpp kNgxProjectId).
 constexpr unsigned long long kMfgProjectId = 0x24480451ull;  // MFG-Unlocker DirectProvider project id
 
+std::wstring baseNameOf(const std::wstring& path) {
+  const size_t slash = path.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+std::string baseNameNarrow(const std::wstring& path) { return narrow(baseNameOf(path)); }
+
+// Process-wide provider/runtime modules: LoadLibraryW is done once per process and the modules stay
+// mapped for its lifetime (unloading NGX code that the driver runtime or patched provider may still
+// reference is unsafe). A second session reuses the loaded module instead of reloading or failing.
+struct MfgModuleState {
+  bool attempted = false;
+  bool ok = false;
+  std::string error;
+  HMODULE provider = nullptr;
+  MfgCandidatePick selected;
+  HMODULE runtime = nullptr;
+  std::wstring runtimePath;
+  ProviderExports effectiveExports{};
+  bool usingRuntime = false;
+};
+MfgModuleState& mfgModuleState() {
+  static MfgModuleState state;
+  return state;
+}
+std::mutex g_mfgModuleLock;
+
 class MfgProvider final : public NgxProvider {
  public:
   NgxProviderKind kind() const override { return NgxProviderKind::MfgUnlocker; }
+  ~MfgProvider() override {
+    // Guarantee runtime shutdown when activation failed partway or the caller skipped shutdown().
+    deactivate();
+  }
 
   bool activate(const NgxProviderConfig& config, std::string& error) override {
     if (config.channel != NgxChannel::D3D12 && config.channel != NgxChannel::Vulkan) {
@@ -105,7 +137,7 @@ class MfgProvider final : public NgxProvider {
              countLimitExtended_ ? "extended to generated count 5" : "not found; keeping native max");
     }
     if (!ampere_gpu::PatchProvider(module_, selected_.path.c_str())) {
-      error = "vdlssg: provider mfg: SM86 program preparation failed for " + narrow(selected_.path) +
+      error = "vdlssg: provider mfg: SM86 program preparation failed for " + baseNameNarrow(selected_.path) +
               " (" + describeAmpereFailure() + ")";
       return false;
     }
@@ -154,16 +186,20 @@ class MfgProvider final : public NgxProvider {
     }
     if (exceptionCode) {
       {
-        auto* base = reinterpret_cast<unsigned char*>(module_);
+        // Log module-relative offsets only: absolute module bases are ASLR addresses and not
+        // needed to locate the fault.
         unsigned long long faultRva = 0;
         unsigned long long runtimeRva = 0;
         const PVOID faultAddress = MfgLastFaultAddress();
         if (faultAddress) {
           faultRva = reinterpret_cast<uintptr_t>(faultAddress) - reinterpret_cast<uintptr_t>(module_);
-          runtimeRva = reinterpret_cast<uintptr_t>(faultAddress) - reinterpret_cast<uintptr_t>(runtime_);
+          if (runtime_) {
+            runtimeRva =
+                reinterpret_cast<uintptr_t>(faultAddress) - reinterpret_cast<uintptr_t>(runtime_);
+          }
         }
-        logMfg("Init_Ext faulted code=0x%08x moduleBase=%p rva=%llx runtimeBase=%p rva=%llx", exceptionCode, base,
-               faultRva, reinterpret_cast<void*>(runtime_), runtimeRva);
+        logMfg("Init_Ext faulted code=0x%08x moduleRva=0x%llx runtimeRva=0x%llx", exceptionCode,
+               faultRva, runtimeRva);
       }
       error = "vdlssg: provider mfg: Init_Ext faulted inside the NGX runtime";
       return false;
@@ -195,7 +231,6 @@ class MfgProvider final : public NgxProvider {
           return false;
         }
         runtimeCapabilities_ = cap;
-        logMfg("activate: runtime capabilities allocated %p", reinterpret_cast<void*>(cap));
       }
       {
         const MfgRuntimeScope runtimeScope(usingRuntime_ ? runtime_ : nullptr);
@@ -230,7 +265,7 @@ class MfgProvider final : public NgxProvider {
     active_ = true;
     if (logEnabled_) {
       logMfg("activated %ls (version %s, LUID 0x%016llX, multiFrameCountMax=%u, ngx=0x%08x)",
-             selected_.path.c_str(), describeVersion(selected_.version).c_str(),
+             baseNameOf(selected_.path).c_str(), describeVersion(selected_.version).c_str(),
              static_cast<unsigned long long>(ampere_gpu::AdapterLuid()),
              unsigned(multiFrameCountMax_), unsigned(NVSDK_NGX_Result_Success));
     }
@@ -369,6 +404,7 @@ class MfgProvider final : public NgxProvider {
   // D3D12 path, but the device identity comes from the Vulkan physical device's LUID and Init /
   // capabilities / create / evaluate run through the NVSDK_NGX_VULKAN_* exports.
   bool activateVulkan(const NgxProviderConfig& config, std::string& error) {
+    channel_ = NgxChannel::Vulkan;
     logEnabled_ = config.log;
     if (!loadProvider(config, error)) return false;
     LUID luid{};
@@ -397,7 +433,7 @@ class MfgProvider final : public NgxProvider {
              countLimitExtended_ ? "extended to generated count 5" : "not found; keeping native max");
     }
     if (!ampere_gpu::PatchProvider(module_, selected_.path.c_str())) {
-      error = "vdlssg: provider mfg: SM86 program preparation failed for " + narrow(selected_.path) +
+      error = "vdlssg: provider mfg: SM86 program preparation failed for " + baseNameNarrow(selected_.path) +
               " (" + describeAmpereFailure() + ")";
       return false;
     }
@@ -408,88 +444,127 @@ class MfgProvider final : public NgxProvider {
     }
     const std::string versionText = describeVersion(selected_.version);
     const std::wstring versionWide(versionText.begin(), versionText.end());
-    if (!vulkan_.activate(config, module_, runtime_, selected_.path.c_str(), versionWide.c_str(), luid,
-                          countLimitExtended_, logEnabled_, error)) {
+    // Mark the channel before activate(): if Vulkan Init succeeded and a later step failed, the
+    // destructor/deactivate() path must still run the Vulkan Shutdown1 on this device.
+    channel_ = NgxChannel::Vulkan;
+    if (!vulkan_.activate(config, module_, usingRuntime_ ? runtime_ : nullptr,
+                          selected_.path.c_str(), versionWide.c_str(), luid, countLimitExtended_,
+                          logEnabled_, error)) {
+      vulkan_.deactivate();
+      active_ = false;
       return false;
     }
-    channel_ = NgxChannel::Vulkan;
     active_ = true;
     return true;
   }
   bool loadProvider(const NgxProviderConfig& config, std::string& error) {
-    if (module_) {
-      error = "vdlssg: provider mfg: a previous provider module is still loaded";
-      return false;
-    }
-    std::vector<std::wstring> candidates;
-    if (!mfgCollectProviderCandidates(config.proxyDir, candidates)) {
-      error = "vdlssg: provider mfg: no provider candidates under " + narrow(config.proxyDir);
-      return false;
-    }
-    if (config.log) {
-      logMfg("%u candidate(s) under %ls", unsigned(candidates.size()), config.proxyDir.c_str());
-    }
-    MfgCandidatePick pick;
-    for (const std::wstring& path : candidates) {
-      MfgCandidate candidate;
-      if (!mfgInspectProvider(path, candidate)) continue;
-      if (!pick.valid || mfgVersionRank(candidate.version) > mfgVersionRank(pick.version)) {
-        pick.valid = true;
-        pick.path = candidate.path;
-        pick.version = candidate.version;
+    // Process-wide module/runtime singleton: LoadLibraryW and the driver runtime alias load happen
+    // once; later sessions reuse the loaded modules.
+    MfgModuleState& state = mfgModuleState();
+    std::lock_guard<std::mutex> guard(g_mfgModuleLock);
+    if (!state.attempted) {
+      state.attempted = true;
+      std::vector<std::wstring> candidates;
+      if (!mfgCollectProviderCandidates(config.proxyDir, candidates)) {
+        state.error = "vdlssg: provider mfg: no provider candidates under " +
+                      baseNameNarrow(config.proxyDir);
+      } else {
+        if (config.log) {
+          logMfg("%u candidate(s) under %ls", unsigned(candidates.size()),
+                 baseNameOf(config.proxyDir).c_str());
+        }
+        MfgCandidatePick pick;
+        for (const std::wstring& path : candidates) {
+          MfgCandidate candidate;
+          if (!mfgInspectProvider(path, candidate)) continue;
+          if (!pick.valid || mfgVersionRank(candidate.version) > mfgVersionRank(pick.version)) {
+            pick.valid = true;
+            pick.path = candidate.path;
+            pick.version = candidate.version;
+          }
+        }
+        if (!pick.valid) {
+          state.error = "vdlssg: provider mfg: no candidate under " +
+                        baseNameNarrow(config.proxyDir) +
+                        " passed identity/version inspection";
+        } else {
+          if (config.log) {
+            logMfg("selected %ls (version %s)", baseNameOf(pick.path).c_str(),
+                   describeVersion(pick.version).c_str());
+          }
+          HMODULE module = LoadLibraryW(pick.path.c_str());
+          if (!module) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "LoadLibraryW(%ls) failed (error %lu)",
+                          baseNameOf(pick.path).c_str(),
+                          static_cast<unsigned long>(GetLastError()));
+            state.error = std::string("vdlssg: provider mfg: ") + buf;
+          } else if (!mfgMappedProviderMatches(module, pick.version)) {
+            FreeLibrary(module);
+            state.error =
+                "vdlssg: provider mfg: mapped provider does not match the inspected identity/version";
+          } else if (!state.effectiveExports.resolve(module)) {
+            FreeLibrary(module);
+            state.effectiveExports = ProviderExports{};
+            state.error = "vdlssg: provider mfg: provider lacks one of the D3D12 NGX exports (Init, "
+                          "Init_Ext, PopulateParameters_Impl, CreateFeature, EvaluateFeature, "
+                          "ReleaseFeature, Shutdown1)";
+          } else {
+            state.provider = module;
+            state.selected = pick;
+            // The provider's Init_Ext only serves calls identified as coming from NGX's runtime
+            // (`_nvngx.dll`). Load the driver runtime once for the process and make its exports the
+            // call path; when no runtime is installed, keep the provider's own exports and report
+            // the provider's refusal.
+            state.runtime = mfgLoadDriverRuntime(&state.runtimePath);
+            if (config.log) {
+              logMfg("driver runtime lookup: %s lastError=%lu",
+                     state.runtime ? baseNameNarrow(state.runtimePath).c_str() : "(not found)",
+                     static_cast<unsigned long>(GetLastError()));
+            }
+            if (state.runtime) {
+              ProviderExports runtimeExports{};
+              const bool redirected = mfgInstallRuntimeCallerRedirection(module) &&
+                                      ReadRuntimeD3d12Exports(state.runtime, runtimeExports);
+              if (redirected) {
+                runtimeExports.populate =
+                    state.effectiveExports.populate;  // the provider's own PopulateParameters_Impl
+                state.effectiveExports = runtimeExports;
+                if (config.log) {
+                  logMfg("driver runtime %s loaded and redirected",
+                         baseNameNarrow(state.runtimePath).c_str());
+                }
+              } else if (config.log) {
+                logMfg("driver runtime %s present but the caller redirection failed; calling the "
+                       "provider directly",
+                       baseNameNarrow(state.runtimePath).c_str());
+              }
+            }
+            // Same meaning as MfgVulkanBackend's runtimeModule != nullptr: the runtime is loaded
+            // and passed as the caller-identity scope, even when redirection fell back to the
+            // provider's own exports.
+            state.usingRuntime = state.runtime != nullptr;
+            state.ok = true;
+          }
+        }
+      }
+      if (!state.ok && state.provider) {
+        FreeLibrary(state.provider);
+        state.provider = nullptr;
+        state.runtime = nullptr;
+        state.runtimePath.clear();
       }
     }
-    if (!pick.valid) {
-      error = "vdlssg: provider mfg: no candidate under " + narrow(config.proxyDir) +
-              " passed identity/version inspection";
+    if (!state.ok) {
+      error = state.error;
       return false;
     }
-    if (config.log) {
-      logMfg("selected %ls (version %s)", pick.path.c_str(), describeVersion(pick.version).c_str());
-    }
-    module_ = LoadLibraryW(pick.path.c_str());
-    if (!module_) {
-      char buf[256];
-      std::snprintf(buf, sizeof(buf), "LoadLibraryW(%ls) failed (error %lu)", pick.path.c_str(),
-                    static_cast<unsigned long>(GetLastError()));
-      error = std::string("vdlssg: provider mfg: ") + buf;
-      return false;
-    }
-    if (!mfgMappedProviderMatches(module_, pick.version)) {
-      FreeLibrary(module_);
-      module_ = nullptr;
-      error = "vdlssg: provider mfg: mapped provider does not match the inspected identity/version";
-      return false;
-    }
-    if (!exports_.resolve(module_)) {
-      FreeLibrary(module_);
-      module_ = nullptr;
-      exports_ = ProviderExports{};
-      error = "vdlssg: provider mfg: provider lacks one of the D3D12 NGX exports (Init, Init_Ext, "
-              "PopulateParameters_Impl, CreateFeature, EvaluateFeature, ReleaseFeature, Shutdown1)";
-      return false;
-    }
-    selected_ = pick;
-    // The provider's Init_Ext only serves calls identified as coming from NGX's runtime
-    // (`_nvngx.dll`). Load the driver runtime and make its exports the call path; when no runtime
-    // is installed, keep the provider's own exports and report the provider's refusal.
-    runtime_ = mfgLoadDriverRuntime(&runtimePath_);
-    if (config.log) logMfg("driver runtime lookup: %p path=%ls lastError=%lu", runtime_,
-                           runtimePath_.c_str(), static_cast<unsigned long>(GetLastError()));
-    if (runtime_) {
-      ProviderExports runtimeExports{};
-      const bool redirected =
-          mfgInstallRuntimeCallerRedirection(module_) && ReadRuntimeD3d12Exports(runtime_, runtimeExports);
-      if (redirected) {
-        runtimeExports.populate = exports_.populate;  // the provider's own PopulateParameters_Impl
-        exports_ = runtimeExports;
-        usingRuntime_ = true;
-        if (config.log) logMfg("driver runtime %ls loaded and redirected", runtimePath_.c_str());
-      } else if (config.log) {
-        logMfg("driver runtime %ls present but the caller redirection failed; calling the provider directly",
-               runtimePath_.c_str());
-      }
-    }
+    module_ = state.provider;
+    selected_ = state.selected;
+    runtime_ = state.runtime;
+    runtimePath_ = state.runtimePath;
+    exports_ = state.effectiveExports;
+    usingRuntime_ = state.usingRuntime;
     return true;
   }
 

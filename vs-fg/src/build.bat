@@ -33,6 +33,7 @@ where ninja >nul 2>nul
 if errorlevel 1 goto no_ninja
 
 call "%VCVARS%" >nul
+if errorlevel 1 goto vcvars_failed
 if not exist "%ROOT%..\bin" mkdir "%ROOT%..\bin"
 set BUILD=%ROOT%..\obj\ninja
 if not exist "%BUILD%" mkdir "%BUILD%"
@@ -66,6 +67,10 @@ exit /b 1
 
 :no_vcvars
 echo [build] vcvars64.bat not found, set VCVARS. Tried: %VCVARS%
+exit /b 1
+
+:vcvars_failed
+echo [build] vcvars64.bat failed to run, check VCVARS. Tried: %VCVARS%
 exit /b 1
 
 :no_vulkan

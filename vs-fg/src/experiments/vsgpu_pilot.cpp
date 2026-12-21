@@ -24,7 +24,7 @@
 #include "VSHelper4.h"
 #include "VSVulkan4.h"
 #include "gpu/vsgpu_cu.h"
-#include "gpu/vsgpu_detect.h"
+#include "vsgpu_detect.h"
 #include "engines/vfg/vfg_session.h"
 #include "common/vfg_measure.h"
 #include "common/yuv.h"
@@ -317,8 +317,9 @@ bool waitInput(Data& d, const VSFrame* in, int planes, std::string& error) {
     wp.params.fence.value = pi.readyValue;
     wp.flags = 0;
     CUexternalSemaphore list[1] = {sem};
-    if (d.cu.waitExternalSemaphoresAsync(list, &wp, 1, d.stream) != CUDA_SUCCESS) {
-      error = std::string("cuWaitExternalSemaphoresAsync: ") + d.cu.err(CUDA_ERROR_UNKNOWN);
+    const CUresult rc = d.cu.waitExternalSemaphoresAsync(list, &wp, 1, d.stream);
+    if (rc != CUDA_SUCCESS) {
+      error = std::string("cuWaitExternalSemaphoresAsync: ") + d.cu.err(rc);
       return false;
     }
   }
@@ -332,8 +333,9 @@ bool publishOutput(Data& d, VSFrame* out, int planes, std::string& error) {
   sp.params.fence.value = value;
   sp.flags = 0;
   CUexternalSemaphore list[1] = {d.outSem};
-  if (d.cu.signalExternalSemaphoresAsync(list, &sp, 1, d.stream) != CUDA_SUCCESS) {
-    error = std::string("cuSignalExternalSemaphoresAsync: ") + d.cu.err(CUDA_ERROR_UNKNOWN);
+  const CUresult rc = d.cu.signalExternalSemaphoresAsync(list, &sp, 1, d.stream);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuSignalExternalSemaphoresAsync: ") + d.cu.err(rc);
     return false;
   }
   for (int p = 0; p < planes; p++) d.vk->setGPUPlaneProducer(out, p, d.timeline, value);

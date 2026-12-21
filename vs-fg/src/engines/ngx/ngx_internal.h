@@ -19,6 +19,11 @@ namespace vdlssg {
 // Trace switch shared by every ngx translation unit (VDLSSG_LOG-style opt-in).
 extern std::atomic<bool> g_logEnabled;
 
+// Process-wide flag: the mfg provider's Vulkan channel owns the NGX runtime. The D3D12-only SR
+// session checks it before creating its feature (sr_order=1/DLAA lazy creation).
+bool mfgVulkanChannelActive();
+void setMfgVulkanChannelActive(bool active);
+
 bool loadProxy(const std::wstring& proxyDir, HMODULE& module, std::string& error);
 int applyPreset(const std::wstring& proxyDir, int requested, std::string& error);
 bool proxyInstallLuid(const std::wstring& proxyDir, LUID& luid, bool* ownRecord);

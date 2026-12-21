@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace fg {
@@ -97,9 +99,15 @@ void destroyPendingEvents(StageBase& stage) {
 }  // namespace
 
 const CuEvents& cuEvents(HMODULE lib) {
-  static const CuEvents table = [lib]() {
-    CuEvents t;
-    if (!lib) return t;
+  // Keyed by module handle: the first call may happen before nvcuda.dll is loaded (lib == nullptr),
+  // and caching that empty table forever would hide the event functions from later stages.
+  static std::mutex lock;
+  static std::unordered_map<HMODULE, CuEvents> tables;
+  std::lock_guard<std::mutex> guard(lock);
+  auto it = tables.find(lib);
+  if (it != tables.end()) return it->second;
+  CuEvents t;
+  if (lib) {
     auto get = [lib](const char* name) { return reinterpret_cast<void*>(GetProcAddress(lib, name)); };
     t.create = reinterpret_cast<decltype(t.create)>(get("cuEventCreate"));
     t.record = reinterpret_cast<decltype(t.record)>(get("cuEventRecord"));
@@ -108,9 +116,8 @@ const CuEvents& cuEvents(HMODULE lib) {
     t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy_v2"));
     if (!t.destroy) t.destroy = reinterpret_cast<decltype(t.destroy)>(get("cuEventDestroy"));
     t.waitEvent = reinterpret_cast<decltype(t.waitEvent)>(get("cuStreamWaitEvent"));
-    return t;
-  }();
-  return table;
+  }
+  return tables.emplace(lib, t).first->second;
 }
 
 bool bindContext(StageBase& stage, std::string& error) {
@@ -185,6 +192,11 @@ bool importPlanes(StageBase& stage, const VSFrame* frame, int maxPlanes, const c
   }
   const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(frame);
   const int available = format ? format->numPlanes : 0;
+  // ImportedFrame stores three planes; a format with more planes cannot be imported here.
+  if (available > 3 || maxPlanes > 3) {
+    error = shapeError;
+    return false;
+  }
   const int planes = available < maxPlanes ? available : maxPlanes;
   if (planes < maxPlanes) {
     error = shapeError;
@@ -231,6 +243,11 @@ bool importOutput(StageBase& stage, VSFrame* out, ImportedFrame& planes, std::st
   char msg[512] = {};
   const VSVideoFormat* format = stage.vsapi->getVideoFrameFormat(out);
   const int count = format ? format->numPlanes : 0;
+  // ImportedFrame stores three planes; reject formats with more planes instead of overflowing it.
+  if (count > 3) {
+    error = "the output frame has more than 3 planes";
+    return false;
+  }
   for (int p = 0; p < count; ++p) {
     VSVulkanExportedMemory e{};
     if (stage.vk->exportGPUPlane(out, p, &e, msg, sizeof msg)) {

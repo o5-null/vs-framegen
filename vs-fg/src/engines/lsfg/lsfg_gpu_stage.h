@@ -58,6 +58,7 @@ struct Stage : StageBase {
   int64_t resultPairB = -1;
   uint32_t resultPos = 0;
   uint32_t resultCount = 0;
+  uint64_t resultStream = 0;
   fg::ColorFormat resultFormat;
 
   // 每张源面（0 = prev，1 = cur）当前装着哪个源帧的 RGBA8。

@@ -55,7 +55,18 @@ bool Cu::load() {
   ok &= sym(moduleGetFunction, "cuModuleGetFunction");
   ok &= sym(launchKernel, "cuLaunchKernel");
   ok &= sym(getErrorName, "cuGetErrorName");
+  if (!ok) {
+    FreeLibrary(lib);
+    lib = nullptr;
+  }
   return ok;
+}
+
+void Cu::unload() {
+  if (lib) {
+    FreeLibrary(lib);
+    lib = nullptr;
+  }
 }
 
 const char* Cu::err(CUresult rc) const {
@@ -92,10 +103,28 @@ bool Imports::get(Cu& cu, const VSVulkanExportedMemory& e, PlaneImport& out, std
     return true;
   }
   if (map.size() >= kMaxImports) {
+    // Evict entries that are no longer borrowed; an entry with a live borrow must stay mapped
+    // until its last user releases it, so never clear the whole table here.
+    size_t evicted = 0;
+    for (auto it = map.begin(); it != map.end();) {
+      const auto b = borrow.find(it->first.memoryId);
+      if (b != borrow.end() && b->second > 0) {
+        ++it;
+        continue;
+      }
+      if (it->second.ptr && cu.memFree) cu.memFree(it->second.ptr);
+      cu.destroyExternalMemory(it->second.mem);
+      it = map.erase(it);
+      ++evicted;
+    }
     if (std::getenv("VSGPU_IMPORT_TRACE"))
-      FGLOG_I("vvfg", "import table overflow (%zu), clearing all entries", map.size());
-
-    clear(cu);
+      FGLOG_I("vvfg", "import table overflow (%zu), evicted %zu idle entries", map.size() + evicted,
+              evicted);
+    if (map.size() >= kMaxImports) {
+      CloseHandle(reinterpret_cast<HANDLE>(e.handle));
+      error = "import table is full of borrowed entries";
+      return false;
+    }
   }
   PlaneImport pi{};
   CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
@@ -217,7 +246,12 @@ bool Semaphores::get(Cu& cu, const VSVULKANAPI* vk, VSCore* core, VkSemaphore se
     out = it->second;
     return true;
   }
-  if (map.size() >= kMaxImports) clear(cu);
+  if (map.size() >= kMaxImports) {
+    // Semaphores are cached for the core's lifetime and may be in use; refuse instead of
+    // destroying live imports.
+    error = "semaphore import table is full";
+    return false;
+  }
   VSVulkanExportedSemaphore exp{};
   char msg[512] = {};
   if (vk->exportGPUSemaphore(core, sem, &exp, msg, sizeof msg)) {
@@ -296,10 +330,8 @@ std::string toUtf8(const std::wstring& s) {
   const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0,
                                     nullptr, nullptr);
   std::string out(static_cast<size_t>(n), '\0');
-  // 有的标准库把 out.data() 暴露成 char8_t*（/std:c++20），这里统一成可写的 char*。
-  auto* u8 = reinterpret_cast<const char*>(out.data());
-  WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), const_cast<char*>(u8), n,
-                      nullptr, nullptr);
+  WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n, nullptr,
+                      nullptr);
   return out;
 }
 

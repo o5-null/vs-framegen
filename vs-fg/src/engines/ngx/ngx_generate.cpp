@@ -101,11 +101,13 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // mfg provider's Vulkan channel: CPU planes only (RGBS or planar YUV; the runner converts YUV to
   // and from float RGB on the host). It serves the same shared scheduler hooks as the D3D12 path
   // (hostPreparePair/hostSubmit/hostWait/hostUnpack in ngx_session.cpp dispatch to the runner).
-  // Look-ahead hint: fit the next frame's camera affine when camera mode 2/3 is on.
+  // Look-ahead hint: fit the next frame's camera affine when camera mode 2/3 is on. The hint and
+  // its affine are one state under g_lock: clear the affine first so a stale hint from an earlier
+  // pair can never leak into hostPrefetchNextPair.
+  for (int i = 0; i < 6; ++i) s.hintAffineCur[i] = 0.0f;
   if ((s.vkRunner || s.gpu) && s.camera >= 2 && s.nextHint.valid &&
       s.nextHint.streamId == streamId && s.nextHint.pairIndex == pairIndex + 1 &&
       s.nextHint.hasMv) {
-    for (int i = 0; i < 6; ++i) s.hintAffineCur[i] = 0.0f;
     fitGlobalAffineLocal(s.nextHint.mv, s.mvWidth, s.mvHeight, s.hintAffineCur);
   }
 

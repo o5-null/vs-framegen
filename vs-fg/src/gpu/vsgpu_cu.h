@@ -64,7 +64,12 @@ struct Cu {
                            unsigned, CUstream, void**, void**) = nullptr;
   CUresult (*getErrorName)(CUresult, const char**) = nullptr;
 
+  Cu() = default;
+  ~Cu() { unload(); }
+  Cu(const Cu&) = delete;
+  Cu& operator=(const Cu&) = delete;
   bool load();
+  void unload();
   const char* err(CUresult rc) const;
 };
 

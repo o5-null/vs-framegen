@@ -39,25 +39,35 @@ struct GpuTimings {
   bool valid = false;
 };
 
-// IEEE half conversion without DirectXMath. Values fed to NGX are always in [0,1] plus small
-// motion deltas, so the subnormal range is not a concern; the code still handles it correctly.
+// IEEE half conversion without DirectXMath, round-to-nearest ties-to-even (same as F16C
+// _mm_cvtps_ph / _mm_cvtph_ps). Values fed to NGX are always in [0,1] plus small motion deltas,
+// but the code handles the full float range including subnormals, overflow and NaN payloads so it
+// matches the AVX2 paths bit for bit.
 inline uint16_t floatToHalf(float value) {
   uint32_t bits;
   std::memcpy(&bits, &value, sizeof(bits));
   const uint32_t sign = (bits >> 16) & 0x8000u;
-  int32_t exponent = int32_t((bits >> 23) & 0xffu) - 127 + 15;
-  uint32_t mantissa = bits & 0x7fffffu;
-  if (exponent >= 0x1f) return uint16_t(sign | 0x7c00u);  // overflow / inf / nan
+  const uint32_t expField = (bits >> 23) & 0xffu;
+  int32_t exponent = int32_t(expField) - 127 + 15;
+  const uint32_t mantissa = bits & 0x7fffffu;
+  if (expField == 0xffu) {
+    if (mantissa == 0) return uint16_t(sign | 0x7c00u);  // inf
+    return uint16_t(sign | 0x7e00u | (mantissa >> 13));  // quiet NaN, top payload bits kept
+  }
+  if (exponent >= 0x1f) return uint16_t(sign | 0x7c00u);  // finite overflow -> inf
   if (exponent <= 0) {
-    if (exponent < -10) return uint16_t(sign);  // underflows to zero
-    mantissa |= 0x800000u;
+    if (exponent < -10) return uint16_t(sign);  // underflows to signed zero
+    const uint32_t m = mantissa | 0x800000u;
     const uint32_t shift = uint32_t(14 - exponent);
-    uint32_t half = mantissa >> shift;
-    if ((mantissa >> (shift - 1)) & 1u) ++half;  // round to nearest
+    uint32_t half = m >> shift;
+    const uint32_t rem = m & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1);
+    if (rem > halfway || (rem == halfway && (half & 1u))) ++half;
     return uint16_t(sign | half);
   }
   uint32_t half = mantissa >> 13;
-  if (mantissa & 0x1000u) {
+  const uint32_t rem = mantissa & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) {
     if (++half == 0x400u) {  // mantissa overflow
       half = 0;
       if (++exponent >= 0x1f) return uint16_t(sign | 0x7c00u);
@@ -84,7 +94,9 @@ inline float halfToFloat(uint16_t half) {
       bits = sign | (exponent << 23) | (mantissa << 13);
     }
   } else if (exponent == 0x1f) {
-    bits = sign | 0x7f800000u | (mantissa << 13);
+    // Inf keeps a zero mantissa; NaN becomes a quiet float NaN like _mm_cvtph_ps.
+    bits = (mantissa == 0) ? (sign | 0x7f800000u)
+                           : (sign | 0x7fc00000u | (mantissa << 13));
   } else {
     bits = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
   }

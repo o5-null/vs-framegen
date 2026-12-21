@@ -12,6 +12,7 @@
 #include "common/fg_scene.h"
 #include "common/fg_schedule.h"
 #include "gpu/gpu_filter.h"
+#include "gpu/gpu_filter_helpers.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,24 +30,6 @@ using fg::FB_SCENE_CUT;
 using fg::FB_SUPPRESSED;
 using fg::FB_TAIL;
 using fg::PairDecision;
-
-bool convertSourceCached(Stage& stage, const ImportedFrame& frame, int slot, int64_t frameNo,
-                         const fg::ColorFormat& format, std::string& error) {
-  // slot 0 is the pair's earlier frame (prev, offset frameBytes), slot 1 the later one (cur,
-  // offset 0).
-  const CUdeviceptr target = slot == 0 ? stage.uploadPrevPtr : stage.uploadPtr;
-  Stage::SourceSlot& cached = stage.srcSlots[slot];
-  if (cached.valid && cached.frame == frameNo && cached.target == target &&
-      cached.format.matches(format))
-    return true;
-  cached.valid = false;
-  if (!toSourceSlot(stage, frame, slot, format, error)) return false;
-  cached.frame = frameNo;
-  cached.target = target;
-  cached.format = format;
-  cached.valid = true;
-  return true;
-}
 
 }  // namespace
 
@@ -148,21 +131,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const bool holdOnly = format.dolbyVision || cutEnd;
   // On the GPU path the built-in cut/duplicate measurement runs on the device (the host cannot read
   // GPU frame planes); the same shared GPU measurement vdlssg/vvfg use.
-  const bool needsMeasure =
-      !holdOnly && !haveCadence && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
-  fg::SceneMeasure measure;
-  if (needsMeasure) {
-    if (!fg::gpu::measurePair(*stage, stage->kernels.sceneMeasure, ia, ib, format, measure,
-                              error)) {
-      releaseImports();
-      fg::releasePair(vsapi, pair);
-      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-      return nullptr;
-    }
-  }
-  if (!holdOnly && !haveCadence) {
-    decision = fg::decidePairFromMeasure(vsapi, data, a, b, stage->width, stage->height,
-                                         needsMeasure ? &measure : nullptr, core);
+  if (!fg::gpu::decideResidentPair(*stage, stage->kernels.sceneMeasure, data, ia, ib, a, b, format,
+                                   holdOnly, haveCadence, core, decision, error)) {
+    releaseImports();
+    fg::releasePair(vsapi, pair);
+    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+    return nullptr;
   }
   if (cutEnd) decision.sceneCut = true;
 
@@ -205,16 +179,21 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // per frame number, and the generated frame is cached per (pair, position).
   const uint32_t dstCount = uint32_t(mult - 1);
   const uint32_t dstPos = uint32_t(group.pos);
-  bool prepared = convertSourceCached(*stage, ia, 0, pairA, format, error) &&
-                  convertSourceCached(*stage, ib, 1, pairB, format, error);
+  // slot 0 is the pair's earlier frame (prev, offset frameBytes), slot 1 the later one (cur,
+  // offset 0).
+  bool prepared =
+      fg::gpu::convertSourceCached(*stage, ia, 0, pairA, format, stage->uploadPrevPtr, error) &&
+      fg::gpu::convertSourceCached(*stage, ib, 1, pairB, format, stage->uploadPtr, error);
   fg::GenerateResult result;
   if (prepared) {
     const bool cached = stage->resultPair == pairA && stage->resultPairB == pairB &&
                         stage->resultPos == dstPos && stage->resultCount == dstCount &&
+                        stage->resultStream == data->streamId &&
                         stage->resultFormat.matches(format);
     if (!cached) {
       // Host sync at the API boundary: the CUDA conversion must finish before the Vulkan pipeline
-      // reads the upload buffer.
+      // reads the upload buffer. generateDevice also waits for the main pass on its single exported
+      // readback slot (see LsfgSession::generateDevice) before fromDstSlot reads it.
       prepared = sync(*stage, error) &&
                  data->session->generateDevice(data->streamId, pairA, pairB, dstCount, dstPos,
                                                format, result, error);
@@ -223,6 +202,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
         stage->resultPairB = pairB;
         stage->resultPos = dstPos;
         stage->resultCount = dstCount;
+        stage->resultStream = data->streamId;
         stage->resultFormat = format;
       }
     }

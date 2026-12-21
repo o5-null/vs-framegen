@@ -46,6 +46,10 @@ bool srNgxReady();
 // the same process made every SR evaluate fail with NvAPI_D3D12_LaunchCuKernelChain status -1.
 void srPublishDevice(ID3D12Device* device);
 ID3D12Device* srSharedDevice();
+// True while an SR session exists (including an idle one kept across filters). The mfg Vulkan
+// channel refuses to start while this is set, and the SR session refuses to start while that
+// channel is active.
+bool srHasLiveSession();
 
 class SrSession {
   // Process-wide, reference counted and keyed on the source size, the target size and the pixel

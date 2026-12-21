@@ -61,16 +61,25 @@ bool loadPeResource(const std::wstring& dllPath, uint32_t type, uint32_t id,
     error = "not a PE file";
     return false;
   }
+  // All PE offsets and sizes are computed in size_t so a corrupt header cannot wrap past the
+  // bounds checks below.
+  const size_t size = d.size();
   const uint32_t pe = rd32(d.data() + 0x3c);
-  if (pe + 24 > d.size() || std::memcmp(d.data() + pe, "PE\0\0", 4) != 0) {
+  if (size_t(pe) > size || size - size_t(pe) < 24 ||
+      std::memcmp(d.data() + pe, "PE\0\0", 4) != 0) {
     error = "bad PE header";
     return false;
   }
   const uint16_t nsect = rd16(d.data() + pe + 6);
   const uint16_t optsz = rd16(d.data() + pe + 20);
-  const uint32_t opt = pe + 24;
-  const uint32_t secBase = opt + optsz;
-  if (secBase + uint32_t(nsect) * 40 > d.size()) {
+  const size_t opt = size_t(pe) + 24;
+  // The PE32+ optional header must contain DataDirectory[2] (resource table) at offset 112+2*8.
+  if (optsz < 132 || size - opt < 132) {
+    error = "bad PE optional header";
+    return false;
+  }
+  const size_t secBase = opt + size_t(optsz);
+  if (secBase > size || size - secBase < size_t(nsect) * 40) {
     error = "section table out of bounds";
     return false;
   }
@@ -86,15 +95,17 @@ bool loadPeResource(const std::wstring& dllPath, uint32_t type, uint32_t id,
     error = "no resource table";
     return false;
   }
+  auto fits = [&](size_t off, size_t need) { return off <= size && need <= size - off; };
   // Iterates the directory entries of one IMAGE_RESOURCE_DIRECTORY, yielding (key, offset).
   auto forEachEntry = [&](uint32_t dirOff, auto&& fn) -> bool {
-    if (size_t(base + dirOff) + 16 > d.size()) return false;
-    const uint16_t named = rd16(d.data() + base + dirOff + 12);
-    const uint16_t ids = rd16(d.data() + base + dirOff + 14);
-    const uint32_t count = uint32_t(named) + ids;
-    if (size_t(base + dirOff) + 16 + size_t(count) * 8 > d.size()) return false;
-    for (uint32_t i = 0; i < count; i++) {
-      const uint8_t* e = d.data() + base + dirOff + 16 + i * 8;
+    const size_t dir = size_t(base) + size_t(dirOff);
+    if (!fits(dir, 16)) return false;
+    const uint16_t named = rd16(d.data() + dir + 12);
+    const uint16_t ids = rd16(d.data() + dir + 14);
+    const size_t count = size_t(named) + ids;
+    if (!fits(dir + 16, count * 8)) return false;
+    for (size_t i = 0; i < count; i++) {
+      const uint8_t* e = d.data() + dir + 16 + i * 8;
       const uint32_t nid = rd32(e);
       const uint32_t offs = rd32(e + 4);
       uint32_t key = nid;
@@ -120,15 +131,15 @@ bool loadPeResource(const std::wstring& dllPath, uint32_t type, uint32_t id,
       });
     });
   });
-  if (!found || size_t(base + dataEntryOff) + 8 > d.size()) {
+  const size_t dataEntry = size_t(base) + size_t(dataEntryOff);
+  if (!found || !fits(dataEntry, 8)) {
     error = "resource " + std::to_string(id) + " not found";
     return false;
   }
-  const uint32_t dataRva = rd32(d.data() + base + dataEntryOff);
-  const uint32_t dataSize = rd32(d.data() + base + dataEntryOff + 4);
+  const uint32_t dataRva = rd32(d.data() + dataEntry);
+  const uint32_t dataSize = rd32(d.data() + dataEntry + 4);
   uint32_t dataOff = 0;
-  if (!rvaToOffset(secs, dataRva, dataOff) || size_t(dataOff) + dataSize > d.size() ||
-      dataSize < 4) {
+  if (!rvaToOffset(secs, dataRva, dataOff) || !fits(size_t(dataOff), dataSize) || dataSize < 4) {
     error = "resource " + std::to_string(id) + " has invalid bounds";
     return false;
   }

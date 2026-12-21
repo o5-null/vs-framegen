@@ -11,6 +11,7 @@
 //     "NVIDIA Corporation"
 
 #include "engines/ngx/ngx_provider_mfg.h"
+#include "engines/ngx/ngx_provider_mfg_internal.h"
 
 #include <softpub.h>
 #include <wincrypt.h>
@@ -406,6 +407,11 @@ std::wstring NewestDriverStoreRuntime() {
 // address to have a file name starting with "nvngx" ("_nvngx.dll" does not). The runtime is
 // therefore mapped through a temp alias named nvngx_runtime.dll that refers to the same system
 // binary: a hard link when possible, otherwise a copy.
+std::wstring BaseNameOf(const std::wstring& path) {
+  const size_t slash = path.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
 HMODULE LoadRuntimeByAlias(const std::wstring& sourcePath) {
   // The file name must be nvngx.dll: the provider's gate looks for the substring "nvngx.dll" in
   // the module path. Use a dedicated temp directory so no other copy is touched.
@@ -432,6 +438,8 @@ HMODULE LoadRuntimeByAlias(const std::wstring& sourcePath) {
 }  // namespace
 
 HMODULE mfgLoadDriverRuntime(std::wstring* outPath) {
+  // outPath only ever receives a real mapped module path on success; diagnostics go to the log.
+  if (outPath) outPath->clear();
   wchar_t systemDir[MAX_PATH + 1]{};
   const UINT len = GetSystemDirectoryW(systemDir, MAX_PATH + 1);
   if (!len || len >= MAX_PATH + 1) return nullptr;
@@ -439,7 +447,9 @@ HMODULE mfgLoadDriverRuntime(std::wstring* outPath) {
   // loaded module first. A game-local copy never qualifies: the mapped path must be the System32
   // leaf or the DriverStore nv_dispi store.
   if (HMODULE alias = GetModuleHandleW(L"nvngx.dll")) {
-    if (outPath) *outPath = L"alias-already-loaded";
+    wchar_t mapped[MAX_PATH + 1]{};
+    const DWORD mappedLen = GetModuleFileNameW(alias, mapped, MAX_PATH + 1);
+    if (outPath && mappedLen && mappedLen < MAX_PATH + 1) *outPath = std::wstring(mapped, mappedLen);
     return alias;
   }
   HMODULE loaded = GetModuleHandleW(L"_nvngx.dll");
@@ -450,13 +460,14 @@ HMODULE mfgLoadDriverRuntime(std::wstring* outPath) {
       const std::wstring mappedPath(mapped, mappedLen);
       if (IsSystemRelative(mappedPath, L"_nvngx.dll")) {
         if (HMODULE alias = LoadRuntimeByAlias(mappedPath)) {
-          if (outPath) *outPath = mappedPath + L" (alias)";
+          if (outPath) *outPath = mappedPath;
           return alias;
         }
         if (outPath) *outPath = mappedPath;
         return loaded;
       }
-      if (outPath) *outPath = L"already-mapped=" + mappedPath;
+      logMfg("driver runtime: non-system _nvngx.dll is already mapped (%ls); refusing it",
+             BaseNameOf(mappedPath).c_str());
     }
     return nullptr;  // a non-system runtime is mapped; never use it
   }
@@ -466,15 +477,15 @@ HMODULE mfgLoadDriverRuntime(std::wstring* outPath) {
   std::vector<std::wstring> candidates;
   const std::wstring store = NewestDriverStoreRuntime();
   if (!store.empty()) candidates.push_back(store);
-  candidates.push_back(std::wstring(systemDir, len) + L"\_nvngx.dll");
+  candidates.push_back(std::wstring(systemDir, len) + L"\\_nvngx.dll");
   for (const std::wstring& path : candidates) {
     HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     const DWORD firstError = GetLastError();
     if (!module) module = LoadLibraryW(path.c_str());
     if (!module) {
-      if (outPath)
-        *outPath += path + L" err1=" + std::to_wstring(firstError) +
-                    L" err2=" + std::to_wstring(GetLastError()) + L";";
+      logMfg("driver runtime: loading %ls failed (err1=%lu err2=%lu)", BaseNameOf(path).c_str(),
+             static_cast<unsigned long>(firstError),
+             static_cast<unsigned long>(GetLastError()));
       continue;
     }
     wchar_t mapped[MAX_PATH + 1]{};
@@ -483,12 +494,13 @@ HMODULE mfgLoadDriverRuntime(std::wstring* outPath) {
         mappedLen && mappedLen < MAX_PATH + 1 ? std::wstring(mapped, mappedLen) : std::wstring();
     if (mappedPath.empty() || !IsSystemRelative(mappedPath, L"_nvngx.dll")) {
       FreeLibrary(module);
-      if (outPath) *outPath += L" rejected=" + mappedPath + L";";
+      logMfg("driver runtime: rejected mapped module %ls",
+             mappedPath.empty() ? L"(unknown)" : BaseNameOf(mappedPath).c_str());
       continue;
     }
     FreeLibrary(module);
     if (HMODULE alias = LoadRuntimeByAlias(mappedPath)) {
-      if (outPath) *outPath = mappedPath + L" (alias)";
+      if (outPath) *outPath = mappedPath;
       return alias;
     }
     if (outPath) *outPath = mappedPath;

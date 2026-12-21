@@ -16,6 +16,10 @@ double elapsedMs(Clock::time_point from, Clock::time_point to) {
 
 bool HostScheduler::run(HostSession& engine, const HostRequest& req, GenerateResult& result,
                         std::string& error) {
+  if (req.format == nullptr) {
+    error = "HostScheduler::run: req.format is null";
+    return false;
+  }
   const Clock::time_point tStart = Clock::now();
   const bool samePair = pairValid_ && streamId_ == req.streamId && pairIndex_ == req.pairIndex &&
                         mfCount_ == req.mfCount && format_.matches(*req.format);
@@ -139,9 +143,14 @@ bool HostScheduler::run(HostSession& engine, const HostRequest& req, GenerateRes
 }
 
 void HostScheduler::reset(HostSession& engine) {
-  std::string ignored;
+  lastResetError_.clear();
   if (prefetched_.valid) {
-    engine.hostWait(prefetched_.slot, ignored);
+    std::string waitError;
+    if (!engine.hostWait(prefetched_.slot, waitError)) {
+      // Record the failure for diagnostics; the pass is being retired anyway and hostDrain below
+      // still has to release every in-flight submission.
+      lastResetError_ = waitError.empty() ? std::string("hostWait failed") : waitError;
+    }
     prefetched_.valid = false;
   }
   pairValid_ = false;

@@ -23,6 +23,7 @@
 #include "common/fg_scene.h"
 #include "common/fg_schedule.h"
 #include "gpu/gpu_filter.h"
+#include "gpu/gpu_filter_helpers.h"
 
 #include <chrono>
 #include <cstdio>
@@ -42,32 +43,6 @@ using fg::FB_SCENE_CUT;
 using fg::FB_SUPPRESSED;
 using fg::FB_TAIL;
 using fg::PairDecision;
-
-// 把一帧源画面转进 VFG 的源面（0 = prev / 1 = cur），按「源帧号 + 槽」缓存。
-// 一拍二/三：整组的 k*multi 个输出帧都拿同一对源帧去问引擎，转换却按输出帧走；命中就直接
-// 跳过重传，像素不变（同一张槽、同一套量化参数、同一条流，未命中时才写）。
-// 三个条件任一变化即视为未命中：源帧号（seek / 换组）、槽基址（lane 重建）、色彩编码（流中途
-// 变化）。调用方仍要在两次转换之后 sync()，让引擎的上下文看见这两个内核写出结果。
-// hit 返回这一次是否命中，只用于日志。
-bool convertSourceCached(Stage& stage, const ImportedFrame& frame, int slot, int64_t frameNo,
-                         const fg::ColorFormat& format, std::string& error, bool* hit = nullptr) {
-  const CUdeviceptr target = static_cast<CUdeviceptr>(stage.session->deviceSrcSlot(slot));
-  Stage::SourceSlot& cached = stage.srcSlots[slot];
-  if (cached.valid && cached.frame == frameNo && cached.target == target &&
-      cached.format.matches(format)) {
-    if (hit) *hit = true;
-    return true;
-  }
-  // 未命中：先作废旧记录，转换失败时这张槽的内容不可信。
-  cached.valid = false;
-  if (!toSourceSlot(stage, frame, slot, format, error)) return false;
-  cached.frame = frameNo;
-  cached.target = target;
-  cached.format = format;
-  cached.valid = true;
-  if (hit) *hit = false;
-  return true;
-}
 
 }  // namespace
 
@@ -180,21 +155,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // With a cadence stage the cut flags are the only host-side decision left; the built-in
   // duplicate/cut measurement only runs when the properties are absent. On the GPU path it runs on
   // the device (gpu::measurePair): the host cannot read GPU frame planes.
-  const bool needsMeasure =
-      !holdOnly && !haveCadence && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
-  fg::SceneMeasure measure;
-  if (needsMeasure) {
-    if (!fg::gpu::measurePair(*stage, stage->kernels.sceneMeasure, ia, ib, format, measure,
-                              error)) {
-      releaseImports();
-      fg::releasePair(vsapi, pair);
-      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-      return nullptr;
-    }
-  }
-  if (!holdOnly && !haveCadence) {
-    decision = fg::decidePairFromMeasure(vsapi, data, a, b, stage->width, stage->height,
-                                         needsMeasure ? &measure : nullptr, core);
+  if (!fg::gpu::decideResidentPair(*stage, stage->kernels.sceneMeasure, data, ia, ib, a, b, format,
+                                   holdOnly, haveCadence, core, decision, error)) {
+    releaseImports();
+    fg::releasePair(vsapi, pair);
+    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+    return nullptr;
   }
   if (cutEnd) decision.sceneCut = true;
 
@@ -239,11 +205,18 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // 转换之后不再主机排空这条流：toSourceSlot 已在每次转换后记了「源面就绪」事件，session 的
   // lane 流会在 run 之前等它（GPU 侧排序，主机继续往下走）。
   bool hitA = false, hitB = false;
-  bool prepared = convertSourceCached(*stage, ia, 0, pairA, format, error, &hitA) &&
-                  convertSourceCached(*stage, ib, 1, pairB, format, error, &hitB);
+  bool prepared =
+      fg::gpu::convertSourceCached(*stage, ia, 0, pairA, format,
+                                   static_cast<CUdeviceptr>(stage->session->deviceSrcSlot(0)),
+                                   error, &hitA) &&
+      fg::gpu::convertSourceCached(*stage, ib, 1, pairB, format,
+                                   static_cast<CUdeviceptr>(stage->session->deviceSrcSlot(1)),
+                                   error, &hitB);
   int dstSlot = 0;
   if (prepared && haveCadence) {
-    if (stage->cadenceG != pairA || stage->cadenceK != int(group.run)) {
+    if (stage->cadenceG != pairA || stage->cadenceB != pairB ||
+        stage->cadenceK != int(group.run) || stage->cadenceMult != mult ||
+        stage->cadenceStream != data->streamId || !stage->cadenceFormat.matches(format)) {
       // 提交即可：从 fromDstSlot 到 publishOutput 都在 stage.stream 上用事件排队，主机不再等整条
       // lane 流；重叠的是本帧的转换、拷贝与发布，输出仍按 publishOutput 的语义"发布即可读"。
       if (!data->session->generateDeviceAsync(
@@ -252,7 +225,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
         prepared = false;
       else {
         stage->cadenceG = pairA;
+        stage->cadenceB = pairB;
         stage->cadenceK = int(group.run);
+        stage->cadenceMult = mult;
+        stage->cadenceStream = data->streamId;
+        stage->cadenceFormat = format;
       }
     }
     dstSlot = group.pos - 1;

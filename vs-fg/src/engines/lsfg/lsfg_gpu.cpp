@@ -205,6 +205,14 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
   // The session's shared RGBA8 buffers: created once with the session and opened once here.
   GpuBufferHandles handles{};
   if (!stage->session->exportGpuBuffers(handles, error)) return fail(error);
+  // Own the caller's handle copies until the importer has duplicated them, so every failure path
+  // below closes them (and success closes them when this scope ends).
+  struct HandleGuard {
+    uint64_t h;
+    ~HandleGuard() {
+      if (h) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(h)));
+    }
+  } uploadGuard{handles.upload}, readbackGuard{handles.readback};
   if (!handles.upload || !handles.readback)
     return fail("the LSFG session did not export its buffers");
   stage->frameBytes = VkDeviceSize(handles.frameBytes);
@@ -214,9 +222,6 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
   if (!importExternalBuffer(*stage, handles.readback, handles.readbackBytes, stage->readbackExt,
                             stage->readbackPtr, error))
     return fail(error);
-  // Both exported handles were copied into the importer; close the caller's copies after it.
-  CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handles.upload)));
-  CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handles.readback)));
   stage->uploadPrevPtr = stage->uploadPtr + CUdeviceptr(stage->frameBytes);
 
   if (!stage->kernels.load(stage->cu, fgModuleDirectory() + L"\\vsgpu_kernels.cubin", error))

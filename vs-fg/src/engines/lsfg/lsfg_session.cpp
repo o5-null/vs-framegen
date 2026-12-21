@@ -191,13 +191,18 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
     const int tf = parseTransferFunction(lowerText(std::getenv("VFG_LSFG_TRANSFER")));
     r.pipe.transferFunction = uint32_t(tf >= 0 ? tf : 0);
   }
-  char key[512];
-  _snprintf_s(key, sizeof(key), _TRUNCATE, "flow=%.4f;perf=%d;fp16=%d;cs=%u;tf=%u;gpu=%d;",
-              r.pipe.flow, int(r.pipe.performance), int(r.pipe.halfPrecision), r.pipe.colorSpace,
-              r.pipe.transferFunction, int(config.vsVulkan));
+  // Build the option fingerprint as a std::string so a long install path can never truncate the
+  // trailing option fields into a colliding cache key (the old fixed 512-byte buffer did).
+  char flowBuf[32];
+  _snprintf_s(flowBuf, sizeof(flowBuf), _TRUNCATE, "%.4f", r.pipe.flow);
   r.key = "model=" + std::to_string(r.model) + "|" + wideToUtf8(r.dllPath) + "|" +
           wideToUtf8(r.losslessPath) + "|" + wideToUtf8(r.vkd3dPath) + "|" +
-          wideToUtf8(r.cacheRoot) + "|" + key;
+          wideToUtf8(r.cacheRoot) + "|flow=" + flowBuf +
+          ";perf=" + std::to_string(int(r.pipe.performance)) +
+          ";fp16=" + std::to_string(int(r.pipe.halfPrecision)) +
+          ";cs=" + std::to_string(r.pipe.colorSpace) +
+          ";tf=" + std::to_string(r.pipe.transferFunction) +
+          ";gpu=" + std::to_string(int(config.vsVulkan)) + ";";
   return r;
 }
 
@@ -739,6 +744,10 @@ bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t p
   const double m0 = nowMs();
   std::string pipeError;
   const uint32_t pairIteration = s.iteration - 1;  // iteration of the pair's pre-pass
+  // The GPU-resident pipeline exports a single readback slot (lsfg_pipeline.cpp slotCount_ = 1), so
+  // the main pass is submitted and waited on here; overlapping it with the next frame's upload or
+  // the previous frame's publish would need per-slot exported readback buffers and a deferred
+  // fromDstSlot/publishOutput chain in lsfg_gpu_filter. Keep the synchronous wait until that exists.
   if (!s.pipeline.runMain(pairIteration, t, 0, pipeError) || !s.pipeline.waitSlot(0, pipeError)) {
     error = "LSFG main pass failed: " + pipeError;
     return false;

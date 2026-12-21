@@ -1335,6 +1335,15 @@ bool AnrSession::Impl::hostUnpack(const fg::HostRequest& req, int slot, Generate
       return false;
     }
     const uint8_t* raw = batch.bytes.data() + size_t(req.mfIndex - 1) * batch.stride;
+    // The raw readback bytes come from the engine's colour texture (fgColorFormatFor(Anr):
+    // R10G10B10A2 or R16G16B16A16_FLOAT), so the decode layout is the engine format, not
+    // req.format; req.format only describes the output sink. The batch path is only chosen for
+    // non-YUV output (hookUseBatch requires !gpu->yuv420Enabled()), where the sink is RGBS float,
+    // which is what fgReadbackColorFromRaw writes.
+    if (req.format->isYuv()) {
+      error = "vanr: batch readback does not support YUV output";
+      return false;
+    }
     const bool tenBit = vdlssg::fgColorFormatFor(fg::Engine::Anr) == DXGI_FORMAT_R10G10B10A2_UNORM;
     vdlssg::fgReadbackColorFromRaw(raw, size_t(gpu->colorRowPitch()), tenBit, width, height,
                                    *req.sink);

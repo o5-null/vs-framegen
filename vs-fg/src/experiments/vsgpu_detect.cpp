@@ -1,4 +1,4 @@
-#include "gpu/vsgpu_detect.h"
+#include "vsgpu_detect.h"
 
 #include <cmath>
 #include <cstring>
@@ -156,6 +156,7 @@ bool DetectAsync::completeSlot(int slot, std::string& error) {
   std::memcpy(&m, sl.host, sizeof(m));
   const DetectOutcome out = reduce(m, sl.pending.cols, sl.pending.rows);
   outcomes_[sl.pending.index] = out;
+  while (outcomes_.size() > kMaxOutcomes) outcomes_.erase(outcomes_.begin());
   cleanupPending(slot);
   return true;
 }
@@ -202,8 +203,9 @@ bool DetectAsync::waitInput(const VSFrame* in, int planes, std::string& error) {
     wp.params.fence.value = pi.readyValue;
     wp.flags = 0;
     CUexternalSemaphore list[1] = {sem};
-    if (cu_->waitExternalSemaphoresAsync(list, &wp, 1, stream_) != CUDA_SUCCESS) {
-      error = std::string("cuWaitExternalSemaphoresAsync: ") + cu_->err(CUDA_ERROR_UNKNOWN);
+    const CUresult rc = cu_->waitExternalSemaphoresAsync(list, &wp, 1, stream_);
+    if (rc != CUDA_SUCCESS) {
+      error = std::string("cuWaitExternalSemaphoresAsync: ") + cu_->err(rc);
       return false;
     }
   }

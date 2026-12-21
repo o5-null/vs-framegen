@@ -1,6 +1,7 @@
-// The DLSS-G/XeSS-FG session's private state: shared by ngx_session.cpp (lifecycle, pass
-// recording) and ngx_generate.cpp (the generate entry points). Not part of the public header --
-// only these two translation units see it.
+// The DLSS-G/XeSS-FG session's private state: shared by ngx_session.cpp (singleton/locking),
+// ngx_session_init.cpp (init/shutdown), ngx_session_host.cpp (scheduler hooks),
+// ngx_session_pass.cpp (D3D12 pass recording) and ngx_generate.cpp (generate entry points).
+// Not part of the public header -- only these translation units see it.
 #pragma once
 #include "engines/ngx/ngx_session.h"
 #include "d3d12/d3d12_ctx.h"

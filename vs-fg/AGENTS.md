@@ -39,11 +39,15 @@ build.bat
 
 ## 两条帧路径（本仓库内）
 
-- **CPU 主线**（`Resident=0`）：`dlssg_gpu.cpp` / `vfg_gpu.cpp` 的 importFrame / copyFrame 上传回读分支，
-  任意 VS 宿主（API 4.2 起）。
-- **GPU 驻留 / VK 互操作**（`Resident=1/2`）：`dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 Vulkan 导出导入分支
+- **CPU 主线**（`Resident=1` 强制；`Resident=0` 自动且输入 clip 在 CPU 时走此路）：`dlssg_gpu.cpp` /
+  `vfg_gpu.cpp` 的 importFrame / copyFrame 上传回读分支，任意 VS 宿主（API 4.2 起）。
+- **GPU 驻留 / VK 互操作**（`Resident=2` 强制；`Resident=0` 自动且输入 clip 为 GPU 帧时走此路）：
+  `dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 Vulkan 导出导入分支
   （`getVulkanAPI`、`VSVulkanCoreInfo`、`addBorrow`、`VSVulkanExportedSemaphore`）、`vfg_bridge*.cpp`、
   `vsgpu_cu.cpp`；需要 API 4.3/R82 与能接 GPU 帧的宿主。
+- `Resident` 语义（见 `src\common\fg_create.cpp`）：`0`（默认）= 自动跟随 clip，GPU 帧强制走设备路径、
+  CPU 帧走 CPU 路径；`1` = 强制 CPU 路径；`2` = 强制 GPU 驻留路径。仅带 GPU 驻留桥的引擎
+  （`dlss`/`vfg`）接受该参数，其它引擎传入会报错。
 
 判错方向时先读 `..\AGENT.md`「两条路径」与 `docs\vdlssg-gpu-resident.md` / `docs\vvfg-gpu-resident.md`。
 测试报告必须写清宿主、`Resident` 值、脚本名。

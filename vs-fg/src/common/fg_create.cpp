@@ -954,16 +954,9 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
 #endif
     }
   }
-  // 全驻留时检测由 k7 的 GPU 公用函数完成，插件只读属性；这里收到的阈值无效，提示一次。
-  if (resident == 2 && ((sceneProvided && sceneArg > 0.0) || data->cadenceThreshold > 0.0)) {
-    FGLOG_I(FG_NS,
-                 "warning: scene_threshold/cadence_threshold are ignored in resident=2; "
-                 "scene and cadence detection come from k7 (GPU_SCENE/GPU_CADENCE) via frame "
-                 "properties");
-  }
-  if (resident != 2 && data->log && (data->sceneThreshold > 0.0 || data->cadenceThreshold > 0.0)) {
-    FGLOG_I(FG_NS, "built-in detection on the CPU path: scene=%.3f cadence=%.3f", data->sceneThreshold, data->cadenceThreshold);
-  }
+  // Detection notes are emitted after the create path is chosen (srOnly / onGpu): the GPU-resident
+  // path runs scene/duplicate detection with its own device measurement, while cadence detection
+  // only exists as k7-provided GPU_CADENCE frame properties there.
 
   // Super resolution changes the size the filter node reports: every frame it returns is already at
   // the target, whichever order is used. sr_order 0 upscales first and lets the engine interpolate
@@ -1032,6 +1025,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   }
 
   std::string error;
+  bool gpuResident = false;
   if (srOnly) {
     // Nothing to interpolate: the SR session stands alone and builds itself on first use, the way
     // upscaleFrame acquires it. Building a frame generator here would open the engine, its proxy
@@ -1051,6 +1045,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     bool gpuInput = false;
     const bool onGpu = FG_RESIDENT_NS::canUse(vsapi, core, node, config, resident, error, gpuInput);
     VDL_TRACE("create: canUse -> %d err=%s", int(onGpu), error.c_str());
+    gpuResident = onGpu;
     if (!error.empty()) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);
@@ -1067,9 +1062,18 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
       const VSVULKANAPI* vk = vsapi->getVulkanAPI();
       VSVulkanCoreInfo info{};
       char vkMsg[256] = {};
-      if (vk && !vk->getVulkanCoreInfo(core, &info, vkMsg, sizeof vkMsg)) {
+      if (!vk) {
+        FGLOG_W(FG_NS,
+                "getVulkanCoreInfo unavailable (no Vulkan API); the engine will not be pinned to "
+                "the host's Vulkan device and may pick another GPU");
+      } else if (!vk->getVulkanCoreInfo(core, &info, vkMsg, sizeof vkMsg)) {
         config.vsVulkan = true;
         std::memcpy(config.vsVulkanUuid, info.deviceUUID, sizeof config.vsVulkanUuid);
+      } else {
+        FGLOG_W(FG_NS,
+                "getVulkanCoreInfo failed (%s); the engine will not be pinned to the host's Vulkan "
+                "device and may pick another GPU",
+                vkMsg[0] ? vkMsg : "no message");
       }
     }
 #else
@@ -1109,6 +1113,36 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
       }
     }
 #endif
+  }
+
+  if (!srOnly) {
+    const bool gpuPath = gpuResident || resident == 2;
+    if (gpuPath) {
+      // The GPU-resident filters measure scene cuts and duplicates on the device (gpu::measurePair)
+      // when GPU_SCENE frame properties are absent, so scene_threshold/duplicate_threshold are not
+      // ignored; only cadence_threshold has no built-in GPU detection.
+      if (sceneProvided && sceneArg > 0.0) {
+        FGLOG_I(FG_NS,
+                "scene_threshold=%.3f on the GPU-resident path: scene/duplicate detection uses "
+                "the built-in GPU measurement unless k7 GPU_SCENE frame properties are present",
+                sceneArg);
+      }
+      if (resident != 2 && data->log) {
+        FGLOG_I(FG_NS,
+                "GPU-resident path selected: scene/duplicate detection uses the built-in GPU "
+                "measurement unless k7 GPU_SCENE properties are present; cadence detection needs "
+                "k7 GPU_CADENCE properties");
+      }
+      if (data->cadenceThreshold > 0.0) {
+        FGLOG_W(FG_NS,
+                "warning: cadence_threshold=%.3f is ignored on the GPU-resident path; cadence "
+                "detection comes from k7 (GPU_CADENCE) frame properties",
+                data->cadenceThreshold);
+      }
+    } else if (data->log && (data->sceneThreshold > 0.0 || data->cadenceThreshold > 0.0)) {
+      FGLOG_I(FG_NS, "built-in detection on the CPU path: scene=%.3f cadence=%.3f",
+              data->sceneThreshold, data->cadenceThreshold);
+    }
   }
 
   // The filter pulls its source frames itself, but the graph edge still has to exist: API 4 wants

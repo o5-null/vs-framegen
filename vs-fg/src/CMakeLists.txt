@@ -81,13 +81,17 @@ engines/ngx/ngx_provider_mfg_runtime.cpp engines/ngx/ngx_provider_mfg_scan.cpp
   engines/ngx/mfg/third_party/minhook/src/hde/hde64.c)
 
 set(FG_NGX
-  engines/ngx/ngx_session.cpp engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
+  engines/ngx/ngx_session.cpp engines/ngx/ngx_session_init.cpp engines/ngx/ngx_session_vulkan.cpp
+  engines/ngx/ngx_session_host.cpp engines/ngx/ngx_session_pass.cpp
+  engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
   engines/ngx/ngx_color_io.cpp engines/ngx/ngx_generate.cpp engines/ngx/ngx_sr_bridge.cpp
   engines/ngx/ngx_resident.cpp engines/ngx/ngx_lease.cpp engines/ngx/sr_session.cpp
   engines/ngx/sr_ini.cpp ${FG_NGX_PROVIDERS})
 
 set(FG_NGX_CPU
-  engines/ngx/ngx_session.cpp engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
+  engines/ngx/ngx_session.cpp engines/ngx/ngx_session_init.cpp engines/ngx/ngx_session_vulkan.cpp
+  engines/ngx/ngx_session_host.cpp engines/ngx/ngx_session_pass.cpp
+  engines/ngx/ngx_engine.cpp engines/ngx/ngx_math.cpp
   engines/ngx/ngx_color_io.cpp engines/ngx/ngx_generate.cpp engines/ngx/ngx_sr_bridge.cpp
   engines/ngx/ngx_resident.cpp ${FG_NGX_PROVIDERS})
 
@@ -201,7 +205,6 @@ if(FG_HAVE_RESIDENT)
     SOURCES ${FG_CORE} ${FG_VFG_CORE} ${FG_VFG_GPU}
     DEFS FG_RESIDENT_BUILD
     INCS "${CUDA_PATH}/include")
-  add_dependencies(vvfg vsgpu_kernels)
 else()
   fg_plugin(vvfg FG_PLUGIN_VVFG "${VS_INCLUDE}"
     SOURCES ${FG_CORE} ${FG_VFG_CORE})
@@ -234,6 +237,8 @@ fg_plugin(vflyhigh FG_PLUGIN_VFLYHIGH "${VS_INCLUDE}"
 if(FG_HAVE_RESIDENT)
   # The shared yuv <-> RGBA8 conversion cubin: vvfg and vlsfg both load it.
   fg_cubin(vsgpu vsgpu_kernels.cubin engines/vfg/yuv_kernels.cu)
+  # vvfg is defined above (before the cubin target exists); declare its dependency here.
+  add_dependencies(vvfg vsgpu_kernels)
   fg_plugin(vlsfg FG_PLUGIN_VLSFG "${VS_R82_INCLUDE}"
     SOURCES ${FG_CORE} ${FG_VLSFG_CORE}
             gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp

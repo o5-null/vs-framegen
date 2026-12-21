@@ -54,6 +54,9 @@ class DetectAsync {
 
  private:
   static constexpr int kSlots = 2;
+  // Cap the completed-outcome map so a caller that never prunes (or jumps around) cannot grow it
+  // without bound; the oldest (smallest index) entries are dropped first.
+  static constexpr size_t kMaxOutcomes = 32;
 
   struct PlaneRef {
     CUdeviceptr base = 0;

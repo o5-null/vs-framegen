@@ -79,9 +79,20 @@ class HostScheduler {
  public:
   // Runs one generate request. Fills the timing fields of result from the scheduler's own
   // measurements unless the engine reported its own gpuMs in hostUnpack.
+  // Timing accounting (GenerateResult is defined in common/fg_types.h):
+  //   uploadMs   = hostPreparePair time, 0 when the pair was already prepared;
+  //   evaluateMs = eval0..wait1, i.e. this frame's hostSubmit + any prefetch submission
+  //                (next in-between or next pair) + this frame's hostWait, so it includes the
+  //                prefetch submission cost as well as the GPU wait;
+  //   readbackMs = wait1..tEnd (hostUnpack and engine-reported fields);
+  //   wallMs     = whole run() including any stale-prefetch retirement.
+  // Returns false and sets error when req.format is null or an engine hook fails.
   bool run(HostSession& engine, const HostRequest& req, GenerateResult& result, std::string& error);
   // Drops any prefetched pass and waits for in-flight work; call before teardown or a new stream.
+  // A hostWait failure during reset is recorded in lastResetError() and hostDrain still runs.
   void reset(HostSession& engine);
+  // Error text from the hostWait failure seen during the last reset() (empty when none).
+  const std::string& lastResetError() const { return lastResetError_; }
 
  private:
   struct Pending {
@@ -100,6 +111,7 @@ class HostScheduler {
   ColorFormat format_;
   Pending prefetched_;
   int nextSlot_ = 0;
+  std::string lastResetError_;
 };
 
 }  // namespace fg

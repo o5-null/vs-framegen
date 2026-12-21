@@ -7,7 +7,9 @@
 
 引擎表：name -> (DLL 文件名, 默认 multi, 引擎包目录, proxy 目录覆盖)。
 - vdlssg / vxessfg 共用 NGX，一个进程只能一种 Engine=，所以各自独立子进程。
-- vlsfg 的 lsfg-vk.dll 是 Lossless Scaling 的附带文件，proxy 目录默认取 dev/mpv/vs-plugins/lsfg。
+- vlsfg 的 lsfg-vk.dll 是 Lossless Scaling 的附带文件，proxy 目录优先取环境变量
+  VLSFG_PROXY，否则取 DEFAULT_LSFG_PROXY，目录不存在时该引擎直接报错跳过。
+- 只有 vdlssg 支持 provider 参数，--provider 对其它引擎忽略并提示。
 """
 import argparse
 import json
@@ -19,6 +21,12 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.abspath(os.path.join(HERE, ".."))
 
+# LSFG proxy 目录默认位置（可用环境变量 VLSFG_PROXY 或 --proxy 覆盖）
+DEFAULT_LSFG_PROXY = r"E:\code\dlssg-vfi\dev\mpv\vs-plugins\lsfg"
+# 支持 provider 参数的引擎（fg_create.cpp readProvider 只接受 vdlssg）
+PROVIDER_ENGINES = {"vdlssg"}
+TIMEOUT_S = 600
+
 # name: (dll 文件名, 默认 multi, 引擎包目录, proxy 目录覆盖)
 ENGINES = {
     "vdlssg": ("vdlssg", 6, "dlss45", None),
@@ -26,7 +34,7 @@ ENGINES = {
     "vvfg": ("vvfg", 4, "vfg", None),
     "vfsr4": ("vfsr4", 2, "fsr4", None),
     "vanr": ("vanr", 4, "anr", None),
-    "vlsfg": ("vlsfg", 2, "lsfg", r"E:\code\dlssg-vfi\dev\mpv\vs-plugins\lsfg"),
+    "vlsfg": ("vlsfg", 2, "lsfg", None),
     "vflyhigh": ("vflyhigh", 4, "flyhigh", None),
 }
 
@@ -65,25 +73,60 @@ print("RESULT " + json.dumps({"n": n, "total_s": dt, "wall_ms": dt * 1000.0 / n}
 '''
 
 
+def _run_child(cmd, env, timeout=TIMEOUT_S):
+    """Run one child process; on timeout kill and reap it, then re-raise TimeoutExpired."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, env=env, cwd=PKG)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        raise
+    return p.returncode, out, err
+
+
+def resolve_proxy(name, proxy_override=""):
+    """Resolve the engine's proxy_dir, returning (proxy, error)."""
+    _, _, pkgdir, default_proxy = ENGINES[name]
+    if name == "vlsfg":
+        proxy = (proxy_override or os.environ.get("VLSFG_PROXY", "").strip()
+                 or DEFAULT_LSFG_PROXY)
+        if not os.path.isdir(proxy):
+            return None, "lsfg proxy dir not found: %s (set VLSFG_PROXY or --proxy)" % proxy
+        return proxy, ""
+    return proxy_override or default_proxy or os.path.join(PKG, "bin", pkgdir), ""
+
+
 def run_one(name, multi, best, provider="", proxy_override=""):
-    fn, _, pkgdir, default_proxy = ENGINES[name]
-    proxy = proxy_override or default_proxy or os.path.join(PKG, "bin", pkgdir)
+    fn, _, _, _ = ENGINES[name]
+    proxy, proxy_err = resolve_proxy(name, proxy_override)
+    if proxy_err:
+        return {"engine": name, "multi": multi, "ok": False, "rc": None,
+                "error": proxy_err, "process_s": 0.0}
     env = dict(os.environ, VDLSSG_PKG=PKG, BENCH_PROVIDER=provider)
     cmd = [sys.executable, "-c", CHILD, fn, str(multi), proxy]
     picks = []
     for _ in range(max(1, best)):
         t0 = time.perf_counter()
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env, cwd=PKG)
+        try:
+            rc, out, err_text = _run_child(cmd, env)
+        except subprocess.TimeoutExpired:
+            elapsed = time.perf_counter() - t0
+            return {"engine": name, "multi": multi, "ok": False, "rc": None,
+                    "error": "timeout", "process_s": elapsed}
         elapsed = time.perf_counter() - t0
         res = None
-        for line in p.stdout.splitlines():
+        for line in out.splitlines():
             if line.startswith("RESULT "):
                 res = json.loads(line[7:])
-        if res is None:
-            err = (p.stderr.strip().splitlines() or [""])[-1][:240]
-            return {"engine": name, "multi": multi, "ok": False, "rc": p.returncode,
+        if res is None or rc != 0:
+            err = (err_text.strip().splitlines() or [""])[-1][:240]
+            if res is not None and rc != 0:
+                err = ("returncode=%d %s" % (rc, err)).strip()
+            return {"engine": name, "multi": multi, "ok": False, "rc": rc,
                     "error": err, "process_s": elapsed}
-        res.update(engine=name, multi=multi, ok=True, rc=p.returncode, process_s=elapsed)
+        res.update(engine=name, multi=multi, ok=True, rc=rc, process_s=elapsed)
         picks.append(res)
     return min(picks, key=lambda r: r["wall_ms"])
 
@@ -94,7 +137,7 @@ def main():
     ap.add_argument("--multi", default="")
     ap.add_argument("--max-multi", type=int, default=4)
     ap.add_argument("--best", type=int, default=1, help="每个 (引擎,multi) 重复跑几次取最快")
-    ap.add_argument("--provider", default="", help="透传给 FrameGen 的 provider（如 mfg）")
+    ap.add_argument("--provider", default="", help="透传给 FrameGen 的 provider（如 mfg），仅 vdlssg 支持")
     ap.add_argument("--proxy", default="", help="覆盖 proxy_dir（provider=mfg 时指向含 nvngx_dlssg.dll 的目录）")
     ap.add_argument("--json", default="")
     a = ap.parse_args()
@@ -105,16 +148,22 @@ def main():
         if name not in ENGINES:
             print("unknown engine", name)
             continue
+        if a.provider and name not in PROVIDER_ENGINES:
+            print("note: --provider only applies to vdlssg; ignored for", name, flush=True)
+        provider = a.provider if name in PROVIDER_ENGINES else ""
         multis = explicit or [m for m in (2, 3, 4, 5, 6, 7, 8) if m <= a.max_multi]
         for m in multis:
-            r = run_one(name, m, a.best, a.provider, a.proxy)
+            r = run_one(name, m, a.best, provider, a.proxy)
             rows.append(r)
             if r["ok"]:
                 print("%-9s multi=%d  n=%3d  %6.2f s  %6.2f ms/output" %
                       (name, m, r["n"], r["total_s"], r["wall_ms"]), flush=True)
             else:
-                print("%-9s multi=%d  FAIL rc=%d %s" % (name, m, r["rc"], r["error"]), flush=True)
+                print("%-9s multi=%d  FAIL rc=%s %s" % (name, m, r["rc"], r["error"]), flush=True)
     if a.json:
+        parent = os.path.dirname(os.path.abspath(a.json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(rows, f, indent=2)
         print("wrote", a.json)

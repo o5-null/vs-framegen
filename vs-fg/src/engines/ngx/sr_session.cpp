@@ -2,6 +2,7 @@
 #include "engines/ngx/ngx_session.h"
 
 #include "d3d12/d3d12_ctx.h"
+#include "engines/ngx/ngx_internal.h"
 #include "engines/ngx/ngx_lease.h"
 #include "engines/ngx/sr_ini.h"
 #include "common/vtrace.h"
@@ -479,12 +480,22 @@ void SrSession::Impl::touchStream(uint64_t streamId, bool& reset) {
 SrSession::SrSession() : impl_(new Impl()) {}
 SrSession::~SrSession() { impl_->shutdown(); }
 
+bool srHasLiveSession() {
+  std::lock_guard<std::mutex> guard(g_srLock);
+  return g_srSession != nullptr;
+}
+
 // The session is a process-wide singleton released under g_srLock, so its destruction also happens
 // there; a plain delete from a caller would race with acquire() on another filter's thread.
 void SrSession::operator delete(void* p) { std::free(p); }
 
 SrSession* SrSession::acquire(const fg::Config& config, std::string& error) {
   std::lock_guard<std::mutex> guard(g_srLock);
+  if (mfgVulkanChannelActive()) {
+    error = "vdlssg: DLSS super resolution (sr_order=1/DLAA) is not supported while the mfg Vulkan "
+            "channel is active";
+    return nullptr;
+  }
   const uint32_t outW = config.srWidth ? config.srWidth : config.width;
   const uint32_t outH = config.srHeight ? config.srHeight : config.height;
   // The preset lives in the engine pack's ini and is read by the proxy while it loads, so a session

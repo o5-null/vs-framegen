@@ -156,12 +156,15 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
     }
   }
 
+  // Export mode exposes one readback buffer to CUDA, so the pipeline runs one slot and the caller
+  // waits for it before reading the result; see LsfgSession::generateDevice.
   slotCount_ = opts_.exportBuffers ? 1 : kSlots;
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   pci.queueFamilyIndex = c_->family;
   if (vkCreateCommandPool(c_->device, &pci, nullptr, &pool_) != VK_SUCCESS) {
     error = "vkCreateCommandPool failed";
+    shutdown();
     return false;
   }
   VkCommandBuffer cmds[1 + kSlots] = {};
@@ -171,6 +174,7 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
   cai.commandBufferCount = 1 + kSlots;
   if (vkAllocateCommandBuffers(c_->device, &cai, cmds) != VK_SUCCESS) {
     error = "vkAllocateCommandBuffers failed";
+    shutdown();
     return false;
   }
   cmdPre_ = cmds[0];
@@ -178,11 +182,13 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   if (vkCreateFence(c_->device, &fci, nullptr, &fencePre_) != VK_SUCCESS) {
     error = "vkCreateFence failed";
+    shutdown();
     return false;
   }
   for (int i = 0; i < kSlots; i++) {
     if (vkCreateFence(c_->device, &fci, nullptr, &slots_[i].fence) != VK_SUCCESS) {
       error = "vkCreateFence failed";
+      shutdown();
       return false;
     }
   }

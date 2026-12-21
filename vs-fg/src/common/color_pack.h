@@ -63,11 +63,16 @@ inline void packRgba4(const float* r, const float* g, const float* b, uint16_t* 
 #endif
 }
 
+// The whole vs-fg build is compiled with /arch:AVX2 (vs-fg/src/CMakeLists.txt adds it globally), so
+// _M_AVX2 is defined in every translation unit. Callers such as ngx_color_io.cpp and
+// mfg/ngx_vk_runner.h call packRgba16f8 without their own #if guard; a target built without AVX2
+// would need guards at those call sites (the scalar alternatives live in packRgba4 / the else
+// branches above).
 #if defined(_M_AVX2) || defined(__AVX2__)
 // Eight planar float pixels -> eight RGBA16F pixels (A = 1). Truncate selects the half rounding:
-// false = round to nearest even (the D3D12 channel's floatToHalfFast), true = truncation toward
-// zero (the Vulkan channel's software vkmfg::floatToHalf). Both agree with their scalar
-// counterpart bit for bit on finite in-range values.
+// false = round to nearest even, matching d3d12's floatToHalfFast / floatToHalf bit for bit (both
+// are now true ties-to-even on normal and subnormal paths); true = truncation toward zero
+// (the Vulkan channel's software vkmfg::floatToHalf).
 template <bool Truncate>
 inline void packRgba16f8(__m256 r, __m256 g, __m256 b, uint16_t* dst) {
   // VCVTPS2PH takes a 3-bit immediate: bits [1:0] select the rounding, bit 2 selects MXCSR control.
@@ -100,7 +105,8 @@ inline uint16_t expand8To(uint32_t v, int bits) {
 }
 
 // Expand a row of packed 8-bit luma samples to 16-bit lanes. The row is contiguous bytes, so
-// SSE2 can widen eight samples per step; the scalar tail handles the last <8 pixels.
+// SSE2 can widen eight samples per step for the bit-replication depths (10/12/16); the scalar
+// path handles the last <8 pixels and every other bit depth (including 8 and the rounded default).
 inline void expand8RowTo16(const uint8_t* src, uint16_t* dst, uint32_t count, int bits) {
   const __m128i zero = _mm_setzero_si128();
   uint32_t x = 0;
@@ -111,7 +117,7 @@ inline void expand8RowTo16(const uint8_t* src, uint16_t* dst, uint32_t count, in
       v = _mm_or_si128(v, _mm_slli_epi16(v, 8));
       _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), v);
     }
-  } else if (bits != 8) {
+  } else if (bits == 10 || bits == 12) {
     const int left = bits - 8;   // 10 -> 2, 12 -> 4
     const int right = 8 - left;  // replicate the high bits into the new low bits
     for (; x + 8 <= count; x += 8) {
