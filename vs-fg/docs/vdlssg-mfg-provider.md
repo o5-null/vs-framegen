@@ -76,6 +76,29 @@ runtime 报告 Ampere 的 `DLSSG.MultiFrameCountMax` 只有 1（仅 2×），原
 36 帧全流程无错（每对源帧 5 个生成帧 slot=1..5/5）；相邻帧 MAD 0.14–0.48（2× 时为 0.78–0.90，
 步长为 1/6 与 1/2 之比），最后输出帧与前一帧相同（与 2× 的收尾约定一致）。
 
+## 流水线 look-ahead（两通道）与 host unpack 优化
+
+共用 `fg::HostScheduler`（`common/cpu_schedule.*`）在两通道上统一驱动预取：
+
+- 同对预取：`hostSubmit` 前对下一个 in-between（`mfIndex < mfCount`）先 `hostPreparePair` 到另一槽；
+- 跨对 look-ahead：同对预取完成（`mfIndex == mfCount`）且引擎实现 `hostCanPrefetchNextPair` 时，
+  调度器用 `nextSlot_`（下一对的 `firstSlot`）调用 `hostPrefetchNextPair` 预提交下一对。`fg_filter.cpp`
+  在 `slot=mult-1` 多取 `srcA+2` 帧与光流（`profiles.h` 的 `FG_SESSION_LOOKAHEAD=1`），经
+  `NgxSession::setNextPairHint` 交给会话。
+- D3D12 通道的 `hostPrefetchNextPair` 把下一对的 cur/光流上传（`uploadColor`/`uploadMotion`），
+  在一个 command list 里记录下一对的 reset pass（prev = 本对 cur，affine 用本对 `affineCur`）与
+  第一个 in-between（`copyColor=true`，`copyMotion=nextHint.hasMv`），提交到 prefetch 槽；该槽的
+  in-between 在下一对首个 `hostWait` 时正常读回（结果有效，不是丢弃），随后的 in-between 走
+  `firstOfPair=false` 路径。`lookaheadSeeded`/`lookaheadPairIndex` 跟踪状态；look-ahead 失效
+  （seek、乱序、尾对、`mfCount`/格式变化、SR 模式、`VDLSSG_ASYNC=0`、`nextHint.hasMv` 与当前流
+  不一致）时回落普通 `hostPreparePair`。
+- 关闭开关：`VDLSSG_LOOKAHEAD=0` 对两通道关闭跨对 look-ahead；`VDLSSG_VK_NOSPEC` 等价（保留旧名）。
+- host unpack 优化（`common/yuv.h`）：新增共享解包 helper
+  `unpackRgbaHalf8` / `unpackRgba16fRowRgb` / `unpackRgba16fToYuvRows` 与 `halfFromLinearLut`
+  （PQ/HLG 的 65536 项 half→curve 表，位精确保），Vulkan 通道（`ngx_vk_runner.h::unpackColor`）
+  与 D3D12 通道（`ngx_color_io.cpp::ReadbackColorImpl`）共用；YUV 4:2:0 用 AVX2 8px/步 + 2×2
+  色度块平均，HDR 走查表不再逐样本 `fromLinear`。
+
 ## Vulkan NGX 通道（默认；`VDLSSG_CHANNEL=d3d12` 可退回 D3D12）
 
 mfg provider 支持第二条 NGX 通道：不经过 D3D12 设备，而是自建一套私有 Vulkan 设备，直接调用
@@ -120,8 +143,8 @@ provider 的 `NVSDK_NGX_VULKAN_*` 导出生成帧。`provider=mfg` 时默认走 
   在 `slot=mult-1` 多取 `srcA+2` 与光流（`profiles.h` 的 `FG_SESSION_LOOKAHEAD=1`，`camera≥2` 时拟合
   affine，交给 `NgxSession::setNextPairHint`），调度器在同对预取完成后（`mfIndex==mfCount`）经可选钩子
   `hostCanPrefetchNextPair` / `hostPrefetchNextPair` 调用 `vkRunner->prefetchNextPair` 预提交下一对第一槽
-  （look-ahead 缺失、seek、乱序、尾对时钩子不成立，回落到同步提交）。`VDLSSG_VK_NOSPEC=1` 只关闭跨对
-  look-ahead（同对预取由调度器统一控制，仍启用）。读回：`waitSlot` 等 fence 后 `unpackSlot` 解包到
+  （look-ahead 缺失、seek、乱序、尾对时钩子不成立，回落到同步提交）。`VDLSSG_LOOKAHEAD=0` /
+  `VDLSSG_VK_NOSPEC` 只关闭跨对 look-ahead（同对预取由调度器统一控制，仍启用）。读回：`waitSlot` 等 fence 后 `unpackSlot` 解包到
   `sink`；`hostDrain` → `vkRunner->drain()` 等两槽空闲。
 - `generateTextures` / `generateTexturesMulti`（共享纹理）和 `prepareResident`（GPU 驻留）在该通道
   返回明确错误（没有 D3D12 设备/CUDA 互操作）。
@@ -204,6 +227,21 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
   4K HDR `hdr10.mkv`（3840×2160 YUV420P10 PQ、`multi=2`）YUV420P10 默认路径、`VDLSSG_HDR_RGB10=1`
   路径与 RGBS PQ 路径默认/nospec 逐位一致；YUV420P10 默认路径对 D3D12 通道 maxdiff 1（nz 6/41472 采样），
   D3D12 两次运行逐位一致。
+- D3D12 look-ahead 验证（`yuv_test.py`，`VDLSSG_CHANNEL=d3d12`、`provider=mfg`）：1080p YUV420P8
+  `multi=2`（12 帧）与 `multi=6`（36 帧）在 `VDLSSG_LOOKAHEAD=0` 与默认下逐位一致（maxdiff 0）；
+  `multi=2` 第 5 插帧 wall 由 7.43 ms 降到 2.16 ms（eval 5.26→1.13 ms）。
+- 端到端基准（`bench_all_engines.py --engine vdlssg/vvfg --multi 2,4,6 --best 2`，1080p RGBS，
+  ms/output，机器有后台负载、噪声较大）：mfg D3D12 look-ahead ON `5.23/4.41/3.64`、OFF `6.52/4.32/4.08`；
+  sm86 `4.57/4.07/3.80`；vvfg `5.94/4.66/4.31`；mfg 默认 Vulkan 通道 `4.58/4.01/4.02`。
+- host unpack 优化验证（`yuv_test.py`，mfg 默认 Vulkan 通道，`rb_ms` 为 host 解包区间）：
+  - 1080p YUV420P8 `multi=6`：`rb_ms` 由 1.3–2.2 降到 0.7–1.2 ms，输出与优化前逐位一致（36 帧
+    124416 采样 maxdiff 0）；
+  - 1080p YUV420P10 `multi=2`、RGBS `multi=2`：与优化前逐位一致（maxdiff 0）；RGBS `rb_ms`
+    2.0–2.9 ms 未变（内存带宽受限；NT store 试验无收益已回退）；
+  - 4K HDR（`hdr10.mkv`，3840×2160 YUV420P10 PQ，`multi=2`）：`rb_ms` 由 95–104 ms 降到 4.2–5.8 ms，
+    输出与优化前逐位一致（maxdiff 0）；4K RGBS `rb_ms` 9.7–10.1 ms 未变；
+  - 奇数尺寸 1918×1078 YUV420P8 对 D3D12 通道 maxdiff 1（nz 27/46056，预存在通道差）；1080p
+    vk vs d3d12、sm86 vs vk 全部 maxdiff 0。
 
 ## 限制
 

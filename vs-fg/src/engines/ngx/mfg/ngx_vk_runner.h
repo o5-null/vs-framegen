@@ -419,109 +419,28 @@ inline void NgxVkRunner::packMotion(const fg::PlaneView& mv, uint16_t* dst, uint
 
 inline void NgxVkRunner::unpackColor(const fg::PlaneSink& sink, const fg::ColorFormat& format,
                                      int b) {
-  const auto* src = static_cast<const uint16_t*>(readPtr_[b]);
-  const size_t rowWords = size_t(width_) * 4;
+  // RGBA16F readback -> caller planes. Shared with the D3D12 readback (common/yuv.h): linear light
+  // only goes back through the transfer curve when the buffer holds linear light (not the
+  // VDLSSG_HDR_RGB10 code-value convention).
+  const bool hdr = fg::transferIsHdr(format.transfer) && !rgb10_;
+  const float* lut = hdr ? fg::halfFromLinearLut(format.transfer) : nullptr;
+  const auto* raw = static_cast<const uint8_t*>(readPtr_[b]);
+  const size_t pitch = size_t(width_) * 8;
   if (format.isYuv()) {
-    // Fused RGBA16F -> planar YUV with the same arithmetic as the D3D12 readback
-    // (ngx_color_io.cpp ReadbackColorImpl): luma per pixel, chroma as a box average of each
-    // subW x subH block. Linear light only goes back through the transfer curve when the buffer
-    // holds linear light (not the VDLSSG_HDR_RGB10 code-value convention).
-    const fg::YuvQuant quant = fg::yuvQuant(format.bits, format.fullRange);
-    const fg::YuvCoefficients co = fg::yuvCoefficients(format.matrix);
-    const bool hdr = fg::transferIsHdr(format.transfer) && !rgb10_;
-    const int transfer = format.transfer;
-    const auto enc = [&](float v) { return hdr ? fg::fromLinear(transfer, v) : v; };
-    const int subW = format.subW, subH = format.subH;
-    const int chromaWidth = int((width_ + uint32_t(subW) - 1) / uint32_t(subW));
-    const int chromaHeight = int((height_ + uint32_t(subH) - 1) / uint32_t(subH));
-    const int bytes = format.bytesPerSample();
-    vkmfg::parallelRows(uint32_t(chromaHeight), [&](uint32_t c0, uint32_t c1) {
-      for (uint32_t cy = c0; cy < c1; ++cy) {
-        const uint32_t y0 = cy * uint32_t(subH);
-        const uint32_t rows = (y0 + uint32_t(subH) <= height_) ? uint32_t(subH) : height_ - y0;
-        for (int cx = 0; cx < chromaWidth; ++cx) {
-          const uint32_t x0 = uint32_t(cx) * uint32_t(subW);
-          const uint32_t cols = (x0 + uint32_t(subW) <= width_) ? uint32_t(subW) : width_ - x0;
-          float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-          for (uint32_t dy = 0; dy < rows; ++dy) {
-            const uint32_t y = y0 + dy;
-            const uint16_t* s = src + size_t(y) * rowWords + size_t(x0) * 4;
-            for (uint32_t dx = 0; dx < cols; ++dx) {
-              // One 64-bit load = one pixel's RGBA halves; F16C converts all four in one step.
-              const __m128 f =
-                  _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(s + dx * 4)));
-              alignas(16) float p[4];
-              _mm_store_ps(p, f);
-              const float r = enc(p[0]), g = enc(p[1]), b = enc(p[2]);
-              const float Y = co.kr * r + co.kg * g + co.kb * b;
-              fg::yuvStoreSample(sink.data[0], sink.stride[0], int(x0 + dx), int(y), bytes,
-                                 fg::yuvWriteClamp(quant.lumaOutOffset + Y * quant.lumaOutScale,
-                                                   quant.maxValue));
-              sr += r;
-              sg += g;
-              sb += b;
-            }
-          }
-          const float inv = 1.0f / float(rows * cols);
-          const float R = sr * inv, G = sg * inv, B = sb * inv;
-          const float Y = co.kr * R + co.kg * G + co.kb * B;
-          const float cb = (B - Y) / (2.0f * (1.0f - co.kb));
-          const float cr = (R - Y) / (2.0f * (1.0f - co.kr));
-          fg::yuvStoreSample(sink.data[1], sink.stride[1], cx, int(cy), bytes,
-                             fg::yuvWriteClamp(quant.chromaOutOffset + cb * quant.chromaOutScale,
-                                               quant.maxValue));
-          fg::yuvStoreSample(sink.data[2], sink.stride[2], cx, int(cy), bytes,
-                             fg::yuvWriteClamp(quant.chromaOutOffset + cr * quant.chromaOutScale,
-                                               quant.maxValue));
-        }
-      }
+    const uint32_t chromaHeight =
+        (height_ + uint32_t(format.subH) - 1) / uint32_t(format.subH);
+    vkmfg::parallelRows(chromaHeight, [&](uint32_t c0, uint32_t c1) {
+      fg::unpackRgba16fToYuvRows(sink, format, int(width_), int(height_), raw, pitch, lut, c0, c1);
     });
     return;
   }
-  // RGBS float planes; the transfer curve is put back when the buffer holds linear light.
-  const bool hdr = fg::transferIsHdr(format.transfer) && !rgb10_;
-  const int transfer = format.transfer;
-  // Byte masks that pick the R/G/B halves of the two pixels packed in one 16-byte load.
-  const __m128i maskR = _mm_setr_epi8(0, 1, 8, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-  const __m128i maskG = _mm_setr_epi8(2, 3, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-  const __m128i maskB = _mm_setr_epi8(4, 5, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  // RGBS float planes.
   vkmfg::parallelRows(height_, [&](uint32_t y0, uint32_t y1) {
     for (uint32_t y = y0; y < y1; ++y) {
-      const uint16_t* s = src + size_t(y) * rowWords;
       float* r = reinterpret_cast<float*>(sink.data[0] + ptrdiff_t(y) * sink.stride[0]);
       float* g = reinterpret_cast<float*>(sink.data[1] + ptrdiff_t(y) * sink.stride[1]);
       float* b = reinterpret_cast<float*>(sink.data[2] + ptrdiff_t(y) * sink.stride[2]);
-      uint32_t x = 0;
-      // 8 pixels at a time: deinterleave the RGBA16F halves and convert with F16C.
-      for (; x + 8 <= width_; x += 8) {
-        const uint16_t* q = s + size_t(x) * 4;
-        const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
-        const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 8));
-        const __m128i p2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16));
-        const __m128i p3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 24));
-        const auto gather = [&](const __m128i mask) {
-          const __m128i lo =
-              _mm_unpacklo_epi32(_mm_shuffle_epi8(p0, mask), _mm_shuffle_epi8(p1, mask));
-          const __m128i hi =
-              _mm_unpacklo_epi32(_mm_shuffle_epi8(p2, mask), _mm_shuffle_epi8(p3, mask));
-          return _mm_unpacklo_epi64(lo, hi);
-        };
-        _mm256_storeu_ps(r + x, _mm256_cvtph_ps(gather(maskR)));
-        _mm256_storeu_ps(g + x, _mm256_cvtph_ps(gather(maskG)));
-        _mm256_storeu_ps(b + x, _mm256_cvtph_ps(gather(maskB)));
-      }
-      for (; x < width_; ++x) {
-        r[x] = vkmfg::halfToFloat(s[4 * x + 0]);
-        g[x] = vkmfg::halfToFloat(s[4 * x + 1]);
-        b[x] = vkmfg::halfToFloat(s[4 * x + 2]);
-      }
-      if (hdr) {
-        for (uint32_t x2 = 0; x2 < width_; ++x2) {
-          r[x2] = fg::fromLinear(transfer, r[x2]);
-          g[x2] = fg::fromLinear(transfer, g[x2]);
-          b[x2] = fg::fromLinear(transfer, b[x2]);
-        }
-      }
+      fg::unpackRgba16fRowRgb(raw + size_t(y) * pitch, int(width_), r, g, b, lut);
     }
   });
 }

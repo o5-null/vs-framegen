@@ -424,19 +424,26 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
   if (!format.isYuv()) {
     const bool hdr = transferIsHdr(format.transfer);
     const int transfer = format.transfer;
+    // The half readback applies the transfer curve through the shared half LUT
+    // (common/yuv.h); RGB10 is already code values and keeps the scalar curve pass.
+    const float* lut = (!tenBit && hdr) ? fg::halfFromLinearLut(transfer) : nullptr;
     parallelRows(height, [&](uint32_t y0, uint32_t y1) {
       for (uint32_t y = y0; y < y1; ++y) {
         float* r = reinterpret_cast<float*>(out.data[0] + y * out.stride[0]);
         float* g = reinterpret_cast<float*>(out.data[1] + y * out.stride[1]);
         float* b = reinterpret_cast<float*>(out.data[2] + y * out.stride[2]);
-        unpackRow(int(y), r, g, b);
-        if (hdr) {
-          for (uint32_t x = 0; x < width; ++x) {
-            r[x] = fromLinear(transfer, r[x]);
-            g[x] = fromLinear(transfer, g[x]);
-            b[x] = fromLinear(transfer, b[x]);
+        if (tenBit) {
+          unpackRow(int(y), r, g, b);
+          if (hdr) {
+            for (uint32_t x = 0; x < width; ++x) {
+              r[x] = fromLinear(transfer, r[x]);
+              g[x] = fromLinear(transfer, g[x]);
+              b[x] = fromLinear(transfer, b[x]);
+            }
           }
+          continue;
         }
+        fg::unpackRgba16fRowRgb(raw + size_t(y) * pitch, int(width), r, g, b, lut);
       }
     });
     if (sr) {
@@ -484,71 +491,13 @@ bool ReadbackColorImpl(Gpu& gpu, const PlaneSink& out, uint32_t width, uint32_t 
     return true;
   }
 
-  // Fused half -> YUV. The old path unpacked each band into float RGB and then walked it again to
-  // write luma and chroma; here both come out of the same half load, two pixels per vector
-  // conversion. Chroma stays a box average of the subW x subH block, matching YuvRowWriter.
-  const YuvQuant quant = yuvQuant(format.bits, format.fullRange);
-  const YuvCoefficients co = yuvCoefficients(format.matrix);
+  // Fused half -> YUV, shared with the Vulkan channel's unpackColor (common/yuv.h): luma per pixel,
+  // chroma as the box average of each subW x subH block, matching YuvRowWriter.
   const bool hdr = transferIsHdr(format.transfer);
-  const int transfer = format.transfer;
-  const auto enc = [&](float v) { return hdr ? fromLinear(transfer, v) : v; };
-  const int subW = format.subW, subH = format.subH;
-  const int chromaWidth = (width + subW - 1) / subW;
-  const int chromaHeight = (height + subH - 1) / subH;
-  const int bytes = format.bytesPerSample();
+  const float* lut = hdr ? fg::halfFromLinearLut(format.transfer) : nullptr;
+  const int chromaHeight = (height + format.subH - 1) / format.subH;
   parallelRows(uint32_t(chromaHeight), [&](uint32_t c0, uint32_t c1) {
-    for (uint32_t cy = c0; cy < c1; ++cy) {
-      const uint32_t y0 = cy * uint32_t(subH);
-      const uint32_t rows = (y0 + uint32_t(subH) <= height) ? uint32_t(subH) : height - y0;
-      for (uint32_t cx = 0; cx < uint32_t(chromaWidth); ++cx) {
-        const uint32_t x0 = cx * uint32_t(subW);
-        const uint32_t cols = (x0 + uint32_t(subW) <= width) ? uint32_t(subW) : width - x0;
-        float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-        for (uint32_t dy = 0; dy < rows; ++dy) {
-          const uint32_t y = y0 + dy;
-          const auto* src = reinterpret_cast<const uint16_t*>(raw + size_t(y) * pitch);
-          if (cols == 2) {
-            float p[8];
-            loadRgba2(src + size_t(x0) * 4, p);
-            for (uint32_t i = 0; i < 2; ++i) {
-              const float r = enc(p[i * 4 + 0]), g = enc(p[i * 4 + 1]), b = enc(p[i * 4 + 2]);
-              const float Y = co.kr * r + co.kg * g + co.kb * b;
-              yuvStoreSample(out.data[0], out.stride[0], int(x0 + i), int(y), bytes,
-                             yuvWriteClamp(quant.lumaOutOffset + Y * quant.lumaOutScale,
-                                           quant.maxValue));
-              sr += r;
-              sg += g;
-              sb += b;
-            }
-          } else {
-            for (uint32_t dx = 0; dx < cols; ++dx) {
-              const auto* s = src + size_t(x0 + dx) * 4;
-              const float r = enc(halfToFloatFast(s[0]));
-              const float g = enc(halfToFloatFast(s[1]));
-              const float b = enc(halfToFloatFast(s[2]));
-              const float Y = co.kr * r + co.kg * g + co.kb * b;
-              yuvStoreSample(out.data[0], out.stride[0], int(x0 + dx), int(y), bytes,
-                             yuvWriteClamp(quant.lumaOutOffset + Y * quant.lumaOutScale,
-                                           quant.maxValue));
-              sr += r;
-              sg += g;
-              sb += b;
-            }
-          }
-        }
-        const float inv = 1.0f / float(rows * cols);
-        const float R = sr * inv, G = sg * inv, B = sb * inv;
-        const float Y = co.kr * R + co.kg * G + co.kb * B;
-        const float cb = (B - Y) / (2.0f * (1.0f - co.kb));
-        const float cr = (R - Y) / (2.0f * (1.0f - co.kr));
-        yuvStoreSample(out.data[1], out.stride[1], int(cx), int(cy), bytes,
-                       yuvWriteClamp(quant.chromaOutOffset + cb * quant.chromaOutScale,
-                                     quant.maxValue));
-        yuvStoreSample(out.data[2], out.stride[2], int(cx), int(cy), bytes,
-                       yuvWriteClamp(quant.chromaOutOffset + cr * quant.chromaOutScale,
-                                     quant.maxValue));
-      }
-    }
+    fg::unpackRgba16fToYuvRows(out, format, int(width), int(height), raw, pitch, lut, c0, c1);
   });
   if (sr) {
     gpu.unmapSrReadback();
