@@ -196,7 +196,15 @@ bool UploadColorImpl(Gpu& gpu, const PlaneView& frame, uint32_t srcWidth, uint32
       auto* dst = reinterpret_cast<uint16_t*>(base + size_t(y) * pitch);
       uint32_t x = 0;
       if (hdr && !yuv) {
-        // RGBS reaches us still PQ/HLG-encoded; decode before the engine sees it.
+        // RGBS reaches us still PQ/HLG-encoded; decode before the engine sees it. Eight pixels at a
+        // time through the AVX2 curve, then the same round-to-nearest half conversion as
+        // floatToHalfFast.
+        for (; x + 8 <= srcWidth; x += 8) {
+          packRgba16f8<false>(fg::simd::toLinear8(_mm256_loadu_ps(r + x), transfer),
+                              fg::simd::toLinear8(_mm256_loadu_ps(g + x), transfer),
+                              fg::simd::toLinear8(_mm256_loadu_ps(b + x), transfer),
+                              dst + size_t(x) * 4);
+        }
         for (; x < srcWidth; ++x) {
           dst[size_t(x) * 4 + 0] = floatToHalfFast(toLinear(transfer, r[x]));
           dst[size_t(x) * 4 + 1] = floatToHalfFast(toLinear(transfer, g[x]));

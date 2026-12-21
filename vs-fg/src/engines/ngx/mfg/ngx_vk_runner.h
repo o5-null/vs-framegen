@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "common/color_pack.h"
 #include "common/cpu_schedule.h"
 #include "common/fg_types.h"
 #include "common/yuv.h"
@@ -333,7 +334,6 @@ inline void NgxVkRunner::packColor(const fg::PlaneView& frame, const fg::ColorFo
   //    values (the HDR10 convention). RGBS is already code; yuv.h's linear output is re-encoded.
   const bool decodeRgb = hdr && !yuv && !rgb10_;
   const bool encodeYuv = hdr && yuv && rgb10_;
-  const bool curve = decodeRgb || encodeYuv;
   const fg::YuvQuant quant = yuv ? fg::yuvQuant(format.bits, format.fullRange) : fg::YuvQuant{};
   const fg::YuvCoefficients co = yuv ? fg::yuvCoefficients(format.matrix) : fg::YuvCoefficients{};
   vkmfg::parallelRows(height_, [&](uint32_t y0, uint32_t y1) {
@@ -359,20 +359,36 @@ inline void NgxVkRunner::packColor(const fg::PlaneView& frame, const fg::ColorFo
         b = reinterpret_cast<const float*>(frame.data[2] + ptrdiff_t(y) * frame.stride[2]);
       }
       uint16_t* d = dst + size_t(y) * width_ * 4;
-      if (curve) {
-        // HDR curve applied per channel; same scalar toLinear/fromLinear loop the D3D12 upload uses.
-        const auto cv = [&](float v) {
-          return decodeRgb ? fg::toLinear(transfer, v) : fg::fromLinear(transfer, v);
-        };
-        for (uint32_t x = 0; x < width_; ++x) {
-          d[4 * x + 0] = vkmfg::floatToHalf(cv(r[x]));
-          d[4 * x + 1] = vkmfg::floatToHalf(cv(g[x]));
-          d[4 * x + 2] = vkmfg::floatToHalf(cv(b[x]));
+      uint32_t x = 0;
+      if (decodeRgb) {
+        // RGBS HDR arrives still PQ/HLG-encoded: decode eight pixels at a time through the AVX2
+        // curve, then the same truncating conversion the scalar vkmfg::floatToHalf performs
+        // (cvtps_ph toward zero).
+        for (; x + 8 <= width_; x += 8) {
+          packRgba16f8<true>(fg::simd::toLinear8(_mm256_loadu_ps(r + x), transfer),
+                             fg::simd::toLinear8(_mm256_loadu_ps(g + x), transfer),
+                             fg::simd::toLinear8(_mm256_loadu_ps(b + x), transfer),
+                             d + size_t(x) * 4);
+        }
+        for (; x < width_; ++x) {
+          d[4 * x + 0] = vkmfg::floatToHalf(fg::toLinear(transfer, r[x]));
+          d[4 * x + 1] = vkmfg::floatToHalf(fg::toLinear(transfer, g[x]));
+          d[4 * x + 2] = vkmfg::floatToHalf(fg::toLinear(transfer, b[x]));
           d[4 * x + 3] = 0x3C00u;  // alpha = 1.0
         }
         continue;
       }
-      uint32_t x = 0;
+      if (encodeYuv) {
+        // YUV HDR under VDLSSG_HDR_RGB10: re-encode linear light back to PQ/HLG code values (the
+        // opt-in HDR10 convention). Rare path, kept scalar.
+        for (; x < width_; ++x) {
+          d[4 * x + 0] = vkmfg::floatToHalf(fg::fromLinear(transfer, r[x]));
+          d[4 * x + 1] = vkmfg::floatToHalf(fg::fromLinear(transfer, g[x]));
+          d[4 * x + 2] = vkmfg::floatToHalf(fg::fromLinear(transfer, b[x]));
+          d[4 * x + 3] = 0x3C00u;  // alpha = 1.0
+        }
+        continue;
+      }
       // 8 pixels at a time: F16C converts r/g/b to half, unpack/shuffle interleaves RGBA16F.
       for (; x + 8 <= width_; x += 8) {
         const __m128i hr = _mm256_cvtps_ph(_mm256_loadu_ps(r + x), 0);  // round to nearest even

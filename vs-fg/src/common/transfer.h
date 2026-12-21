@@ -17,6 +17,10 @@
 
 #include <cmath>
 
+#if defined(_M_AVX2) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace fg {
 
 // H.273 transfer_characteristics values used here. Everything else (BT.1886, gamma curves, sRGB)
@@ -109,5 +113,124 @@ inline float fromLinear(int transfer, float y) {
     default: return y;
   }
 }
+
+// ── Vectorised curve (AVX2) ────────────────────────────────────────────────────────────────────
+// Upload paths run the curve on whole rows of a 4K HDR frame; the scalar toLinear does four
+// double-precision std::pow calls per pixel and dominated the upload (~800 ms per 4K PQ frame on
+// one thread). The helpers below evaluate the same formulas in double precision (four lanes) so the
+// float result matches the scalar function to within its last bit; HLG keeps its float arithmetic
+// and only the exp() is evaluated through the double exp2.
+#if defined(_M_AVX2) || defined(__AVX2__)
+namespace simd {
+
+// 2^f for f in [-0.5, 0.5]: e^(f ln2) by a degree-12 Taylor series (relative error < 1e-15).
+inline __m256d exp2FracPd(__m256d f) {
+  const __m256d t = _mm256_mul_pd(f, _mm256_set1_pd(0.693147180559945309417232121458176568));
+  __m256d p = _mm256_set1_pd(1.0 / 479001600.0);
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 39916800.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 3628800.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 362880.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 40320.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 5040.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 720.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 120.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 24.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0 / 6.0));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(0.5));
+  p = _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0));
+  return _mm256_fmadd_pd(p, t, _mm256_set1_pd(1.0));
+}
+
+// 2^x: split x into an integer part (through the exponent bits) and a fractional part.
+inline __m256d exp2Pd(__m256d x) {
+  const __m256d kd = _mm256_round_pd(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d f = _mm256_sub_pd(x, kd);
+  // Clamp the exponent so the bit construction stays valid; the clamped result is ~1e-308 and
+  // converts to 0.0f anyway.
+  __m256d kc = _mm256_min_pd(_mm256_max_pd(kd, _mm256_set1_pd(-1022.0)), _mm256_set1_pd(1023.0));
+  __m256i bits = _mm256_cvtepi32_epi64(_mm256_cvttpd_epi32(kc));
+  bits = _mm256_slli_epi64(_mm256_add_epi64(bits, _mm256_set1_epi64x(1023)), 52);
+  return _mm256_mul_pd(exp2FracPd(f), _mm256_castsi256_pd(bits));
+}
+
+// log2(x) for positive normal x: x = 2^e m with m in [sqrt(1/2), sqrt(2)), then the atanh series
+// ln(m) = 2 (z + z^3/3 + ... + z^15/15) with z = (m-1)/(m+1), |z| <= 0.1716. Error ~2e-14.
+inline __m256d log2Pd(__m256d x) {
+  const __m256i xi = _mm256_castpd_si256(x);
+  const __m256i ei = _mm256_srli_epi64(xi, 52);
+  __m256i mb = _mm256_or_si256(_mm256_and_si256(xi, _mm256_set1_epi64x(0x000FFFFFFFFFFFFFLL)),
+                               _mm256_set1_epi64x(0x3FF0000000000000LL));
+  __m256d m = _mm256_castsi256_pd(mb);
+  const __m256d magic = _mm256_set1_pd(6755399441055744.0);  // 1.5 * 2^52
+  __m256d e = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(ei, _mm256_castpd_si256(magic))),
+                            _mm256_set1_pd(6755399441055744.0 + 1023.0));
+  const __m256d gt =
+      _mm256_cmp_pd(m, _mm256_set1_pd(1.4142135623730950488016887242097), _CMP_GT_OQ);
+  m = _mm256_blendv_pd(m, _mm256_mul_pd(m, _mm256_set1_pd(0.5)), gt);
+  e = _mm256_add_pd(e, _mm256_and_pd(gt, _mm256_set1_pd(1.0)));
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d z = _mm256_div_pd(_mm256_sub_pd(m, one), _mm256_add_pd(m, one));
+  const __m256d z2 = _mm256_mul_pd(z, z);
+  __m256d p = _mm256_set1_pd(1.0 / 15.0);
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0 / 13.0));
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0 / 11.0));
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0 / 9.0));
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0 / 7.0));
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0 / 5.0));
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0 / 3.0));
+  p = _mm256_fmadd_pd(p, z2, _mm256_set1_pd(1.0));
+  return _mm256_fmadd_pd(_mm256_mul_pd(z, p), _mm256_set1_pd(2.8853900817779268147), e);
+}
+
+// pqToLinear on four lanes; same branches as the scalar function (<=0 -> 0, >1 -> 1, num <= 0 -> 0).
+inline __m256d pqToLinearPd(__m256d n) {
+  const __m256d zero = _mm256_setzero_pd();
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d valid = _mm256_cmp_pd(n, zero, _CMP_GT_OQ);
+  const __m256d nc = _mm256_blendv_pd(one, _mm256_min_pd(n, one), valid);
+  const __m256d p = exp2Pd(_mm256_mul_pd(log2Pd(nc), _mm256_set1_pd(1.0 / pq::m2)));
+  const __m256d num = _mm256_sub_pd(p, _mm256_set1_pd(pq::c1));
+  const __m256d den =
+      _mm256_sub_pd(_mm256_set1_pd(pq::c2), _mm256_mul_pd(_mm256_set1_pd(pq::c3), p));
+  const __m256d numPos = _mm256_cmp_pd(num, zero, _CMP_GT_OQ);
+  const __m256d ratio = _mm256_blendv_pd(one, _mm256_div_pd(num, den), numPos);
+  __m256d out = exp2Pd(_mm256_mul_pd(log2Pd(ratio), _mm256_set1_pd(1.0 / pq::m1)));
+  out = _mm256_blendv_pd(zero, out, numPos);
+  return _mm256_blendv_pd(zero, out, valid);
+}
+
+// inverseHlgOetf in float (the scalar function is float arithmetic): exp() comes from the double
+// exp2 rounded to float; the branches match the scalar order.
+inline __m256 hlgToLinear8(__m256 x) {
+  const __m256 zero = _mm256_setzero_ps();
+  const __m256 valid = _mm256_cmp_ps(x, zero, _CMP_GT_OQ);
+  const __m256 xs = _mm256_and_ps(x, valid);
+  const __m256 e = _mm256_div_ps(_mm256_sub_ps(xs, _mm256_set1_ps(hlg::c)), _mm256_set1_ps(hlg::a));
+  const __m256d ln2e = _mm256_set1_pd(1.442695040888963407359924681001892137);
+  const __m128 exlo = _mm256_cvtpd_ps(
+      exp2Pd(_mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(e)), ln2e)));
+  const __m128 exhi = _mm256_cvtpd_ps(
+      exp2Pd(_mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(e, 1)), ln2e)));
+  const __m256 ex = _mm256_insertf128_ps(_mm256_castps128_ps256(exlo), exhi, 1);
+  const __m256 high = _mm256_div_ps(_mm256_add_ps(ex, _mm256_set1_ps(hlg::b)), _mm256_set1_ps(12.0f));
+  const __m256 low = _mm256_div_ps(_mm256_mul_ps(xs, xs), _mm256_set1_ps(3.0f));
+  const __m256 isLow = _mm256_cmp_ps(xs, _mm256_set1_ps(0.5f), _CMP_LE_OQ);
+  return _mm256_and_ps(_mm256_blendv_ps(high, low, isLow), valid);
+}
+
+// Eight code values -> eight linear-light values, matching toLinear() bit for bit on float output.
+inline __m256 toLinear8(__m256 code, int transfer) {
+  if (transfer == kTransferPQ) {
+    const __m256d lo = pqToLinearPd(_mm256_cvtps_pd(_mm256_castps256_ps128(code)));
+    const __m256d hi = pqToLinearPd(_mm256_cvtps_pd(_mm256_extractf128_ps(code, 1)));
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(lo)),
+                                _mm256_cvtpd_ps(hi), 1);
+  }
+  if (transfer == kTransferHLG) return hlgToLinear8(code);
+  return code;
+}
+
+}  // namespace simd
+#endif  // AVX2
 
 }  // namespace fg

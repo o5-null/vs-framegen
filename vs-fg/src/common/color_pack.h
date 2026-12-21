@@ -63,6 +63,30 @@ inline void packRgba4(const float* r, const float* g, const float* b, uint16_t* 
 #endif
 }
 
+#if defined(_M_AVX2) || defined(__AVX2__)
+// Eight planar float pixels -> eight RGBA16F pixels (A = 1). Truncate selects the half rounding:
+// false = round to nearest even (the D3D12 channel's floatToHalfFast), true = truncation toward
+// zero (the Vulkan channel's software vkmfg::floatToHalf). Both agree with their scalar
+// counterpart bit for bit on finite in-range values.
+template <bool Truncate>
+inline void packRgba16f8(__m256 r, __m256 g, __m256 b, uint16_t* dst) {
+  // VCVTPS2PH takes a 3-bit immediate: bits [1:0] select the rounding, bit 2 selects MXCSR control.
+  constexpr int rnd = Truncate ? _MM_FROUND_TO_ZERO : _MM_FROUND_TO_NEAREST_INT;
+  const __m128i alpha = _mm_set1_epi16(0x3C00);  // 1.0 in half
+  const __m128i hr = _mm256_cvtps_ph(r, rnd);
+  const __m128i hg = _mm256_cvtps_ph(g, rnd);
+  const __m128i hb = _mm256_cvtps_ph(b, rnd);
+  const __m128i rgLo = _mm_unpacklo_epi16(hr, hg);
+  const __m128i rgHi = _mm_unpackhi_epi16(hr, hg);
+  const __m128i baLo = _mm_unpacklo_epi16(hb, alpha);
+  const __m128i baHi = _mm_unpackhi_epi16(hb, alpha);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_unpacklo_epi32(rgLo, baLo));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 8), _mm_unpackhi_epi32(rgLo, baLo));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), _mm_unpacklo_epi32(rgHi, baHi));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 24), _mm_unpackhi_epi32(rgHi, baHi));
+}
+#endif
+
 // wider. Replicate the high bits (255 -> 1023/4095/65535) so a forced-8-bit transfer does not also
 // darken the image by leaving the low bits at zero.
 inline uint16_t expand8To(uint32_t v, int bits) {

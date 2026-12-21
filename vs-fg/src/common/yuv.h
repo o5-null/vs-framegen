@@ -478,6 +478,155 @@ inline void yuvRowToRgb8Bit420Avx2(const PlaneView& src, int width, int height, 
     b[x] = bv;
   }
 }
+
+// 4:2:0 8/10-bit HDR row (PQ/HLG): same arithmetic and operation order as the scalar loop below
+// (horizontal chroma blend with separate mul/add, then the vertical blend, then the matrix), so
+// the only difference is the curve, which is evaluated in double precision through
+// fg::simd::toLinear8. Prologue/tail pixels use the scalar per-pixel formula.
+inline void yuvRowToRgbHdr420Avx2(const PlaneView& src, const ColorFormat& format, int width,
+                                  int height, int y, const YuvQuant& quant,
+                                  const YuvCoefficients& co, float* r, float* g, float* b) {
+  const int bytes = format.bytesPerSample();
+  const float shiftX = (format.chromaLocation == 1 || format.chromaLocation == 3) ? 1.0f : 0.0f;
+  const float shiftY = (format.chromaLocation == 2 || format.chromaLocation == 3) ? 1.0f : 0.0f;
+  const int cw = (width + 1) / 2;
+  const int ch = (height + 1) / 2;
+  const float yv = float(y);
+  const float cy = (yv - shiftY) / 2.0f;
+  const int cy0 = int(std::floor(cy));
+  const float fy = cy - float(cy0);
+  const int cya = std::clamp(cy0, 0, ch - 1);
+  const int cyb = std::clamp(cy0 + 1, 0, ch - 1);
+  const float crK = 2.0f * (1.0f - co.kr);
+  const float cbK = 2.0f * (1.0f - co.kb);
+  const bool centerX = shiftX != 0.0f;
+  const uint8_t* yRow = src.data[0] + std::ptrdiff_t(y) * src.stride[0];
+  const uint8_t* uTop = src.data[1] + std::ptrdiff_t(cya) * src.stride[1];
+  const uint8_t* uBot = src.data[1] + std::ptrdiff_t(cyb) * src.stride[1];
+  const uint8_t* vTop = src.data[2] + std::ptrdiff_t(cya) * src.stride[2];
+  const uint8_t* vBot = src.data[2] + std::ptrdiff_t(cyb) * src.stride[2];
+
+  const auto readSample = [&](const uint8_t* row, int k) -> float {
+    if (bytes == 1) return float(row[k]);
+    uint16_t v = 0;
+    std::memcpy(&v, row + std::ptrdiff_t(k) * 2, sizeof(v));
+    return float(v);
+  };
+  // Reference per-pixel formula (same expression order as the scalar loop) for prologue/tail.
+  auto scalarPixel = [&](int x) {
+    const float cx = (float(x) - shiftX) / 2.0f;
+    const int cx0 = int(std::floor(cx));
+    const float fx = cx - float(cx0);
+    const int cxa = std::clamp(cx0, 0, cw - 1);
+    const int cxb = std::clamp(cx0 + 1, 0, cw - 1);
+    const auto bil = [&](const uint8_t* top, const uint8_t* bot) {
+      const float t = readSample(top, cxa) * (1.0f - fx) + readSample(top, cxb) * fx;
+      const float bt = readSample(bot, cxa) * (1.0f - fx) + readSample(bot, cxb) * fx;
+      return t * (1.0f - fy) + bt * fy;
+    };
+    const float Y = quant.luma(readSample(yRow, x));
+    const float U = quant.chroma(bil(uTop, uBot));
+    const float V = quant.chroma(bil(vTop, vBot));
+    const float bv = Y + cbK * U;
+    const float rv = Y + crK * V;
+    const float gv = (Y - co.kr * rv - co.kb * bv) / co.kg;
+    r[x] = toLinear(format.transfer, rv);
+    g[x] = toLinear(format.transfer, gv);
+    b[x] = toLinear(format.transfer, bv);
+  };
+  // Four consecutive chroma samples converted to float.
+  const auto load4 = [&](const uint8_t* row, int k) -> __m128 {
+    if (bytes == 1) {
+      int32_t v = 0;
+      std::memcpy(&v, row + k, 4);
+      return _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(v)));
+    }
+    const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + std::ptrdiff_t(k) * 2));
+    return _mm_cvtepi32_ps(_mm_cvtepu16_epi32(v));
+  };
+  const auto join = [](__m128 lo, __m128 hi) {
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+  };
+  // The two horizontal chroma neighbours per pixel. Left-sited: even pixel takes a[i], odd pixel
+  // the midpoint with b[i] = a[i+1]. Centre-sited: even pixel averages a[i-1] and b[i] = a[i],
+  // odd pixel takes a[i].
+  struct Chroma8 {
+    __m256 a;
+    __m256 b;
+  };
+  const auto chroma8 = [&](const uint8_t* row, int k0) -> Chroma8 {
+    Chroma8 c;
+    if (centerX) {
+      const __m128 A = load4(row, k0 - 1);
+      const __m128 B = load4(row, k0 + 1);
+      c.a = join(_mm_shuffle_ps(A, A, _MM_SHUFFLE(2, 1, 1, 0)),
+                 _mm_shuffle_ps(B, B, _MM_SHUFFLE(2, 1, 1, 0)));
+      c.b = join(_mm_shuffle_ps(A, A, _MM_SHUFFLE(2, 2, 1, 1)),
+                 _mm_shuffle_ps(B, B, _MM_SHUFFLE(2, 2, 1, 1)));
+      return c;
+    }
+    const __m128 A = load4(row, k0);
+    const __m128 B = load4(row, k0 + 1);
+    c.a = join(_mm_shuffle_ps(A, A, _MM_SHUFFLE(1, 1, 0, 0)),
+               _mm_shuffle_ps(A, A, _MM_SHUFFLE(3, 3, 2, 2)));
+    c.b = join(_mm_shuffle_ps(A, A, _MM_SHUFFLE(2, 2, 1, 1)),
+               _mm_shuffle_ps(B, B, _MM_SHUFFLE(3, 3, 2, 2)));
+    return c;
+  };
+  const __m256 fx = _mm256_setr_ps(centerX ? 0.5f : 0.0f, centerX ? 0.0f : 0.5f,
+                                   centerX ? 0.5f : 0.0f, centerX ? 0.0f : 0.5f,
+                                   centerX ? 0.5f : 0.0f, centerX ? 0.0f : 0.5f,
+                                   centerX ? 0.5f : 0.0f, centerX ? 0.0f : 0.5f);
+  const __m256 wx0 = _mm256_sub_ps(_mm256_set1_ps(1.0f), fx);
+  const __m256 wy0 = _mm256_set1_ps(1.0f - fy);
+  const __m256 wy1 = _mm256_set1_ps(fy);
+  const __m256 vLumaOff = _mm256_set1_ps(quant.lumaOffset);
+  const __m256 vLumaScale = _mm256_set1_ps(quant.lumaScale);
+  const __m256 vChromaOff = _mm256_set1_ps(quant.chromaOffset);
+  const __m256 vChromaScale = _mm256_set1_ps(quant.chromaScale);
+  const __m256 vCbK = _mm256_set1_ps(cbK);
+  const __m256 vCrK = _mm256_set1_ps(crK);
+  const __m256 vKr = _mm256_set1_ps(co.kr);
+  const __m256 vKb = _mm256_set1_ps(co.kb);
+  const __m256 vKg = _mm256_set1_ps(co.kg);
+  auto hblend = [&](const Chroma8& c) {
+    return _mm256_add_ps(_mm256_mul_ps(c.a, wx0), _mm256_mul_ps(c.b, fx));
+  };
+  int x = 0;
+  if (centerX && width >= 8) {
+    // Pixel 0 reads the chroma sample left of index 0, which has no vector-safe neighbour.
+    const int head = (std::min)(8, width);
+    for (; x < head; ++x) scalarPixel(x);
+  }
+  for (; x + 8 <= width && (x / 2) + 5 <= cw; x += 8) {
+    const int k0 = x / 2;
+    const __m256 uT = hblend(chroma8(uTop, k0));
+    const __m256 uB = hblend(chroma8(uBot, k0));
+    const __m256 vT = hblend(chroma8(vTop, k0));
+    const __m256 vB = hblend(chroma8(vBot, k0));
+    const __m256 U = _mm256_add_ps(_mm256_mul_ps(uT, wy0), _mm256_mul_ps(uB, wy1));
+    const __m256 V = _mm256_add_ps(_mm256_mul_ps(vT, wy0), _mm256_mul_ps(vB, wy1));
+    __m256 Yf;
+    if (bytes == 1) {
+      Yf = _mm256_cvtepi32_ps(
+          _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(yRow + x))));
+    } else {
+      Yf = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(yRow + std::ptrdiff_t(x) * 2))));
+    }
+    const __m256 Y = _mm256_mul_ps(_mm256_sub_ps(Yf, vLumaOff), vLumaScale);
+    const __m256 Uq = _mm256_mul_ps(_mm256_sub_ps(U, vChromaOff), vChromaScale);
+    const __m256 Vq = _mm256_mul_ps(_mm256_sub_ps(V, vChromaOff), vChromaScale);
+    const __m256 bv = _mm256_add_ps(Y, _mm256_mul_ps(vCbK, Uq));
+    const __m256 rv = _mm256_add_ps(Y, _mm256_mul_ps(vCrK, Vq));
+    const __m256 gv = _mm256_div_ps(
+        _mm256_sub_ps(_mm256_sub_ps(Y, _mm256_mul_ps(vKr, rv)), _mm256_mul_ps(vKb, bv)), vKg);
+    _mm256_storeu_ps(r + x, fg::simd::toLinear8(rv, format.transfer));
+    _mm256_storeu_ps(g + x, fg::simd::toLinear8(gv, format.transfer));
+    _mm256_storeu_ps(b + x, fg::simd::toLinear8(bv, format.transfer));
+  }
+  for (; x < width; ++x) scalarPixel(x);
+}
 #endif
 
 inline void yuvRowToRgb(const PlaneView& src, const ColorFormat& format, int width, int height,
@@ -501,6 +650,14 @@ inline void yuvRowToRgb(const PlaneView& src, const ColorFormat& format, int wid
   if (bytes == 1 && subW == 2 && subH == 2 && !transferIsHdr(format.transfer) && shiftX == 0.0f &&
       width >= 8) {
     yuvRowToRgb8Bit420Avx2(src, width, height, y, quant, co, cya, cyb, fy, r, g, b);
+    return;
+  }
+  if ((bytes == 1 || bytes == 2) && subW == 2 && subH == 2 && transferIsHdr(format.transfer) &&
+      width >= 8) {
+    // PQ/HLG 4:2:0 rows: the curve is the bottleneck here, so the whole blend + matrix + curve is
+    // vectorised. The kernel covers every chroma location, so this works for left and centre
+    // sited chroma alike.
+    yuvRowToRgbHdr420Avx2(src, format, width, height, y, quant, co, r, g, b);
     return;
   }
 #endif

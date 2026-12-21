@@ -98,6 +98,15 @@ runtime 报告 Ampere 的 `DLSSG.MultiFrameCountMax` 只有 1（仅 2×），原
   （PQ/HLG 的 65536 项 half→curve 表，位精确保），Vulkan 通道（`ngx_vk_runner.h::unpackColor`）
   与 D3D12 通道（`ngx_color_io.cpp::ReadbackColorImpl`）共用；YUV 4:2:0 用 AVX2 8px/步 + 2×2
   色度块平均，HDR 走查表不再逐样本 `fromLinear`。
+- host upload 优化（HDR 曲线向量化）：`common/transfer.h` 新增 `fg::simd::toLinear8`（PQ 用双精度
+  4 路 log2/exp2 多项式，HLG 用双精度 exp2 后按标量 float 语义混合；对 1258 万样本与标量
+  `toLinear` 比对，PQ 3 处、HLG 127 处差 1–2 ulp，均在 half 转换下不可见）；`common/yuv.h` 新增
+  `yuvRowToRgbHdr420Avx2`（4:2:0 8/10-bit PQ/HLG 行：色度双线性 + 矩阵 + 曲线，按标量运算顺序，
+  支持 left/center 色度位置，AVX2 8px/步）；`common/color_pack.h` 新增 `packRgba16f8<Truncate>`
+  （8px 打包，`Truncate=true` 对应 Vulkan 通道软件 `vkmfg::floatToHalf` 截断，`false` 对应 D3D12
+  `floatToHalfFast` RNE）。接入点：`yuvRowToRgb` 的 HDR 4:2:0 快路径（两通道共用）、
+  `ngx_vk_runner.h::packColor` 的 RGBS HDR decode 路径、`ngx_color_io.cpp::UploadColorImpl` 的
+  RGBS HDR 分支。
 
 ## Vulkan NGX 通道（默认；`VDLSSG_CHANNEL=d3d12` 可退回 D3D12）
 
@@ -242,6 +251,15 @@ Vulkan 通道的 `NVSDK_NGX_VULKAN_*` 同样存在两处 provider 门：
     输出与优化前逐位一致（maxdiff 0）；4K RGBS `rb_ms` 9.7–10.1 ms 未变；
   - 奇数尺寸 1918×1078 YUV420P8 对 D3D12 通道 maxdiff 1（nz 27/46056，预存在通道差）；1080p
     vk vs d3d12、sm86 vs vk 全部 maxdiff 0。
+- host upload 优化验证（`yuv_test.py`，`provider=mfg`，与优化前 DLL 对比）：
+  - 4K HDR（`hdr10.mkv`，3840×2160 YUV420P10 PQ，`multi=2`，Vulkan 通道）：稳态 `eval_ms` 由
+    87–89 降到 23–24 ms，`wall_ms` 由 91–93 降到 28–29 ms（`eval_ms` 含 `packColor(cur)` 与 GPU
+    等待），输出逐位一致（maxdiff 0）；
+  - 与优化前逐位一致（maxdiff 0）：1080p YUV420P8 `multi=6`、YUV420P10 `multi=2`、RGBS `multi=2`；
+    4K `hdr10.mkv` YUV420P10/RGBS `multi=2`；合成 PQ/HLG × `_ChromaLocation` 0/1/2/3（1080p
+    YUV420P10 `multi=2`，`SetFrameProp` 改 `_Transfer`/`_ChromaLocation`）；D3D12 通道
+    （`VDLSSG_CHANNEL=d3d12`）合成 PQ/HLG × YUV420P10/RGBS；
+  - 全部目标（`build.bat` 无参数）编译通过。
 
 ## 限制
 
