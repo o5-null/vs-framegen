@@ -363,7 +363,8 @@ struct LsfgSession::Impl : fg::HostSession {
   uint32_t hostIteration = 0;
   uint32_t hostMfCount = 0;
 
-  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override {
+  bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override {
+    (void)slot;
     const double u0 = nowMs();
     // uploadCur() goes to source layer iteration%2, uploadPrev() to layer (iteration+1)%2.
     packFrame(*req.cur, *req.format, width, height, pipeline.uploadCur());

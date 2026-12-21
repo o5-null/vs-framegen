@@ -1231,7 +1231,8 @@ struct VfgSession::Impl : fg::HostSession {
   // done[slot]. A pair is prepared once (drain + reserve + bindPair); each in-between is submitted
   // on `stream` with its copy queued on `copyStream`, and hostWait waits for that slot's copy event.
 
-  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override {
+  bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override {
+    (void)slot;
     const double t0 = timing ? nowMs() : 0.0;
     if (!ensureLane(error))
       return false;

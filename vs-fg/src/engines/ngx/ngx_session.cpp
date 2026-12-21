@@ -516,10 +516,8 @@ bool NgxSession::Impl::initVulkan(const Config& config, std::string& error) {
 
 void NgxSession::Impl::shutdown() {
   // Drop any prefetched pass before the feature and the GPU go away. The scheduler's reset
-  // already waits the ring slot and calls hostDrain() (Gpu::drain). The Vulkan channel's
-  // speculative submission is waited the same way before its feature is released.
-  if (gpu) scheduler.reset(*this);
-  if (vkRunner) vkRunner->invalidate();
+  // already waits the ring slot and calls hostDrain() (Gpu::drain / NgxVkRunner::drain).
+  if (gpu || vkRunner) scheduler.reset(*this);
   nextHint.valid = false;
 #if defined(FG_PLUGIN_VDLSSG)
   if (srSession) {
@@ -571,7 +569,7 @@ namespace {
 // reset pass itself, then the current frame and its motion field, and finally pass 2's first
 // in-between is left to hostSubmit. See the legacy block preserved in git history of this file for
 // the original inline sequence (commit 6e46614).
-bool NgxSession::Impl::hostPreparePair(const fg::HostRequest& req, std::string& error) {
+bool NgxSession::Impl::hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) {
   const bool nextPair = lastPairValid && req.pairIndex == lastPairIndex + 1;
   const bool samePair = pairSeeded && req.pairIndex == seededPairIndex;
   hookNextPair = nextPair;
@@ -583,6 +581,18 @@ bool NgxSession::Impl::hostPreparePair(const fg::HostRequest& req, std::string& 
   resetSlot = -1;
   resetPassPending = false;
   resetEvalMs = resetTotalMs = resetCopyMs = 0.0;
+
+  // mfg provider's Vulkan channel: the runner does the CPU<->GPU staging, reset pass and the
+  // per-slot bookkeeping; the scheduler's slot is where its first in-between will be recorded.
+  if (vkRunner) {
+    if (!vkRunner->preparePair(*provider, featureHandle, *req.prev, *req.cur, hookPrevMv, hookCurMv,
+                               *req.format, mvWidth, mvHeight, camera, affinePrev, affineCur, slot,
+                               req.streamId, req.pairIndex, error)) {
+      return false;
+    }
+    if (!samePair) pairSeeded = false;
+    return true;
+  }
 
 #if defined(FG_PLUGIN_VDLSSG)
   const bool upscaling = srSession != nullptr;
@@ -695,6 +705,14 @@ bool NgxSession::Impl::hostPreparePair(const fg::HostRequest& req, std::string& 
 }
 
 bool NgxSession::Impl::hostSubmit(uint32_t mfIndex, int slot, std::string& error) {
+  if (vkRunner) {
+    if (!vkRunner->submitPass(*provider, featureHandle, hookMfCount, mfIndex, slot, camera,
+                              affineCur, error)) {
+      return false;
+    }
+    lastHostSubmitSlot = slot;
+    return true;
+  }
   // Collect the reset pass timings from its slot's timestamp readback before recording on a slot
   // can overwrite them: with a two-slot ring the prefetched in-between always reuses the reset
   // slot, and beginSlot() resets that slot's query readback. hostWait already waited the output
@@ -724,6 +742,13 @@ bool NgxSession::Impl::hostSubmit(uint32_t mfIndex, int slot, std::string& error
 }
 
 bool NgxSession::Impl::hostWait(int slot, std::string& error) {
+  if (vkRunner) {
+    bool suppressed = false;
+    if (!vkRunner->waitSlot(slot, suppressed, error)) return false;
+    slotSuppressed = suppressed;
+    slotWaited = true;
+    return true;
+  }
   if (!gpu->waitSlot(uint32_t(slot), error)) return false;
   gpu->readColorProbe();
   const bool suppressed = gpu->readDisable(error, uint32_t(slot));
@@ -735,6 +760,26 @@ bool NgxSession::Impl::hostWait(int slot, std::string& error) {
 
 bool NgxSession::Impl::hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
                                   std::string& error) {
+  if (vkRunner) {
+    // The Vulkan runner has no GPU timestamp queries: report zero device timings so the scheduler
+    // falls back to its own wall-clock measurements.
+    result.gpuMs = 0.0;
+    result.copyMs = 0.0;
+    result.suppressed = slotWaited && slotSuppressed && req.mfCount <= 1;
+    result.srMs = hookSrMs;
+    result.srGpuMs = hookSrGpuMs;
+    lastPairIndex = req.pairIndex;
+    lastPairValid = true;
+    seededPairIndex = req.pairIndex;
+    pairSeeded = true;
+    if (!result.suppressed) vkRunner->unpackSlot(*req.sink, *req.format, slot);
+    hookSrMs = 0.0;
+    hookSrGpuMs = 0.0;
+    slotWaited = false;
+    slotSuppressed = false;
+    result.valid = true;
+    return true;
+  }
   const GpuTimings& wt = slotPass[slot];
   double spent = resetEvalMs + wt.evaluateMs;
   double gpuSpent = resetTotalMs + wt.totalMs;
@@ -769,6 +814,7 @@ bool NgxSession::Impl::hostUnpack(const fg::HostRequest& req, int slot, Generate
 
 void NgxSession::Impl::hostDrain() {
   if (gpu) gpu->drain();
+  if (vkRunner) vkRunner->drain();
   resetPassPending = false;
   resetEvalMs = resetTotalMs = resetCopyMs = 0.0;
   resetSlot = -1;
@@ -783,6 +829,34 @@ void NgxSession::Impl::hostDrain() {
   lastPairValid = false;
   seededPairIndex = -1;
   pairSeeded = false;
+}
+
+// Look-ahead for the Vulkan channel: the filter sets nextHint when it fetched the source frame of
+// pairIndex + 1 as well; the scheduler consumes this pass as pairIndex + 1's first in-between.
+bool NgxSession::Impl::hostCanPrefetchNextPair(const fg::HostRequest& req) const {
+  if (!vkRunner) return false;
+  // VDLSSG_VK_NOSPEC=1 disables look-ahead, for A/B verification of the pipelined path.
+  if (std::getenv("VDLSSG_VK_NOSPEC") != nullptr) return false;
+  if (!nextHint.valid || nextHint.streamId != req.streamId ||
+      nextHint.pairIndex != req.pairIndex + 1) {
+    return false;
+  }
+  // Camera mode 2/3 needs the look-ahead frame's own motion field to fit its affine.
+  if (camera >= 2 && !nextHint.hasMv) return false;
+  return true;
+}
+
+bool NgxSession::Impl::hostPrefetchNextPair(const fg::HostRequest& req, int slot,
+                                            std::string& error) {
+  if (!vkRunner) {
+    error = "vdlssg: no engine session for look-ahead prefetch";
+    return false;
+  }
+  const float* nextAffine = camera >= 2 ? hintAffineCur : affineCur;
+  return vkRunner->prefetchNextPair(
+      *provider, featureHandle, nextHint.cur, nextHint.hasMv ? &nextHint.mv : nullptr, *req.format,
+      mvWidth, mvHeight, camera, affineCur, nextAffine, req.mfCount, req.streamId,
+      req.pairIndex + 1, slot, error);
 }
 
 bool NgxSession::Impl::upscalingActive() const {
@@ -988,9 +1062,8 @@ void NgxSession::resetHistory() {
   std::lock_guard<std::mutex> guard(g_lock);
   Impl& s = *impl_;
   // Wait out / drop whatever the scheduler still holds, then forget the pair caches. The Vulkan
-  // channel's speculative submission and texture-pair record go with them.
-  if (s.gpu) s.scheduler.reset(s);
-  if (s.vkRunner) s.vkRunner->invalidate();
+  // channel's prefetched submission and texture-pair record go with them (hostDrain -> drain).
+  if (s.gpu || s.vkRunner) s.scheduler.reset(s);
   s.nextHint.valid = false;
   s.lastPairIndex = -1;
   s.lastPairValid = false;

@@ -325,7 +325,8 @@ struct FlyHighSession::Impl : fg::HostSession {
   std::vector<uint8_t> rgbaCur;
   std::vector<uint8_t> rgbaOut[fg::kHostSlots];
 
-  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override {
+  bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override {
+    (void)slot;
     const double u0 = nowMs();
     packFrame(*req.prev, *req.format, width, height, rgbaPrev.data());
     packFrame(*req.cur, *req.format, width, height, rgbaCur.data());

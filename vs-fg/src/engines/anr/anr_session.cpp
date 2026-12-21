@@ -756,7 +756,7 @@ struct AnrSession::Impl : fg::HostSession {
                     std::string& error);
 
   // HostSession hooks (the caller holds g_lock).
-  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override;
+  bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override;
   bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override;
   bool hostWait(int slot, std::string& error) override;
   bool hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
@@ -1205,7 +1205,8 @@ bool AnrSession::Impl::preparePairFrame(const fg::HostRequest& req, std::string&
   return true;
 }
 
-bool AnrSession::Impl::hostPreparePair(const fg::HostRequest& req, std::string& error) {
+bool AnrSession::Impl::hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) {
+  (void)slot;
   if (!initialized) {
     error = "vanr: the session is not initialised";
     return false;

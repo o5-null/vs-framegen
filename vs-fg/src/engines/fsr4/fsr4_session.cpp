@@ -89,7 +89,7 @@ struct Fsr4Session::Impl : fg::HostSession {
   void applyCamera(const fg::PlaneView* motion);
 
   // fg::HostSession
-  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override;
+  bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override;
   bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override;
   bool hostWait(int slot, std::string& error) override;
   bool hostUnpack(const fg::HostRequest& req, int slot, fg::GenerateResult& result,
@@ -289,7 +289,8 @@ bool Fsr4Session::Impl::feedAsync(const fg::PlaneView& color, const fg::ColorFor
 // last frame; hostSubmit submits the second frame and records its signal; hostWait waits for the
 // bridge; hostUnpack reads the output texture back into req.sink.
 
-bool Fsr4Session::Impl::hostPreparePair(const fg::HostRequest& req, std::string& error) {
+bool Fsr4Session::Impl::hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) {
+  (void)slot;
   if (!req.prev || !req.cur || !req.format || !req.sink || !hookFormat) {
     error = "vfsr4: the host request is incomplete";
     return false;

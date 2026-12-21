@@ -8,6 +8,9 @@
 //   - the requested in-between pass is submitted without waiting;
 //   - when more in-betweens of the same pair follow, the next one is submitted before the
 //     current one is waited and unpacked, so GPU evaluation overlaps host readback/unpack;
+//   - after the last in-between of a pair, an engine with look-ahead data may submit the first
+//     in-between of the *next* pair the same way (hostPrefetchNextPair), so the GPU also
+//     overlaps the host's unpack with the next pair's evaluation;
 //   - a pass submitted by an earlier call is consumed directly when it matches the request.
 // Engines implement HostSession (usually on their session Impl) and own a HostScheduler. The
 // caller holds the engine lock; hook methods assume it.
@@ -40,8 +43,10 @@ struct HostRequest {
 class HostSession {
  public:
   virtual ~HostSession() = default;
-  // Pack/upload the source pair and submit any pre-pass without waiting for the GPU.
-  virtual bool hostPreparePair(const HostRequest& req, std::string& error) = 0;
+  // Pack/upload the source pair and submit any pre-pass without waiting for the GPU. `slot` is
+  // the ring slot the scheduler's next hostSubmit will use (the first in-between of the pair):
+  // engines that stage the current frame per slot pack it for that slot.
+  virtual bool hostPreparePair(const HostRequest& req, int slot, std::string& error) = 0;
   // Record and submit the in-between mfIndex into slot without waiting.
   virtual bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) = 0;
   // Wait for slot's GPU work and make its readback buffer visible to the host.
@@ -51,6 +56,23 @@ class HostSession {
                           std::string& error) = 0;
   // Wait for and discard every in-flight submission (error recovery, stream change, teardown).
   virtual void hostDrain() = 0;
+
+  // Optional look-ahead: may the scheduler submit the first in-between of pairIndex + 1 right
+  // after the last in-between of the current pair (before that frame is waited and unpacked)?
+  // Engines without look-ahead data leave this false and get same-pair prefetching only.
+  virtual bool hostCanPrefetchNextPair(const HostRequest& req) const {
+    (void)req;
+    return false;
+  }
+  // Prepare pair pairIndex + 1 (its previous frame is this pair's current frame, which the engine
+  // still holds) and submit its first in-between into slot without waiting. The scheduler then
+  // treats pairIndex + 1 as prepared and consumes the pass when that request arrives.
+  virtual bool hostPrefetchNextPair(const HostRequest& req, int slot, std::string& error) {
+    (void)req;
+    (void)slot;
+    (void)error;
+    return false;
+  }
 };
 
 class HostScheduler {

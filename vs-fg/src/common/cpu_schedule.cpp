@@ -45,7 +45,8 @@ bool HostScheduler::run(HostSession& engine, const HostRequest& req, GenerateRes
   double prepareMs = 0.0;
   if (!samePair) {
     const Clock::time_point p0 = Clock::now();
-    if (!engine.hostPreparePair(req, error)) {
+    // nextSlot_ is the slot the first in-between of this pair will be submitted to.
+    if (!engine.hostPreparePair(req, nextSlot_, error)) {
       pairValid_ = false;
       engine.hostDrain();
       return false;
@@ -86,6 +87,29 @@ bool HostScheduler::run(HostSession& engine, const HostRequest& req, GenerateRes
     prefetched_.mfCount = req.mfCount;
     prefetched_.mfIndex = req.mfIndex + 1;
     prefetched_.format = *req.format;
+  } else if (req.mfIndex == req.mfCount && engine.hostCanPrefetchNextPair(req)) {
+    // Look-ahead: submit the first in-between of the next pair on the other slot, so the GPU
+    // evaluates it while the host waits and unpacks this frame. The prefetch also prepares the
+    // next pair (its reset pass runs there), so pairIndex + 1 counts as prepared from here on.
+    const int prefSlot = nextSlot_;
+    nextSlot_ = (nextSlot_ + 1) % kHostSlots;
+    if (!engine.hostPrefetchNextPair(req, prefSlot, error)) {
+      pairValid_ = false;
+      engine.hostDrain();
+      return false;
+    }
+    prefetched_.valid = true;
+    prefetched_.slot = prefSlot;
+    prefetched_.streamId = req.streamId;
+    prefetched_.pairIndex = req.pairIndex + 1;
+    prefetched_.mfCount = req.mfCount;
+    prefetched_.mfIndex = 1;
+    prefetched_.format = *req.format;
+    pairValid_ = true;
+    streamId_ = req.streamId;
+    pairIndex_ = req.pairIndex + 1;
+    mfCount_ = req.mfCount;
+    format_ = *req.format;
   }
 
   const Clock::time_point wait0 = Clock::now();

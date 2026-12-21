@@ -216,12 +216,16 @@ struct NgxSession::Impl : fg::HostSession {
   bool slotSuppressed = false;
   bool slotWaited = false;
   // hostPreparePair/hostSubmit/hostWait/hostUnpack/hostDrain: fg::HostSession hooks (CPU path).
-  bool hostPreparePair(const fg::HostRequest& req, std::string& error) override;
+  // The Vulkan channel serves the same hooks from NgxVkRunner (the runner is its per-slot engine).
+  bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override;
   bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override;
   bool hostWait(int slot, std::string& error) override;
   bool hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
                   std::string& error) override;
   void hostDrain() override;
+  // Look-ahead for the Vulkan channel: the filter's hint names pairIndex + 1 (when it was fetched).
+  bool hostCanPrefetchNextPair(const fg::HostRequest& req) const override;
+  bool hostPrefetchNextPair(const fg::HostRequest& req, int slot, std::string& error) override;
   // residentRun(..., async=true) does not report the pass's suppression flag (it is not waited yet);
   // waitResident uses this bound to decide whether the flag applies (only the 2x path obeys it).
   uint32_t residentMultiBound = 1;

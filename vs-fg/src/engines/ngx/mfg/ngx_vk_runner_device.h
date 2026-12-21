@@ -201,17 +201,19 @@ inline bool NgxVkRunner::init(const LUID& adapterLuid, uint32_t width, uint32_t 
   VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cai.commandPool = pool_;
   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cai.commandBufferCount = 1;
-  if (api_.allocateCommandBuffers(device_, &cai, &cmd_) != VK_SUCCESS) {
+  cai.commandBufferCount = kSlots;
+  if (api_.allocateCommandBuffers(device_, &cai, cmd_) != VK_SUCCESS) {
     error = "vdlssg: vulkan channel: vkAllocateCommandBuffers failed";
     destroy();
     return false;
   }
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  if (api_.createFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
-    error = "vdlssg: vulkan channel: vkCreateFence failed";
-    destroy();
-    return false;
+  for (int i = 0; i < kSlots; ++i) {
+    if (api_.createFence(device_, &fci, nullptr, &fence_[i]) != VK_SUCCESS) {
+      error = "vdlssg: vulkan channel: vkCreateFence failed";
+      destroy();
+      return false;
+    }
   }
   const bool ok = createDeviceResources(error);
   if (!ok) {
@@ -247,9 +249,9 @@ inline bool NgxVkRunner::createDeviceResources(std::string& error) {
   // HOST_CACHED the driver may place them in uncached/BAR memory, where the
   // per-frame pack/unpack takes tens of milliseconds instead of a few.
   const VkMemoryPropertyFlags cachedHost = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  // Two result buffers (kBufs): one holds the result being unpacked on the host while the GPU
-  // may still be filling the other from a speculative submission.
-  for (int i = 0; i < kBufs; ++i) {
+  // One command buffer, fence, result buffer and staging buffer per slot (kSlots): the host
+  // unpacks one slot's result while the GPU still evaluates the other slot's submission.
+  for (int i = 0; i < kSlots; ++i) {
     if (!createBufferResource(disableRead_[i], 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps, error)) return false;
     if (!createBufferResource(colorUp_[i], VkDeviceSize(width_) * height_ * 8,
                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps, error, cachedHost)) return false;
@@ -286,19 +288,22 @@ inline bool NgxVkRunner::createDeviceResources(std::string& error) {
   }
   if (depthPtr) api_.unmapMemory(device_, depthUp.mem);
   if (zeroPtr) api_.unmapMemory(device_, motionZero.mem);
-  if (ok) ok = beginCommand(error);
+  if (ok) ok = beginCommand(0, error);
   if (ok) {
-    transitionToGeneral(color_.image);
-    transitionToGeneral(out_.image);
-    transitionToGeneral(depth_.image);
-    transitionToGeneral(motion_.image);
-    memoryBarrier(VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    copyBufferToImage(depthUp.buf, depth_.image, width_, height_);
-    copyBufferToImage(motionZero.buf, motion_.image, motionWidth_, motionHeight_);
-    memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    api_.cmdFillBuffer(cmd_, disable_.buf, 0, 4, 0u);
-    memoryBarrier(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    ok = submitAndWait(error);
+    VkCommandBuffer cmd = cmd_[0];
+    transitionToGeneral(cmd, color_.image);
+    transitionToGeneral(cmd, out_.image);
+    transitionToGeneral(cmd, depth_.image);
+    transitionToGeneral(cmd, motion_.image);
+    memoryBarrier(cmd, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    copyBufferToImage(cmd, depthUp.buf, depth_.image, width_, height_);
+    copyBufferToImage(cmd, motionZero.buf, motion_.image, motionWidth_, motionHeight_);
+    memoryBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    api_.cmdFillBuffer(cmd, disable_.buf, 0, 4, 0u);
+    memoryBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT,
+                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    ok = submitSlot(0, error) && waitSlotFence(0, error);
   }
   destroyBufferResource(depthUp);
   destroyBufferResource(motionZero);
@@ -416,23 +421,28 @@ inline void NgxVkRunner::destroyBufferResource(BufferRes& res) {
 inline void NgxVkRunner::destroy() {
   if (device_ && api_.deviceWaitIdle) api_.deviceWaitIdle(device_);
   destroyBufferResource(disable_);
-  for (int i = 0; i < kBufs; ++i) {
+  for (int i = 0; i < kSlots; ++i) {
     destroyBufferResource(disableRead_[i]);
     destroyBufferResource(colorUp_[i]);
     destroyBufferResource(motionUp_[i]);
     destroyBufferResource(readBuf_[i]);
     colorUpPtr_[i] = motionUpPtr_[i] = readPtr_[i] = disableReadPtr_[i] = nullptr;
+    inFlight_[i] = false;
   }
-  pending_ = Pending{};
-  inFlight_ = false;
+  curSlot_ = -1;
+  curHasMv_ = false;
   texValid_ = false;
+  texStreamId_ = 0;
+  texPairIndex_ = -1;
   destroyImageResource(color_);
   destroyImageResource(out_);
   destroyImageResource(depth_);
   destroyImageResource(motion_);
-  if (fence_ && device_ && api_.destroyFence) api_.destroyFence(device_, fence_, nullptr);
-  fence_ = VK_NULL_HANDLE;
-  cmd_ = VK_NULL_HANDLE;
+  for (int i = 0; i < kSlots; ++i) {
+    if (fence_[i] && device_ && api_.destroyFence) api_.destroyFence(device_, fence_[i], nullptr);
+    fence_[i] = VK_NULL_HANDLE;
+    cmd_[i] = VK_NULL_HANDLE;
+  }
   if (pool_ && device_ && api_.destroyCommandPool) api_.destroyCommandPool(device_, pool_, nullptr);
   pool_ = VK_NULL_HANDLE;
   queue_ = VK_NULL_HANDLE;

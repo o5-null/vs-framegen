@@ -97,39 +97,18 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   }
 
   // mfg provider's Vulkan channel: CPU planes only (RGBS or planar YUV; the runner converts YUV to
-  // and from float RGB on the host). The runner owns which pair the textures hold (a discarded
-  // speculative submission can have moved them) and pipelines the next request; the filter's
-  // look-ahead hint is used only when it names the pair after this one.
-  if (s.vkRunner) {
-    const PlaneView* hintCur = nullptr;
-    const PlaneView* hintMv = nullptr;
-    const float* hintAffine = nullptr;
-    if (s.nextHint.valid && s.nextHint.streamId == streamId &&
-        s.nextHint.pairIndex == pairIndex + 1) {
-      hintCur = &s.nextHint.cur;
-      hintMv = s.nextHint.hasMv ? &s.nextHint.mv : nullptr;
-      if (s.camera >= 2 && hintMv) {
-        for (int i = 0; i < 6; ++i) s.hintAffineCur[i] = 0.0f;
-        fitGlobalAffineLocal(*hintMv, s.mvWidth, s.mvHeight, s.hintAffineCur);
-        hintAffine = s.hintAffineCur;
-      }
-    }
-    const bool ok = s.vkRunner->generate(
-        *s.provider, s.featureHandle, prev, cur, prevMv, curMv, format, s.mvWidth, s.mvHeight,
-        s.camera, s.affinePrev, s.affineCur, multiFrameCount, multiFrameIndex, streamId,
-        pairIndex, hintCur, hintMv, hintAffine, out, result, s.frameId, error);
-    s.nextHint.valid = false;
-    if (!ok) return false;
-    s.lastPairIndex = pairIndex;
-    s.lastPairValid = true;
-    s.seededPairIndex = pairIndex;
-    s.pairSeeded = true;
-    return true;
+  // and from float RGB on the host). It serves the same shared scheduler hooks as the D3D12 path
+  // (hostPreparePair/hostSubmit/hostWait/hostUnpack in ngx_session.cpp dispatch to the runner).
+  // Look-ahead hint: fit the next frame's camera affine when camera mode 2/3 is on.
+  if (s.vkRunner && s.camera >= 2 && s.nextHint.valid && s.nextHint.streamId == streamId &&
+      s.nextHint.pairIndex == pairIndex + 1 && s.nextHint.hasMv) {
+    for (int i = 0; i < 6; ++i) s.hintAffineCur[i] = 0.0f;
+    fitGlobalAffineLocal(s.nextHint.mv, s.mvWidth, s.mvHeight, s.hintAffineCur);
   }
 
   // The packed layout is fixed, but the matrix/range can change with the source frame's properties.
   // Refresh the shader constants before either pass so pass 2 uses this frame's encoding.
-  if (s.gpu->yuv420Enabled()) s.gpu->setYuvColor(format);
+  if (s.gpu && s.gpu->yuv420Enabled()) s.gpu->setYuvColor(format);
 
   // Run the CPU path through the shared host scheduler (common/cpu_schedule.h): hostPreparePair
   // (ngx_session.cpp) uploads the pair and submits the reset pass, hostSubmit records the
@@ -147,6 +126,8 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   req.format = &format;
   req.sink = &out;
   const bool ok = s.scheduler.run(s, req, result, error);
+  // The look-ahead hint belongs to this call: cleared whether or not the pass was consumed.
+  s.nextHint.valid = false;
   s.hookPrevMv = nullptr;
   s.hookCurMv = nullptr;
   return ok;
