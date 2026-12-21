@@ -570,7 +570,16 @@ namespace {
 // in-between is left to hostSubmit. See the legacy block preserved in git history of this file for
 // the original inline sequence (commit 6e46614).
 bool NgxSession::Impl::hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) {
-  const bool nextPair = lastPairValid && req.pairIndex == lastPairIndex + 1;
+  bool nextPair = lastPairValid && req.pairIndex == lastPairIndex + 1;
+  // A look-ahead pass recorded for this very pair but then retired (mfCount/format mismatch) has
+  // already overwritten the colour texture with this pair's current frame, so the "next pair"
+  // reuse (the texture still holds this pair's previous frame) is no longer valid: upload the
+  // previous frame again and re-run the reset pass on it.
+  if (lookaheadSeeded) {
+    if (req.pairIndex == lookaheadPairIndex) nextPair = false;
+    lookaheadSeeded = false;
+    lookaheadPairIndex = -1;
+  }
   const bool samePair = pairSeeded && req.pairIndex == seededPairIndex;
   hookNextPair = nextPair;
   hookSamePair = samePair;
@@ -713,19 +722,10 @@ bool NgxSession::Impl::hostSubmit(uint32_t mfIndex, int slot, std::string& error
     lastHostSubmitSlot = slot;
     return true;
   }
-  // Collect the reset pass timings from its slot's timestamp readback before recording on a slot
-  // can overwrite them: with a two-slot ring the prefetched in-between always reuses the reset
-  // slot, and beginSlot() resets that slot's query readback. hostWait already waited the output
-  // pass that was submitted after the reset pass on the same queue, so the reset pass has
-  // completed and its timestamps only need to be read out (resolveSlot updates timings()).
-  if (resetPassPending) {
-    gpu->resolveSlot(uint32_t(resetSlot));
-    const GpuTimings& rt = gpu->slotTimings(uint32_t(resetSlot));
-    resetEvalMs += rt.evaluateMs;
-    resetTotalMs += rt.totalMs;
-    resetCopyMs += rt.copyMs;
-    resetPassPending = false;
-  }
+  // With a two-slot ring the prefetched in-between always reuses the reset slot; read the reset
+  // pass's timings out before its slot is recorded again (collectResetTimings waits that slot's
+  // fence, which beginSlot() would wait for anyway).
+  if (!collectResetTimings(slot, error)) return false;
   const bool firstOfPair = !hookSamePair && !pairSeeded;
   const bool copyColor = firstOfPair && !upscalingActive();
   const bool copyMotion = firstOfPair && hookCurMv != nullptr;
@@ -734,9 +734,7 @@ bool NgxSession::Impl::hostSubmit(uint32_t mfIndex, int slot, std::string& error
                slot, async)) {
     return false;
   }
-  // Remember this pass's GPU durations: the reset-timing read above can leave Gpu::timings()
-  // holding the reset pass instead of this one (hostUnpack reports from here).
-  slotPass[slot] = async ? gpu->slotTimings(uint32_t(slot)) : gpu->timings();
+  // The pass's GPU durations are captured by hostWait once the slot's fence is waited (slotPass).
   lastHostSubmitSlot = slot;
   return true;
 }
@@ -750,11 +748,38 @@ bool NgxSession::Impl::hostWait(int slot, std::string& error) {
     return true;
   }
   if (!gpu->waitSlot(uint32_t(slot), error)) return false;
+  // A reset pass submitted earlier on the same queue has completed by now (FIFO): read its
+  // timestamps out before its slot is reused by the prefetch that follows.
+  if (resetPassPending) {
+    gpu->resolveSlot(uint32_t(resetSlot));
+    const GpuTimings& rt = gpu->slotTimings(uint32_t(resetSlot));
+    resetEvalMs += rt.evaluateMs;
+    resetTotalMs += rt.totalMs;
+    resetCopyMs += rt.copyMs;
+    resetPassPending = false;
+  }
   gpu->readColorProbe();
   const bool suppressed = gpu->readDisable(error, uint32_t(slot));
   if (!error.empty()) return false;
+  // Remember this pass's GPU durations for hostUnpack (the reset-timing read above may leave
+  // Gpu::timings() holding the reset pass instead of the waited one).
+  slotPass[slot] = gpu->slotTimings(uint32_t(slot));
   slotSuppressed = suppressed;
   slotWaited = true;
+  return true;
+}
+
+// The reset pass is submitted asynchronously on `resetSlot`; its slot's timestamp readback is
+// overwritten when that slot is recorded again (beginSlot resets its marks). Collect its timings
+// when the slot about to be recorded is that slot: beginSlot would wait that pass's fence anyway.
+bool NgxSession::Impl::collectResetTimings(int nextSlot, std::string& error) {
+  if (!resetPassPending || nextSlot != resetSlot) return true;
+  if (!gpu->waitSlot(uint32_t(resetSlot), error)) return false;
+  const GpuTimings& rt = gpu->slotTimings(uint32_t(resetSlot));
+  resetEvalMs += rt.evaluateMs;
+  resetTotalMs += rt.totalMs;
+  resetCopyMs += rt.copyMs;
+  resetPassPending = false;
   return true;
 }
 
@@ -829,34 +854,78 @@ void NgxSession::Impl::hostDrain() {
   lastPairValid = false;
   seededPairIndex = -1;
   pairSeeded = false;
+  lookaheadSeeded = false;
+  lookaheadPairIndex = -1;
 }
 
-// Look-ahead for the Vulkan channel: the filter sets nextHint when it fetched the source frame of
+// Look-ahead for both channels: the filter sets nextHint when it fetched the source frame of
 // pairIndex + 1 as well; the scheduler consumes this pass as pairIndex + 1's first in-between.
 bool NgxSession::Impl::hostCanPrefetchNextPair(const fg::HostRequest& req) const {
-  if (!vkRunner) return false;
-  // VDLSSG_VK_NOSPEC=1 disables look-ahead, for A/B verification of the pipelined path.
-  if (std::getenv("VDLSSG_VK_NOSPEC") != nullptr) return false;
+  if (!vkRunner && !gpu) return false;
+  // VDLSSG_VK_NOSPEC (or VDLSSG_LOOKAHEAD=0) disables look-ahead, for A/B verification of the
+  // pipelined path on either channel.
+  if (const char* v = std::getenv("VDLSSG_LOOKAHEAD"); (v != nullptr && v[0] == '0' && v[1] == '\0') ||
+                                                        std::getenv("VDLSSG_VK_NOSPEC") != nullptr) {
+    return false;
+  }
   if (!nextHint.valid || nextHint.streamId != req.streamId ||
       nextHint.pairIndex != req.pairIndex + 1) {
     return false;
   }
   // Camera mode 2/3 needs the look-ahead frame's own motion field to fit its affine.
   if (camera >= 2 && !nextHint.hasMv) return false;
+  if (vkRunner) return true;
+  // D3D12 ring: the look-ahead command list records the next pair's reset pass and its first
+  // in-between on one slot, which needs the asynchronous ring (super resolution, sr_order 0, and
+  // VDLSSG_ASYNC=0 keep the synchronous shape).
+  if (!asyncRing()) return false;
+  if (!nextHint.cur.data[0]) return false;
+  // A stream that carries motion fields must hand in the look-ahead frame's field too; otherwise
+  // the motion texture would keep this pair's field and the next pair would interpolate with the
+  // wrong vectors.
+  if (nextHint.hasMv != (hookCurMv != nullptr)) return false;
   return true;
 }
 
 bool NgxSession::Impl::hostPrefetchNextPair(const fg::HostRequest& req, int slot,
                                             std::string& error) {
-  if (!vkRunner) {
+  const float* nextAffine = camera >= 2 ? hintAffineCur : affineCur;
+  if (vkRunner) {
+    return vkRunner->prefetchNextPair(
+        *provider, featureHandle, nextHint.cur, nextHint.hasMv ? &nextHint.mv : nullptr,
+        *req.format, mvWidth, mvHeight, camera, affineCur, nextAffine, req.mfCount, req.streamId,
+        req.pairIndex + 1, slot, error);
+  }
+  if (!gpu) {
     error = "vdlssg: no engine session for look-ahead prefetch";
     return false;
   }
-  const float* nextAffine = camera >= 2 ? hintAffineCur : affineCur;
-  return vkRunner->prefetchNextPair(
-      *provider, featureHandle, nextHint.cur, nextHint.hasMv ? &nextHint.mv : nullptr, *req.format,
-      mvWidth, mvHeight, camera, affineCur, nextAffine, req.mfCount, req.streamId,
-      req.pairIndex + 1, slot, error);
+  // The reset pass of this pair may be sitting on `slot`: its timings have to be read out before
+  // the look-ahead command list reuses the slot's query readback.
+  if (!collectResetTimings(slot, error)) return false;
+  // Stage the next pair's current frame and motion field the same way hostPreparePair stages its
+  // own pair. Its previous frame is this pair's current frame, which the colour texture holds.
+  const auto tUpload = std::chrono::steady_clock::now();
+  if (!uploadColor(*gpu, nextHint.cur, width, height, *req.format, error, nullptr, srcWidth,
+                   srcHeight)) {
+    return false;
+  }
+  if (nextHint.hasMv && !uploadMotion(*gpu, nextHint.mv, error, nullptr, mvWidth, mvHeight)) {
+    return false;
+  }
+  hookUploadMs += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - tUpload)
+                      .count();
+  // Reset pass of the next pair (on this pair's current frame) + its first in-between in one
+  // command list on the prefetch slot.
+  if (!runLookaheadPair(req.mfCount, affineCur, nextAffine, nextHint.hasMv, slot, error)) {
+    return false;
+  }
+  hookMfCount = req.mfCount;
+  hookSamePair = false;
+  lookaheadSeeded = true;
+  lookaheadPairIndex = req.pairIndex + 1;
+  return true;
 }
 
 bool NgxSession::Impl::upscalingActive() const {
@@ -874,13 +943,10 @@ bool NgxSession::Impl::asyncRing() const {
   return asyncEnv;
 }
 
-bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
-                               uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
-                               std::string& error, bool captureTexture, int slot, bool async) {
-  const uint32_t ringSlot = slot < 0 ? 0u : uint32_t(slot);
-  if (slot < 0) async = false;
+bool NgxSession::Impl::recordPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
+                                  uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
+                                  std::string& error, bool captureTexture) {
   const auto tRec = std::chrono::steady_clock::now();
-  if (!gpu->beginSlot(ringSlot, error)) return false;
   gpu->recordDisableReset();
   // recordPreEvaluate no longer refreshes the colour texture by itself (the super resolution pass
   // writes that texture directly), so a pass whose picture came in through uploadColor has to put it
@@ -949,6 +1015,44 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
   passRecMs = msBetween(tRec, tEval);
   passEvalMs = msBetween(tEval, tEvalEnd);
   passPostMs = msBetween(tEvalEnd, tSync);
+  if (NVSDK_NGX_FAILED(r)) {
+    error = describe("EvaluateDlssg", r);
+    return false;
+  }
+  return true;
+}
+
+// Look-ahead for the D3D12 ring: the next pair's reset pass and its first in-between share one
+// command list on `slot` (the scheduler's prefetched slot), so no reset fence is waited in between.
+// Both passes write the slot's timestamp queries; the pair pass's marks land last and are what the
+// slot reports.
+bool NgxSession::Impl::runLookaheadPair(uint32_t mfCount, const float* affineForReset,
+                                        const float* affineForPair, bool copyMotion, int slot,
+                                        std::string& error) {
+  const uint32_t ringSlot = uint32_t(slot);
+  if (!gpu->beginSlot(ringSlot, error)) return false;
+  // Reset pass: re-initialises the temporal history on this pair's previous frame (the colour and
+  // motion textures already hold it from the previous pair) without touching the staged upload.
+  if (!recordPass(true, false, false, false, 1, 1, affineForReset, error, false)) return false;
+  // First in-between: copies the staged next frame (and motion field) into the textures, then
+  // evaluates mfIndex 1.
+  if (!recordPass(false, true, true, copyMotion, mfCount, 1, affineForPair, error, false)) {
+    return false;
+  }
+  return gpu->submit(error);
+}
+
+bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
+                               uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
+                               std::string& error, bool captureTexture, int slot, bool async) {
+  const uint32_t ringSlot = slot < 0 ? 0u : uint32_t(slot);
+  if (slot < 0) async = false;
+  if (!gpu->beginSlot(ringSlot, error)) return false;
+  if (!recordPass(reset, captureOutput, copyColor, copyMotion, mfCount, mfIndex, cameraAffine,
+                  error, captureTexture)) {
+    return false;
+  }
+  const auto tSync = std::chrono::steady_clock::now();
   if (!gpu->submit(error)) return false;
   if (!async) {
     if (!gpu->waitSlot(ringSlot, error)) return false;
@@ -963,10 +1067,6 @@ bool NgxSession::Impl::runPass(bool reset, bool captureOutput, bool copyColor, b
     passSyncMs = 0.0;
     passGpuEvalMs = 0.0;
     passGpuTotalMs = 0.0;
-  }
-  if (NVSDK_NGX_FAILED(r)) {
-    error = describe("EvaluateDlssg", r);
-    return false;
   }
   return true;
 }
@@ -1076,7 +1176,7 @@ void NgxSession::setNextPairHint(uint64_t streamId, int64_t pairIndex, const fg:
                                  const fg::PlaneView* mv) {
   std::lock_guard<std::mutex> guard(g_lock);
   Impl& s = *impl_;
-  if (!s.vkRunner || !cur) {
+  if ((!s.vkRunner && !s.gpu) || !cur) {
     s.nextHint.valid = false;
     return;
   }

@@ -223,6 +223,8 @@ struct NgxSession::Impl : fg::HostSession {
   bool hostUnpack(const fg::HostRequest& req, int slot, GenerateResult& result,
                   std::string& error) override;
   void hostDrain() override;
+  // Reads the async reset pass's GPU timings out before its slot (nextSlot) is recorded again.
+  bool collectResetTimings(int nextSlot, std::string& error);
   // Look-ahead for the Vulkan channel: the filter's hint names pairIndex + 1 (when it was fetched).
   bool hostCanPrefetchNextPair(const fg::HostRequest& req) const override;
   bool hostPrefetchNextPair(const fg::HostRequest& req, int slot, std::string& error) override;
@@ -240,11 +242,26 @@ struct NgxSession::Impl : fg::HostSession {
   // Engine pass duration (gpuMs/copyMs) per ring slot of the last pass recorded there. The slot's
   // timestamp readback can be overwritten by hostSubmit's reset-timing wait of the same slot.
   GpuTimings slotPass[Gpu::kRingSlots];
+  // D3D12 look-ahead: pair seeded by hostPrefetchNextPair (its reset pass and first in-between were
+  // recorded together). If the scheduler retires that pass instead of consuming it, preparing the
+  // same pair again needs a full reset and upload.
+  bool lookaheadSeeded = false;
+  int64_t lookaheadPairIndex = -1;
 
 
   bool init(const Config& config, std::string& error);
   bool initVulkan(const Config& config, std::string& error);
   void shutdown();
+  // Records one evaluation pass into the command list gpu->beginSlot() just opened (no begin,
+  // submit or wait here), so runPass and the look-ahead pair can share it.
+  bool recordPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,
+                  uint32_t mfCount, uint32_t mfIndex, const float* cameraAffine,
+                  std::string& error, bool captureTexture);
+  // D3D12 look-ahead: records the next pair's reset pass and its first in-between into one command
+  // list on `slot` and submits it. The next pair's previous frame is this pair's current frame
+  // (already the engine's backbuffer); its current frame was uploaded into staging by the caller.
+  bool runLookaheadPair(uint32_t mfCount, const float* affineForReset, const float* affineForPair,
+                        bool copyMotion, int slot, std::string& error);
   // slot < 0 keeps the synchronous shape (slot 0, submit + wait). async = true submits and returns
   // without waiting; the caller waits with Gpu::waitSlot(slot).
   bool runPass(bool reset, bool captureOutput, bool copyColor, bool copyMotion,

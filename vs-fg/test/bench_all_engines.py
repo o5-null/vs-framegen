@@ -45,7 +45,13 @@ core.std.LoadPlugin(path=os.path.join(pkg, "bin", fn + ".dll"))
 src = core.ffms2.Source(src_path)
 src = core.resize.Bicubic(src, format=vs.RGBS, matrix_in_s="709")
 src = core.std.Trim(src, a, b)
-clip = getattr(core, fn).FrameGen(src, multi=multi, proxy_dir=proxy, log=0)
+kw = {}
+provider = os.environ.get("BENCH_PROVIDER", "")
+if provider:
+    kw["provider"] = provider
+if proxy:
+    kw["proxy_dir"] = proxy
+clip = getattr(core, fn).FrameGen(src, multi=multi, log=0, **kw)
 
 for i in range(min(multi * 2, 8)):
     clip.get_frame(i)
@@ -59,10 +65,10 @@ print("RESULT " + json.dumps({"n": n, "total_s": dt, "wall_ms": dt * 1000.0 / n}
 '''
 
 
-def run_one(name, multi, best):
-    fn, _, pkgdir, proxy_override = ENGINES[name]
-    proxy = proxy_override or os.path.join(PKG, "bin", pkgdir)
-    env = dict(os.environ, VDLSSG_PKG=PKG)
+def run_one(name, multi, best, provider="", proxy_override=""):
+    fn, _, pkgdir, default_proxy = ENGINES[name]
+    proxy = proxy_override or default_proxy or os.path.join(PKG, "bin", pkgdir)
+    env = dict(os.environ, VDLSSG_PKG=PKG, BENCH_PROVIDER=provider)
     cmd = [sys.executable, "-c", CHILD, fn, str(multi), proxy]
     picks = []
     for _ in range(max(1, best)):
@@ -88,6 +94,8 @@ def main():
     ap.add_argument("--multi", default="")
     ap.add_argument("--max-multi", type=int, default=4)
     ap.add_argument("--best", type=int, default=1, help="每个 (引擎,multi) 重复跑几次取最快")
+    ap.add_argument("--provider", default="", help="透传给 FrameGen 的 provider（如 mfg）")
+    ap.add_argument("--proxy", default="", help="覆盖 proxy_dir（provider=mfg 时指向含 nvngx_dlssg.dll 的目录）")
     ap.add_argument("--json", default="")
     a = ap.parse_args()
     names = [x for x in a.engine.split(",") if x]
@@ -99,7 +107,7 @@ def main():
             continue
         multis = explicit or [m for m in (2, 3, 4, 5, 6, 7, 8) if m <= a.max_multi]
         for m in multis:
-            r = run_one(name, m, a.best)
+            r = run_one(name, m, a.best, a.provider, a.proxy)
             rows.append(r)
             if r["ok"]:
                 print("%-9s multi=%d  n=%3d  %6.2f s  %6.2f ms/output" %

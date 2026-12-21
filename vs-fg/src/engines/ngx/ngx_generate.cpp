@@ -75,6 +75,8 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
     s.pairSeeded = false;
     s.lastPairIndex = -1;
     s.seededPairIndex = -1;
+    s.lookaheadSeeded = false;
+    s.lookaheadPairIndex = -1;
   }
   // Request fields the HostSession hooks read (HostRequest carries no motion fields, and the
   // request pointer is only valid for the duration of scheduler.run()).
@@ -100,8 +102,9 @@ bool NgxSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
   // and from float RGB on the host). It serves the same shared scheduler hooks as the D3D12 path
   // (hostPreparePair/hostSubmit/hostWait/hostUnpack in ngx_session.cpp dispatch to the runner).
   // Look-ahead hint: fit the next frame's camera affine when camera mode 2/3 is on.
-  if (s.vkRunner && s.camera >= 2 && s.nextHint.valid && s.nextHint.streamId == streamId &&
-      s.nextHint.pairIndex == pairIndex + 1 && s.nextHint.hasMv) {
+  if ((s.vkRunner || s.gpu) && s.camera >= 2 && s.nextHint.valid &&
+      s.nextHint.streamId == streamId && s.nextHint.pairIndex == pairIndex + 1 &&
+      s.nextHint.hasMv) {
     for (int i = 0; i < 6; ++i) s.hintAffineCur[i] = 0.0f;
     fitGlobalAffineLocal(s.nextHint.mv, s.mvWidth, s.mvHeight, s.hintAffineCur);
   }
@@ -165,6 +168,8 @@ bool NgxSession::generateTextures(void* prev, void* cur, uint64_t streamId, int6
     s.pairSeeded = false;
     s.lastPairIndex = -1;
     s.seededPairIndex = -1;
+    s.lookaheadSeeded = false;
+    s.lookaheadPairIndex = -1;
   }
   // Two things constrain this path once super resolution is on: the bridge writes the host's
   // textures straight into the engine's colour texture, so the clip and the engine must agree on a
