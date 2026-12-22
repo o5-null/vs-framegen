@@ -2,7 +2,7 @@
 .\测试数据 是用来测试实际生成速度和质量的
 .\参考插件 不应该进行更改，只是用于参考
 .\bench 是八引擎帧生成基准（脚本 + 结果快照），原始数据在 .\测试数据\engines
-源码以 .\vs-fg\src 为准（五个引擎、六个发布 DLL，ANR 有 D3D12/Vulkan 两个后端；build.bat 一次编七个，多出的 sront.dll 只做 SR 对照）；.\archive 与 .\ref 只读
+源码以 .\vs-fg\src 为准（七个引擎、八个发布 DLL，ANR 有 D3D12/Vulkan 两个后端；build.bat 一次编九个，多出的 sront.dll 只做 SR 对照）；.\archive 与 .\ref 只读
 .\dev 是本地开发用播放器（一次性 mpv 副本，不进 git，见「开发用播放器」）
 构建产物、引擎包、SDK、第三方装包与媒体素材不进 git（见 .gitignore）；提交前跑 git status 确认没有大文件
 
@@ -18,7 +18,7 @@
 | --- | --- |
 | mpv 菜单、按键提示 | `mpv-playkit\manifests\config.yml` 的 `presets[].label`；`portable_config\menu.conf` / `input_uosc.conf` 的 `playkit-config:*` 标记区由 `build\config.py` 生成 |
 | 引擎名（日志、报错、面板） | `k7sfunc\src\k7sfunc\mod_framegen.py` 的 `FRAMEGEN_ENGINES[ns]["name"]`、`mod_vpy.py` 的 `_FRAMEGEN_TITLES`、`k7f_vpypar.lua` 的 `ENGINES` / `FRAMEGEN_CHOICES` |
-| 文档术语 | `k7sfunc-wiki\4_FrameGen.md` 的五引擎表 + 本节；参数表在 `docs\install.md` |
+| 文档术语 | `k7sfunc-wiki\4_FrameGen.md` 的七引擎表 + 本节；参数表在 `docs\install.md` |
 
 **规范术语**：
 
@@ -29,6 +29,8 @@
 | NVIDIA Video Frame Generation | `VFG` | `NvVFG`（脚本名 `MEMC_VFG_NV.vpy`、命名空间 `vvfg` 除外） |
 | AMD FidelityFX 帧生成 | `FSR4` | `FSR 4`、`FSR-4`（首次出现可写 `AMD FSR 4`，之后用 `FSR4`） |
 | Apex Neural Rendering | `ANR` | 单独用 `Apex` 指代引擎（首次出现可写 `ANR（Apex Neural Rendering）`） |
+| FlyHigh Engine（wgpu） | `FlyHigh` | `flyhigh` 当显示名（代码标识 `vflyhigh`、`MEMC_FLYHIGH.vpy`、`FLYHIGH` 不在此列） |
+| Lossless Scaling 帧生成 | `LSFG` | `Lossless`、`Lossless Scaling` 单独指代引擎（代码标识 `vlsfg`、`MEMC_LSFG.vpy`、`LSFG` 函数名不在此列） |
 | RIFE 补帧层（vsaji） | `RIFE-AJI` | `RIFE`、`AJI` 单独指代补帧层（算子/模型名可保留原名） |
 | vsaji 超分/时序层 | `AJI` | `Aji`、`AnimeJaNai` 当显示名（首次出现可写 `AJI（AnimeJaNai）`） |
 | MVTools 补帧 | `MVTools` | `MVtools`、`MVT`（菜单项 `MVTools_快速` 是预设名，整体保留） |
@@ -38,7 +40,7 @@
 
 - 预设标签固定为 `预设 <层> <引擎> <倍率>`：层用 `补帧` / `超分` / `时序` / `叠加`；
   固定倍率也写（`XeSS-FG 2×`、`FSR4 2×`），只有没有倍率概念的层才省略倍率段。
-- 渠道后缀只在外置引擎包时加：vs-framegen 五引擎写 `(DLC-vsFG)`，vsaji 叠加写 `(AJI)`，
+- 渠道后缀只在外置引擎包时加：vs-framegen 七引擎写 `(DLC-vsFG)`，vsaji 叠加写 `(AJI)`，
   随包内置的 MVTools 预设不写后缀。后缀是渠道，不是部署状态或引擎全名。
 - 叠加层没有单一引擎与倍率，固定写 `预设 叠加 补帧+超分+时序 (AJI)`。
 - 内置 MVTools 的档位保留既有写法 `预设 补帧 MVTools_快速`：`_` 后是档位，不写倍率与渠道。

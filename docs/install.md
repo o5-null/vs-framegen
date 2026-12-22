@@ -2,7 +2,9 @@
 
 本文件是**所有 release 共用的安装说明**，release 正文只写这一版改了什么。目录结构按
 vs-framegen 0.3.0 起写（六个 DLL、五个引擎包）；更早的 mpv-playkit 预览包只有四个引擎，
-换用新构建的包后才有 ANR。装法只有两种：
+换用新构建的包后才有 ANR。0.5.0 起源码另有 FlyHigh 与 LSFG 两个引擎（`vflyhigh.dll` /
+`vlsfg.dll` 与 `flyhigh` / `lsfg` 引擎包），插件 DLL 需本地构建、引擎包由用户自备，不随
+release 附件分发（见第 6 节）。装法只有两种：
 
 | 场景 | 用哪个 |
 |---|---|
@@ -107,12 +109,19 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg` 2-8（单 context），`vxessfg` 2-4，`vfsr4` 2 |
+| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg`/`vflyhigh`/`vlsfg` 2-8（VFG 单 context），`vxessfg` 2-4，`vfsr4` 2 |
 | `mv` | 无 | 外部运动矢量 clip（两平面，浮点），不给则由插件自己估 |
 | `scene_threshold` | 0.12 | 切镜检测阈值：两帧梯度方向直方图（HOG）距离，超过就不生成中间帧、整对 hold。与亮度无关，闪光/曝光跳变不会误判 |
 | `duplicate_threshold` | 0.005 | 重复帧检测：两帧块内亮度最大差低于它就复制前一帧、跳过引擎。luma 归一化到 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
-| `proxy_dir` | 见下 | 引擎包目录名，相对 DLL 所在目录（`vdlssg`→`dlss45`、`vxessfg`→`xessfg`、`vvfg`→`vfg`、`vfsr4`→`fsr4`、`vanr`/`vanrvk`→`anr`） |
+| `proxy_dir` | 见下 | 引擎包目录名，相对 DLL 所在目录（`vdlssg`→`dlss45`、`vxessfg`→`xessfg`、`vvfg`→`vfg`、`vfsr4`→`fsr4`、`vanr`/`vanrvk`→`anr`、`vflyhigh`→`flyhigh`、`vlsfg`→`lsfg`） |
 | `mode` | 1 | 仅 `vvfg`：模型档 `0` low / `1` medium / `2` high；`VFG_MODE` 环境变量可覆盖 |
+| `lanes` | 1 | 仅 `vvfg`：多 lane CPU 路径的 lane 数，钳到 `min(lanes, 7, multi-1)`；每条 lane 独立 CUDA context、显存每 lane 约 +0.6 GB；只在 CPU 路径生效，默认保持 1 |
+| `provider` | 无（`sm86`） | 仅 `vdlssg`：`sm86` 历史代理；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2-6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；环境变量 `VDLSSG_PROVIDER` |
+| `lsfg_model` | 3.1 | 仅 `vlsfg`：`3.1`（`lsfg-vk.dll` 的 SPIR-V，可走 GPU 驻留）/ `4.0`（`Lossless.dll` 经 `libvkd3d-shader` 转 SPIR-V 并缓存；首版仅 CPU 路径、仅 SDR sRGB，无 perf/fp16 变体） |
+| `lsfg_perf` / `lsfg_fp16` | 0 | 仅 `vlsfg`：性能模式 / fp16 加速（需 Vulkan 1.2 + `shaderFloat16`）；4.0 不支持 |
+| `lsfg_flow` | 1.0 | 仅 `vlsfg`：光流强度，钳到 `0.25..1.0` |
+| `lsfg_color_space` / `lsfg_transfer` | srgb | 仅 `vlsfg`：输入色彩空间（`srgb`/`hdr10`/`scrgb`/`dcip3`）与传输函数（`srgb`/`linear`/`pq`/`hlg`/`scrgbnl`/`dcip3`） |
+| `lsfg_dll` / `lsfg_lossless_dll` / `lsfg_vkd3d` / `lsfg_cache_dir` | 空 | 仅 `vlsfg`：`lsfg-vk.dll`（3.1）/ `Lossless.dll`（4.0）/ `libvkd3d-shader-1.dll`（4.0 缓存未命中时）/ 4.0 的 SPIR-V 缓存目录（默认 `%LOCALAPPDATA%\vs-framegen\lsfg4-cache`） |
 | `gpu` | 无 | 指定适配器；多卡机器建议不填，插件跟随代理 install 记录里的卡 |
 | `camera` | 0 | 0 自动 / 1–3 强制某种相机模型；一般不动 |
 | `log` | 0 | 1 时每帧在 stderr 打计时与槽位 |
@@ -161,9 +170,11 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | `core.vfsr4.FrameGen` | FSR4（AMD FidelityFX Frame Generation） | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库源码分发） |
 | `core.vanr.FrameGen` | ANR（Apex Neural Rendering，D3D12） | 2-6× | 引擎包 `anr\` 随 release 附件提供；上游无 LICENSE/NOTICE，再分发自行确认授权 |
 | `core.vanrvk.FrameGen` | ANR（Apex Neural Rendering，Vulkan） | 2-6× | 同上，两个后端共用一个 `anr\` 包 |
+| `core.vflyhigh.FrameGen` | FlyHigh（FlyHigh Engine，wgpu） | 2-8× | `vflyhigh.dll` 与 `flyhigh\` 引擎包不随 release 附件分发：DLL 本地构建，引擎包自备（模型权重 CC BY-NC 4.0 仅非商用）；纯 CPU 路径，无 GPU 驻留 |
+| `core.vlsfg.FrameGen` | LSFG（Lossless Scaling） | 2-8× | `vlsfg.dll` 与 `lsfg\` 引擎包不随 release 附件分发：DLL 本地构建，引擎包自备（Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`） |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
-五个引擎共六个 DLL（ANR 的 D3D12/Vulkan 两个后端），`build.bat` 一次编七个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
+0.5.0 起源码七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 两个后端；FlyHigh / LSFG 只本地构建，不进附件），`build.bat` 一次编九个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
 
 ## 7. 排错
 
