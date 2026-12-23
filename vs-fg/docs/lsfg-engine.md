@@ -2,8 +2,10 @@
 
 `vlsfg.dll` 是 vs-fg 里对应 Lossless Scaling 的 LSFG 帧生成引擎的插件（CPU 主线，输出普通
 VapourSynth 帧，不涉及 VS Vulkan API、无 GPU 驻留分支）。同一插件支持两套着色器：
-`lsfg_model=3.1`（默认，读官方 `lsfg-vk.dll` 的 SPIR-V）与 `lsfg_model=4.0`（从官方
-`Lossless.dll` 提取 32 个 DXBC 着色器，经 vkd3d 翻译后持久化缓存为 SPIR-V，管线移植自 MAKO）。
+`lsfg_model=3.1`（默认，读官方 `lsfg-vk.dll` 的 SPIR-V）与 `lsfg_model=4.0`（优先读
+`lsfg-vk.dll` 的 4.0 SPIR-V 资源 101..163，管线照 lsfg-vk 的 `pipelines/v4_0.cpp` 实现；
+仅当 `lsfg-vk.dll` 缺少 4.0 资源时回退到 MAKO 方案：从 `Lossless.dll` 提取 32 个 DXBC 着色器，
+经 vkd3d 翻译后持久化缓存为 SPIR-V）。
 
 ## 组成
 
@@ -11,9 +13,12 @@ VapourSynth 帧，不涉及 VS Vulkan API、无 GPU 驻留分支）。同一插�
 | --- | --- |
 | `src/lsfg_vk.h/.cpp` | 插件自建 Vulkan 计算设备（`VkDeviceCtx`）；PE 资源读取（`loadPeResource`，从 `lsfg-vk.dll` / `Lossless.dll` 的 RT_RCDATA 表提取 SPIR-V 或 DXBC） |
 | `src/lsfg_pipeline.h/.cpp` | LSFG 3.1：26 个 compute pipeline、全部中间图像/采样器/描述符与预通道、主通道 |
-| `src/lsfg4_shaders.h/.cpp` | LSFG 4.0：着色器获取——读 `Lossless.dll` 资源 401..432，SPIR-V 磁盘缓存（默认 `%LOCALAPPDATA%\vs-framegen\lsfg4-cache`），缓存缺失时才加载 `libvkd3d-shader-1.dll` 翻译 |
-| `src/lsfg4_pipeline.h/.cpp` | LSFG 4.0：32 个 compute pipeline 组成的图（金字塔、特征、UI 检测、双向运动/精化/混合、遮挡、404 合成），共享 24 binding 描述符布局 |
-| `src/lsfg_session.h/.cpp` | 会话复用（`LsfgSession::acquire/release`）、帧上传/回读（复用 `common/row_pack.h` 的 AVX2 打包/解包内核）、配对缓存与 `HostSession` 钩子（`common/cpu_schedule.h` 统一调度），接口与 FlyHigh/ANR 一致；`HostPipeline` 按 `lsfg_model` 转发到 3.1 或 4.0 管线 |
+| `src/lsfg4_vk_signature.h/.cpp` | LSFG 4.0 官方管线的图签名（照 lsfg-vk `pipelines/v4_0.cpp`）：图像/描述符/365 个 pass/阶段与 split 边界 |
+| `src/lsfg4_vk_shaders.h/.cpp` | LSFG 4.0 官方管线着色器：读 `lsfg-vk.dll` 资源 101..133（fp16 为 134..163）的 SPIR-V，按签名表 patch 描述符 binding 与 generate 变体；`mipmaps0` 不在 DLL 里，用内嵌的 `lsfg4_vk_mipmaps.inc`（由上游 `LSFG40_Mipmaps.hlsl` 翻译） |
+| `src/lsfg4_vk_pipeline.h/.cpp` | LSFG 4.0 官方管线：单份描述符集 + 两槽环（UBO/回读/命令缓冲/fence），预通道（split 之前全部阶段）每源帧对一次，主通道（generate 阶段）每中间帧一次；按 `calculateMaxIters` 做 SkipLeading/SkipTrailing |
+| `src/lsfg4_shaders.h/.cpp` | LSFG 4.0 MAKO 备用：读 `Lossless.dll` 资源 401..432，SPIR-V 磁盘缓存（默认 `%LOCALAPPDATA%\vs-framegen\lsfg4-cache`），缓存缺失时才加载 `libvkd3d-shader-1.dll` 翻译 |
+| `src/lsfg4_pipeline.h/.cpp` | LSFG 4.0 MAKO 备用：32 个 compute pipeline 组成的图（金字塔、特征、UI 检测、双向运动/精化/混合、遮挡、404 合成），共享 24 binding 描述符布局 |
+| `src/lsfg_session.h/.cpp` | 会话复用（`LsfgSession::acquire/release`）、帧上传/回读（复用 `common/row_pack.h` 的 AVX2 打包/解包内核）、配对缓存与 `HostSession` 钩子（`common/cpu_schedule.h` 统一调度），接口与 FlyHigh/ANR 一致；`HostPipeline` 按 `lsfg_model`/provider 转发到 3.1、4.0 官方或 4.0 MAKO 管线 |
 
 接入点：`profiles.h` 的 `FG_PLUGIN_VLSFG`（`vlsfg` / `lsfg_session.h` / `LsfgSession`）、
 `fg_types.h` 的 `Engine::Lsfg`（`"lsfg"`，`maxMulti=8`）、`fg_create.cpp` 的 `isProxyDir`（识别 `lsfg-vk.dll`）、
@@ -39,10 +44,10 @@ LSFG 专属参数（对应 lsfg-vk 全局/配置项；显式参数优先，其�
 | `lsfg_fp16=<0\|1>` | `VFG_LSFG_FP16` | 0 | 半精度：中间着色器用 +48 号的 shaderFloat16 变体；需要 Vulkan 1.2 + `shaderFloat16` 支持，否则报错（对应 `allow_fp16`） |
 | `lsfg_color_space=<srgb\|hdr10\|scrgb\|dcip3>` | `VFG_LSFG_COLOR_SPACE` | srgb | 写入 UBO `colorSpace`（0..3） |
 | `lsfg_transfer=<srgb\|linear\|pq\|hlg\|scrgbnl\|dcip3>` | `VFG_LSFG_TRANSFER` | srgb | 写入 UBO `transferFunction`（0..5） |
-| `lsfg_model=<3.1\|4.0>`（字符串） | `VFG_LSFG_MODEL` | 3.1 | 着色器/model 版本：3.1 用 `lsfg-vk.dll` 的 SPIR-V；4.0 用 `Lossless.dll` 的 DXBC（经 vkd3d 翻译） |
-| `lsfg_lossless_dll=<path>` | `VFG_LSFG_LOSSLESS_DLL` | `<lsfg_dll 所在目录>\Lossless.dll` | LSFG 4.0 着色器来源 DLL |
-| `lsfg_vkd3d=<path>` | `VFG_LSFG_VKD3D` | `<proxyDir>\libvkd3d-shader-1.dll`（存在则用），否则 `<vlsfg.dll 目录>\libvkd3d-shader-1.dll` | 仅 4.0 缓存未命中时用来把 DXBC 翻译成 SPIR-V 的 `libvkd3d-shader-1.dll`（vkd3d 2.2）；缓存命中后不需要它 |
-| `lsfg_cache_dir=<path>` | `VFG_LSFG_CACHE_DIR` | `%LOCALAPPDATA%\vs-framegen\lsfg4-cache` | LSFG 4.0 的 SPIR-V 磁盘缓存根目录；每份 `Lossless.dll`（按大小/修改时间/路径哈希）一个子目录，内含 32 个 `.spv` 与 `manifest.txt`，32 个齐全即整目录命中 |
+| `lsfg_model=<3.1\|4.0>`（字符串） | `VFG_LSFG_MODEL` | 3.1 | 着色器/model 版本：3.1 用 `lsfg-vk.dll` 的 SPIR-V；4.0 优先用 `lsfg-vk.dll` 的 4.0 SPIR-V（101..163），缺失时回退 MAKO（`Lossless.dll` 的 DXBC 经 vkd3d 翻译） |
+| `lsfg_lossless_dll=<path>` | `VFG_LSFG_LOSSLESS_DLL` | `<lsfg_dll 所在目录>\Lossless.dll` | 仅 4.0 MAKO 备用路径使用：DXBC 着色器来源 DLL |
+| `lsfg_vkd3d=<path>` | `VFG_LSFG_VKD3D` | `<proxyDir>\libvkd3d-shader-1.dll`（存在则用），否则 `<vlsfg.dll 目录>\libvkd3d-shader-1.dll` | 仅 4.0 MAKO 备用路径缓存未命中时用来把 DXBC 翻译成 SPIR-V 的 `libvkd3d-shader-1.dll`（vkd3d 2.2）；缓存命中后不需要它 |
+| `lsfg_cache_dir=<path>` | `VFG_LSFG_CACHE_DIR` | `%LOCALAPPDATA%\vs-framegen\lsfg4-cache` | 仅 4.0 MAKO 备用路径的 SPIR-V 磁盘缓存根目录；每份 `Lossless.dll`（按大小/修改时间/路径哈希）一个子目录，内含 32 个 `.spv` 与 `manifest.txt`，32 个齐全即整目录命中 |
 
 `lsfg_*` 只对 `vlsfg` 生效，传给其它引擎会得到明确报错。lsfg-vk 的呈现层参数
 （`pacing`、`override_present_mode`、`preserve_swapchain`）与 VS 插件无关，未暴露。
@@ -77,9 +82,47 @@ UBO：`timestamp=(index)/(count+1)`、`iteration`、`resolutionInvScale=1/flow`�
 performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `generate` 只有一份、不加偏移。
 各变体的 binding 布局与层数语义由 SPIR-V 反汇编核对过，层数随 `mul=perf?1:2` 变化。
 
-## LSFG 4.0
+## LSFG 4.0（官方 lsfg-vk 着色器，默认 provider）
 
-`lsfg_model=4.0` 时由 `lsfg4_shaders` + `lsfg4_pipeline` 提供另一套引擎，着色器来自官方 `Lossless.dll`：
+`lsfg_model=4.0` 时默认走官方 4.0 管线（`lsfg4_vk_signature` + `lsfg4_vk_shaders` +
+`lsfg4_vk_pipeline`），与 lsfg-vk 的 `pipelines/v4_0.cpp` / `pipeline.cpp` 一致：
+
+- 着色器：新版 `lsfg-vk.dll`（Steam Lossless Scaling 目录，2026-12-23 起）的 RT_RCDATA 资源
+  101..133 为 4.0 SPIR-V（101 mipmaps1、102 prepare、103 generate、104..109 alpha0..5、
+  110..114 beta0..4、115..121 gamma0..6.fwd/.bwd、122..127 delta0..5.fwd/.bwd、
+  128..133 epsilon0..5.fwd/.bwd；fp16 变体为 134..163，即 +30）。`mipmaps0` 不在 DLL 里，
+  使用内嵌 SPIR-V（由上游 `LSFG40_Mipmaps.hlsl` 翻译）。每个着色器的 SPIR-V 先按签名表的
+  `descriptorMap` patch 描述符 binding（set 0，>=4 依次重编号），generate 再按输出位深 patch
+  OpTypeImage 格式（0=RGBA8、1=R10G10A2、2=RGBA16F）并在需要时插入 StorageImageExtendedFormats。
+  设备要求 `shaderImageGatherExtended`（`VkDeviceCtx::init` 的 `requireImageGatherExtended`），
+  `lsfg_fp16=1` 时额外要求 Vulkan 1.2 `shaderFloat16`；不需要无格式存储写入。
+- 管线：预通道（每源帧对一次，split 之前全部阶段）跑 mipmaps0/1、alpha/beta、gamma/delta/
+  epsilon、prepare，共 364 个 pass；主通道（每中间帧一次）只有 generate。图像按签名创建
+  （ExternalInput 2 层 RGBA8、ExternalOutput 1 层 RGBA8、mipmaps 为 7/3 张独立单层图、
+  RG1616/R16 等中间格式，全部清零转 GENERAL）。单一 descriptor set 绑定所有图像
+  （b0 UBO、1..3 采样器、4+ 签名描述符），预通道/两槽主通道各持一份 descriptor set 与 UBO。
+  push constants 12 字节 `{specialFlag, subiteration, specialFlag2}`。
+- 迭代裁剪：`iters = clamp(ceil(log2(min(w,h)*flow)) - 2, 6, 10)`（1080p/flow=1 为 9）。
+  alpha0..5 带 SkipTrailing（跳过 `i>=iters`），gamma0..6/delta0..5 带 SkipLeading（跳过前
+  `10-iters` 个迭代，并在第一个保留迭代设 Special）；epsilon 仅 `i>=7`，i=7 设 Special。
+  `lsfg_perf` 在 4.0 下无效果（上游同样固定 quality）；`lsfg_fp16` 选 134..163 变体；
+  `lsfg_color_space`/`lsfg_transfer` 原样写入 UBO。
+- 首对预热：官方 4.0 在 iteration 0 时历史图（betaTemporalImage 等）与上一源帧层为空，
+  首对生成帧会退化成上一帧。会话首对先以 iteration=0、`cur` 放 layer0、`prev` 放 layer1
+  跑一次预通道（与真实对同一对帧，只换层序），真实对从 iteration=1 开始（`cur` 进 layer1、
+  `prev` 进 layer0）。实测不预热首对 blend_err≈0.0567，预热后 0.0010。
+- 限制：仅 CPU 路径（`Resident=1/2` 拒绝），GPU 驻留导出未实现。
+- 实测（RTX 3080，1080p，`.venv` python，multi=2）：首对 blend_err=0.0010、后续 0.0020–0.0023，
+  init≈0.36s（驱动编译缓存后）；multi=3 + `lsfg_fp16=1` 六个中间帧全部通过（blend_err
+  0.0015–0.0025）；`lsfg_flow=0.5` + `hdr10` + `pq` + `lsfg_perf=1` 组合通过；`lsfg_model=3.1`
+  在新 DLL 上回归通过（blend_err 0.0012–0.0024）。
+- 回退：若 `lsfg-vk.dll` 缺少 4.0 资源（旧版 DLL）或文件不存在，会话打印 warning 并回退到
+  下面的 MAKO provider（此时仍适用 MAKO 的限制：仅 srgb/srgb、无 perf/fp16）。
+
+## LSFG 4.0 MAKO 备用 provider
+
+`lsfg4_shaders` + `lsfg4_pipeline` 提供 MAKO 方案，着色器来自官方 `Lossless.dll`，仅在官方
+4.0 资源不可用时使用：
 
 - 着色器获取：`Lossless.dll` 的 RT_RCDATA 资源 401..432 是 32 个 DXBC compute shader。缓存未命中时用
   `libvkd3d-shader-1.dll`（vkd3d 2.2，与 MAKO 相同的翻译器；编译目标/绑定与规格参数同 MAKO 的翻译表）编译为
@@ -102,12 +145,11 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
 - 首对预热：4.0 用 `frameCopies[1-parity]` 作上一帧，会话首对源帧前先用 `prev` 作为当前帧单独跑一次
   parity=0 的预通道（相当于 MAKO 宿主的 `scheduleFrameHistory()`），该对本身在 parity=1 处理；不预热则首对
   与清零帧混合（实测 blend_err≈0.17）。
-- 首版限制（明确报错）：仅 CPU 路径（`Resident=1/2` 拒绝）、仅 SDR sRGB（`lsfg_color_space`/`lsfg_transfer`
+- 首版限制（MAKO 路径，回退时生效）：仅 CPU 路径（`Resident=1/2` 拒绝）、仅 SDR sRGB（`lsfg_color_space`/`lsfg_transfer`
   非 srgb 拒绝）、没有 `lsfg_perf` / `lsfg_fp16` 变体（4.0 着色器集无这些变体）。
 - 实测（RTX 3080，1080p，`.venv` python）：首次翻译 32 个后 multi=2 全部通过（首对 blend_err 0.0040、
   其余 0.0024–0.0043）；缓存命中后不传 `lsfg_vkd3d` 仍通过（cache_hit=1, translated=0, cached=32,
-  init≈0.32s）；multi=3 + `lsfg_flow=0.5` 6 个中间帧全部通过。3.1 路径本次因测试目录切换（Steam
-  3.2.2.0 不再内置 `lsfg-vk.dll`）未复测。
+  init≈0.32s）；multi=3 + `lsfg_flow=0.5` 6 个中间帧全部通过。
 
 ## 验证
 

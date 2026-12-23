@@ -10,6 +10,8 @@
 #include "common/fg_log.h"
 #include "engines/lsfg/lsfg4_pipeline.h"
 #include "engines/lsfg/lsfg4_shaders.h"
+#include "engines/lsfg/lsfg4_vk_pipeline.h"
+#include "engines/lsfg/lsfg4_vk_shaders.h"
 #include "engines/lsfg/lsfg_pipeline.h"
 #include "engines/lsfg/lsfg_vk.h"
 #include "common/row_pack.h"
@@ -291,47 +293,72 @@ void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, 
   }
 }
 
-// Dispatches to whichever shader generation the session was built for: the 3.1 pipeline reading
-// lsfg-vk.dll's SPIR-V resources, or the 4.0 pipeline reading Lossless.dll's translated DXBC set.
+// Dispatches to whichever shader generation the session was built for:
+//  - 3.1: lsfg-vk.dll's SPIR-V resources (lsfg_pipeline.cpp)
+//  - 4.0 official: lsfg-vk.dll's 4.0 SPIR-V resources (lsfg4_vk_pipeline.cpp, lsfg-vk layout)
+//  - 4.0 MAKO fallback: Lossless.dll's DXBC translated through vkd3d (lsfg4_pipeline.cpp), used
+//    only when the installed lsfg-vk.dll predates the 4.0 shaders.
 struct HostPipeline {
-  bool is4 = false;
+  enum Kind { k31, kMako, kVk4 };
+  Kind kind = k31;
   Pipeline p31;
   std::unique_ptr<Lsfg4Pipeline> p40;
+  Lsfg4VkPipeline p4v;
 
-  uint8_t* uploadCur() { return is4 ? p40->uploadCur() : p31.uploadCur(); }
-  uint8_t* uploadPrev() { return is4 ? p40->uploadPrev() : p31.uploadPrev(); }
-  const uint8_t* readback(int slot) const { return is4 ? p40->readback(slot) : p31.readback(slot); }
-  VkDeviceSize frameBytes() const { return is4 ? p40->frameBytes() : p31.frameBytes(); }
-  int slotCount() const { return is4 ? p40->slotCount() : p31.slotCount(); }
+  bool is4() const { return kind != k31; }
+
+  uint8_t* uploadCur() {
+    return kind == kVk4 ? p4v.uploadCur() : (kind == kMako ? p40->uploadCur() : p31.uploadCur());
+  }
+  uint8_t* uploadPrev() {
+    return kind == kVk4 ? p4v.uploadPrev() : (kind == kMako ? p40->uploadPrev() : p31.uploadPrev());
+  }
+  const uint8_t* readback(int slot) const {
+    return kind == kVk4 ? p4v.readback(slot) : (kind == kMako ? p40->readback(slot) : p31.readback(slot));
+  }
+  VkDeviceSize frameBytes() const {
+    return kind == kVk4 ? p4v.frameBytes() : (kind == kMako ? p40->frameBytes() : p31.frameBytes());
+  }
+  int slotCount() const {
+    return kind == kVk4 ? p4v.slotCount() : (kind == kMako ? p40->slotCount() : p31.slotCount());
+  }
   bool runPrePass(uint32_t iteration, std::string& error) {
-    return is4 ? p40->runPrePass(iteration, error) : p31.runPrePass(iteration, error);
+    if (kind == kVk4) return p4v.runPrePass(iteration, error);
+    return kind == kMako ? p40->runPrePass(iteration, error) : p31.runPrePass(iteration, error);
   }
   bool submitPrePass(uint32_t iteration, std::string& error) {
-    return is4 ? p40->submitPrePass(iteration, error) : p31.submitPrePass(iteration, error);
+    if (kind == kVk4) return p4v.submitPrePass(iteration, error);
+    return kind == kMako ? p40->submitPrePass(iteration, error) : p31.submitPrePass(iteration, error);
   }
   bool runMain(uint32_t iteration, float timestamp, int slot, std::string& error) {
-    return is4 ? p40->runMain(iteration, timestamp, slot, error)
-               : p31.runMain(iteration, timestamp, slot, error);
+    if (kind == kVk4) return p4v.runMain(iteration, timestamp, slot, error);
+    return kind == kMako ? p40->runMain(iteration, timestamp, slot, error)
+                         : p31.runMain(iteration, timestamp, slot, error);
   }
   bool waitSlot(int slot, std::string& error) {
-    return is4 ? p40->waitSlot(slot, error) : p31.waitSlot(slot, error);
+    if (kind == kVk4) return p4v.waitSlot(slot, error);
+    return kind == kMako ? p40->waitSlot(slot, error) : p31.waitSlot(slot, error);
   }
   void waitIdle() {
-    if (is4) {
+    if (kind == kVk4) {
+      p4v.waitIdle();
+    } else if (kind == kMako) {
       if (p40) p40->waitIdle();
     } else {
       p31.waitIdle();
     }
   }
   bool exportBufferHandles(uint64_t& upload, uint64_t& readback, std::string& error) {
-    if (is4) {
+    if (is4()) {
       error = "GPU-resident export is not available for lsfg_model=4.0";
       return false;
     }
     return p31.exportBufferHandles(upload, readback, error);
   }
   void shutdown() {
-    if (is4) {
+    if (kind == kVk4) {
+      p4v.shutdown();
+    } else if (kind == kMako) {
       if (p40) p40->shutdown();
     } else {
       p31.shutdown();
@@ -381,19 +408,33 @@ struct LsfgSession::Impl : fg::HostSession {
     // two groups have no history yet, which leaves the first generated frame visibly noisier
     // (especially in performance mode). Prime them with the same pair's flows first: two extra
     // pre-passes, paid once per session.
-    if (iteration == 0 && !pipeline.is4) {
+    if (iteration == 0 && pipeline.kind == HostPipeline::k31) {
       if (!pipeline.runPrePass(2, pipeError) || !pipeline.runPrePass(1, pipeError)) {
         error = "LSFG pre-pass (priming) failed: " + pipeError;
         return false;
       }
     }
-    if (iteration == 0 && pipeline.is4) {
+    if (iteration == 0 && pipeline.kind == HostPipeline::kMako) {
       // LSFG 4.0 synthesises between frameCopies[1 - parity] (the previous real frame) and
       // frameCopies[parity] (the current one), so the previous frame must already be in history.
       // Run one extra pre-pass at parity 0 with `prev` as its current frame (what MAKO's host does
       // with scheduleFrameHistory() on the first real frame); the pair's own pre-pass then runs at
       // parity 1 with `cur` as current and `prev` as the previous copy.
       packFrame(*req.prev, *req.format, width, height, pipeline.uploadCur());
+      packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
+      std::string primeError;
+      if (!pipeline.runPrePass(0, primeError)) {
+        error = "LSFG 4.0 pre-pass (priming) failed: " + primeError;
+        return false;
+      }
+      iteration = 1;
+    }
+    if (iteration == 0 && pipeline.kind == HostPipeline::kVk4) {
+      // Seed iteration 0 with the first pair itself: the shaders read layer iteration%2 as the
+      // current frame, so putting cur in layer 0 and prev in layer 1 here gives the temporal flow
+      // history (betaTemporalImage) a real flow field before the pair's own pre-pass runs at
+      // iteration 1 with the parity swapped (cur in layer 1, prev in layer 0).
+      packFrame(*req.cur, *req.format, width, height, pipeline.uploadCur());
       packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
       std::string primeError;
       if (!pipeline.runPrePass(0, primeError)) {
@@ -477,21 +518,44 @@ struct LsfgSession::Impl : fg::HostSession {
     // then <proxyDir>\lsfg-vk.dll.
     options = resolveOptions(config);
     const bool model4 = options.model == 1;
+    // LSFG 4.0 has two providers:
+    //  - official: lsfg-vk.dll's 4.0 SPIR-V resources (resources 101..163). Preferred.
+    //  - MAKO fallback: Lossless.dll's DXBC shaders translated through libvkd3d-shader. Only used
+    //    when the installed lsfg-vk.dll predates the 4.0 shaders; it stays CPU-only, SDR sRGB and
+    //    without lsfg_perf / lsfg_fp16 variants.
+    HostPipeline::Kind provider = HostPipeline::k31;
+    Lsfg4VkShaderSet vkShaders;
+    std::string vkShaderError;
     if (model4) {
-      // LSFG 4.0 restrictions of this first integration: CPU path only, SDR sRGB model, no
-      // performance/fp16 shader variants.
       if (gpuMode) {
         error = "lsfg_model=4.0 does not support the GPU-resident path (Resident=1/2) yet";
         return false;
       }
-      if (options.pipe.performance || options.pipe.halfPrecision) {
-        error = "lsfg_model=4.0 does not provide lsfg_perf / lsfg_fp16 shader variants; leave them off";
-        return false;
-      }
-      if (options.pipe.colorSpace != 0 || options.pipe.transferFunction != 0) {
-        error = "lsfg_model=4.0 currently supports only srgb/srgb colour (lsfg_color_space=srgb, "
-                "lsfg_transfer=srgb)";
-        return false;
+      if (fileExists(options.dllPath) &&
+          loadLsfg4VkShaders(options.dllPath, options.pipe.halfPrecision, vkShaders,
+                             vkShaderError)) {
+        provider = HostPipeline::kVk4;
+      } else {
+        if (!fileExists(options.dllPath)) {
+          vkShaderError = "lsfg-vk.dll not found at " + wideToUtf8(options.dllPath);
+        }
+        // Fall back to the MAKO provider; validate its narrower option support first.
+        if (options.pipe.performance || options.pipe.halfPrecision) {
+          error = "lsfg_model=4.0 does not provide lsfg_perf / lsfg_fp16 shader variants; leave them off";
+          return false;
+        }
+        if (options.pipe.colorSpace != 0 || options.pipe.transferFunction != 0) {
+          error = "lsfg_model=4.0 currently supports only srgb/srgb colour (lsfg_color_space=srgb, "
+                  "lsfg_transfer=srgb)";
+          return false;
+        }
+        provider = HostPipeline::kMako;
+        if (config.log) {
+          FGLOG_W("vlsfg",
+                  "lsfg_model=4.0: official 4.0 shaders unavailable (%s); falling back to the MAKO "
+                  "Lossless.dll provider",
+                  vkShaderError.c_str());
+        }
       }
     } else if (!fileExists(options.dllPath)) {
       error = "lsfg-vk.dll not found at " + wideToUtf8(options.dllPath) +
@@ -500,18 +564,27 @@ struct LsfgSession::Impl : fg::HostSession {
     }
 
     const double t0 = nowMs();
-    const bool halfPrecision = model4 ? false : options.pipe.halfPrecision;
+    const bool halfPrecision =
+        provider == HostPipeline::kMako ? false : options.pipe.halfPrecision;
+    const bool formatless = provider == HostPipeline::kMako;
+    const bool requireGather = provider == HostPipeline::kVk4;
     if (!ctx.init(config.adapterIndex, config.adapterAuto, halfPrecision, gpuMode ? uuid : nullptr,
-                  gpuMode, /*formatlessStorage=*/model4, error))
+                  gpuMode, formatless, requireGather, error))
       return false;
-    if (model4) {
+    if (provider == HostPipeline::kVk4) {
+      pipeline.kind = HostPipeline::kVk4;
+      if (!pipeline.p4v.init(&ctx, vkShaders, width, height, options.pipe, error)) {
+        ctx.destroy();
+        return false;
+      }
+    } else if (provider == HostPipeline::kMako) {
       Lsfg4ShaderSet shaders;
       if (!loadLsfg4Shaders(options.losslessPath, options.vkd3dPath, options.cacheRoot, shaders,
                             shaderInfo, error)) {
         ctx.destroy();
         return false;
       }
-      pipeline.is4 = true;
+      pipeline.kind = HostPipeline::kMako;
       pipeline.p40.reset(new Lsfg4Pipeline());
       Lsfg4Options o4;
       o4.flow = options.pipe.flow;
@@ -526,11 +599,18 @@ struct LsfgSession::Impl : fg::HostSession {
     }
     ready = true;
     if (config.log) {
-      if (model4) {
+      if (provider == HostPipeline::kVk4) {
         FGLOG_I("vlsfg",
-                "session: model=4.0 gpu=%s size=%ux%u flow=%.2f color=%u transfer=%u passes=%u "
+                "session: model=4.0 provider=lsfg-vk size=%ux%u flow=%.2f fp16=%d color=%u "
+                "transfer=%u shaders=%u passes=%u iters=%u init_ms=%.1f",
+                width, height, options.pipe.flow, int(options.pipe.halfPrecision),
+                options.pipe.colorSpace, options.pipe.transferFunction, pipeline.p4v.shaderCount(),
+                pipeline.p4v.passCount(), pipeline.p4v.iterationLimit(), nowMs() - t0);
+      } else if (provider == HostPipeline::kMako) {
+        FGLOG_I("vlsfg",
+                "session: model=4.0 provider=mako size=%ux%u flow=%.2f color=%u transfer=%u passes=%u "
                 "shaders=32 cache_hit=%d translated=%d cached=%d cache=%s init_ms=%.1f",
-                ctx.props.deviceName, width, height, options.pipe.flow, options.pipe.colorSpace,
+                width, height, options.pipe.flow, options.pipe.colorSpace,
                 options.pipe.transferFunction, pipeline.p40->passCount(), int(shaderInfo.fromCache),
                 int(shaderInfo.translated), int(shaderInfo.cached),
                 wideToUtf8(options.cacheRoot).c_str(), nowMs() - t0);
@@ -719,7 +799,7 @@ bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t p
   if (needPair) {
     const double p0 = nowMs();
     std::string pipeError;
-    if (s.iteration == 0 && !s.pipeline.is4) {
+    if (s.iteration == 0 && s.pipeline.kind == HostPipeline::k31) {
       if (!s.pipeline.runPrePass(2, pipeError) || !s.pipeline.runPrePass(1, pipeError)) {
         s.pairValid = false;
         error = "LSFG pre-pass (priming) failed: " + pipeError;

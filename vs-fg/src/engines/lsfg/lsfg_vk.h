@@ -50,16 +50,20 @@ struct VkDeviceCtx {
   bool exportable = false;
   // LSFG 4.0 writes storage images without a format qualifier (shaderStorageImageWriteWithoutFormat).
   bool formatlessStorage = false;
+  // LSFG 4.0 shaders use OpImageGather (shaderImageGatherExtended, Vulkan 1.0).
+  bool imageGatherExtended = false;
   PFN_vkGetMemoryWin32HandleKHR getMemoryWin32Handle = nullptr;
 
   // halfPrecision enables Vulkan 1.2 shaderFloat16 (the lsfg_fp16 half-precision shader set); the
   // device is rejected with a clear error when it is requested but unsupported.
-  // formatlessStorage requires shaderStorageImageWriteWithoutFormat (the LSFG 4.0 shader set); it
-  // is enabled whenever the device offers it so both engines can share the context creation.
+  // formatlessStorage requires shaderStorageImageWriteWithoutFormat (the MAKO LSFG 4.0 shader set);
+  // requireImageGatherExtended requires shaderImageGatherExtended (the official lsfg-vk 4.0 set).
+  // Both are enabled whenever the device offers them so all engines can share the context creation.
   // matchUuid, when non-null, is the 16-byte deviceUUID of the VapourSynth core's Vulkan device: the
   // physical device is chosen by it and the Win32 external-memory extension is enabled.
   bool init(int adapterIndex, bool adapterAuto, bool halfPrecision, const uint8_t* matchUuid,
-            bool exportMemory, bool formatlessStorage, std::string& error);
+            bool exportMemory, bool formatlessStorage, bool requireImageGatherExtended,
+            std::string& error);
   void destroy();
 
   uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags want) const;

@@ -166,7 +166,7 @@ bool loadShaderResource(const std::wstring& dllPath, uint32_t id, std::vector<ui
 
 bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision,
                        const uint8_t* matchUuid, bool exportMemory, bool requireFormatlessStorage,
-                       std::string& error) {
+                       bool requireImageGatherExtended, std::string& error) {
   VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   ai.pApplicationName = "vlsfg";
   // 1.2 is needed for VkPhysicalDeviceVulkan12Features::shaderFloat16 (the half-precision shader
@@ -289,6 +289,15 @@ bool VkDeviceCtx::init(int adapterIndex, bool adapterAuto, bool halfPrecision,
   }
   want.shaderStorageImageWriteWithoutFormat = avail.shaderStorageImageWriteWithoutFormat;
   formatlessStorage = want.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+  // The official LSFG 4.0 shaders use image gather (alpha0 and the motion shaders).
+  if (requireImageGatherExtended && !avail.shaderImageGatherExtended) {
+    error = std::string("Vulkan device '") + props.deviceName +
+            "' lacks shaderImageGatherExtended, required by lsfg_model=4.0";
+    destroy();
+    return false;
+  }
+  want.shaderImageGatherExtended = avail.shaderImageGatherExtended;
+  imageGatherExtended = want.shaderImageGatherExtended == VK_TRUE;
   VkPhysicalDeviceVulkan12Features want12{};
   want12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
   if (halfPrecision) {
@@ -358,6 +367,7 @@ void VkDeviceCtx::destroy() {
   getMemoryWin32Handle = nullptr;
   exportable = false;
   formatlessStorage = false;
+  imageGatherExtended = false;
   if (device) {
     vkDestroyDevice(device, nullptr);
     device = VK_NULL_HANDLE;
