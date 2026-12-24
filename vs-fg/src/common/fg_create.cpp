@@ -497,27 +497,37 @@ std::string lowerText(const char* text) {
   return out;
 }
 
-// provider: which NGX provider vdlssg drives for its DLSS-G feature. "sm86" (default, the historical
+// provider: which NGX provider the engine drives. vdlssg: "sm86" (default, the historical
 // dlssg_for_sm86 version.dll proxy) or "mfg" (MFG-Unlocker style direct provider: D3D12 only,
-// 2-6x on RTX 20/30, needs a signed nvngx_dlssg.dll under proxy_dir). An absent argument falls
-// back to VDLSSG_PROVIDER, then to the default Sm86. Naming it on another engine is an error
-// rather than a silent no-op.
+// 2-6x on RTX 20/30, needs a signed nvngx_dlssg.dll under proxy_dir). vxessfg: "xemfg"
+// (MFGUnlocker.dll XeSS-FG provider: D3D12, 2-6x, needs MFGUnlocker.dll + libxess_fg.dll +
+// libxell.dll under proxy_dir\RTXMFG-XeSS). An absent argument falls back to VDLSSG_PROVIDER
+// (vdlssg) or VXESSFG_PROVIDER (vxessfg), then to the default. Naming it on another engine, or
+// naming a provider that belongs to the other engine, is an error rather than a silent no-op.
 bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
                   std::string& error) {
   int err = 0;
   const char* arg = vsapi->mapGetData(in, "provider", 0, &err);
-  const char* env = std::getenv("VDLSSG_PROVIDER");
+  const char* env = std::getenv(engine == Engine::Xess ? "VXESSFG_PROVIDER" : "VDLSSG_PROVIDER");
   const char* text = (err == 0 && arg && *arg) ? arg : (env && *env ? env : nullptr);
   if (!text) return true;
-  if (engine != Engine::Dlss) {
-    error = std::string("provider only applies to vdlssg (DLSS-G); this plugin is ") +
-            engineName(engine);
-    return false;
-  }
   std::string value = lowerText(text);
-  if (value != "sm86" && value != "mfg") {
-    error = "provider must be \"sm86\" (dlssg_for_sm86 proxy, default) or \"mfg\" (MFG-Unlocker "
-            "provider), got \"" + value + "\"";
+  if (engine == Engine::Dlss) {
+    if (value != "sm86" && value != "mfg") {
+      error = "provider must be \"sm86\" (dlssg_for_sm86 proxy, default) or \"mfg\" (MFG-Unlocker "
+              "provider), got \"" + value + "\"";
+      return false;
+    }
+  } else if (engine == Engine::Xess) {
+    if (value != "xemfg") {
+      error = "provider for vxessfg must be \"xemfg\" (MFGUnlocker.dll XeSS-FG provider), got \"" +
+              value + "\"";
+      return false;
+    }
+  } else {
+    error = std::string("provider only applies to vdlssg (DLSS-G) and vxessfg (XeSS-FG); this "
+                        "plugin is ") +
+            engineName(engine);
     return false;
   }
   config.provider = value;

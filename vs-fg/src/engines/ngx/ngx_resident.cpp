@@ -88,6 +88,7 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   // The textures now hold the frame, so the pass neither uploads a colour plane nor re-copies the
   // constant motion field.
   s.gpu->recordPreEvaluate(false, false);
+  if (s.provider && s.provider->kind() == NgxProviderKind::XeMfg) s.gpu->recordXeMfgInputs();
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
   buildEvalOptions(opt, s.width, s.height, pass.reset, s.camera, pass.affine);
@@ -135,7 +136,7 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   }
   const bool suppressed = s.gpu->readDisable(error, int(ringSlot));
   if (!error.empty()) return false;
-  result.suppressed = suppressed && mfCount <= 1;
+  result.suppressed = suppressed && mfCount <= 1 && s.providerReportsSuppression();
   result.evaluateMs = s.gpu->timings().evaluateMs;
   result.gpuMs = s.gpu->timings().totalMs;
   result.copyMs = s.gpu->timings().copyMs;
@@ -155,7 +156,7 @@ bool NgxSession::waitResident(GenerateResult& result, std::string& error, int sl
   if (!error.empty()) return false;
   // The multi-frame bound the pass ran with is the one residentRun was given; only the 2x path
   // obeys the suppression hint (see ngx_generate.cpp: a later slot of a pair sets it too).
-  result.suppressed = suppressed && s.residentMultiBound <= 1;
+  result.suppressed = suppressed && s.residentMultiBound <= 1 && s.providerReportsSuppression();
   result.evaluateMs = s.gpu->slotTimings(uint32_t(slot)).evaluateMs;
   result.gpuMs = s.gpu->slotTimings(uint32_t(slot)).totalMs;
   result.copyMs = s.gpu->slotTimings(uint32_t(slot)).copyMs;

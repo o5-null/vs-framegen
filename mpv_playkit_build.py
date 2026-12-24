@@ -10,7 +10,8 @@
 
 设计要点：
   * 构建链本体（mpv-playkit/build 包）一行没改，这里只做「调用 + 选择 + 报告」；
-  * 唯一例外是 ``dev``：本地测试构建，见 ``cmd_dev`` 与 build_dev.py；
+  * 唯一例外是 ``dev``：本地互操作构建，整套 vk-interop（mpv/FFmpeg/VS R82/引擎）
+    用 ninja 并行重编，见 ``cmd_dev`` 与 build_dev.py --interop；
   * 所有子进程都直接继承 stdout，不捕获、不管道，实时输出不阻塞。
 """
 
@@ -52,7 +53,7 @@ mpv-playkit-build.bat [动作] [附加参数...]
 
   1 / local      本地构建（--with-mpv 先用 mpv-src 重编 mpv）  不压缩
   a / all        用缓存组件重新装配 + 测试                    不压缩
-  d / dev        本地测试构建：工作区源码强制重编（mpv + 插件 DLL），覆盖 dev\\mpv
+  d / dev        本地互操作构建：本地整套 ninja 并行重编（mpv/FFmpeg/VS/引擎）+ 覆盖 dev\\mpv
   x / cl         只重编本地插件 DLL（vs-fg + vsaji，MSVC cl），不装配/不打包
  2 / release    出发布包（装配 + 全部档位 7z + 校验）
   3 / pack       只压缩已有 stage [--name 包名]
@@ -342,11 +343,12 @@ def _known_packs() -> list[str]:
 
 
 def cmd_dev(rest: list[str]) -> int:
-    """本地测试构建：取工作区最新代码，装配结果直接覆盖 dev\\mpv 播放器目录。
+    """本地互操作构建：整套 vk-interop（mpv/FFmpeg/VS R82/vsxexport/引擎/配置）
+    从本地源码用 ninja 并行重编，装配结果直接覆盖 dev\\mpv 播放器目录。
 
-    走 build_dev.py：普通组件照 lock 下载，k7sfunc 直接读磁盘工作区，所以改了
-    源码不用先 commit/push。mpv、vs-fg 插件 DLL、vsaji.dll 每次强制从本地
-    源码重编（--no-mpv / --no-local-dlls 可跳过），编不过就中止，不拿旧产物凑数。
+    走 build_dev.py --interop：普通组件照 lock 下载，k7sfunc 直接读磁盘工作区。
+    互操作整套来自 ..\\vk-interop 的本地构建（ninja 并行），不再下载 lock 里的
+    正式版 mpv / vsfg；--no-interop 才退回旧的 lock mpv + vsfg 正式版/本地模式。
     产物：<工作区根>\\dev\\mpv（直接跑里面的 mpv.exe）、dev\\<包名>.zip（可分发）。
     """
     packs = _known_packs()
@@ -361,6 +363,8 @@ def cmd_dev(rest: list[str]) -> int:
                         help="不重编 mpv，直接用缓存")
     parser.add_argument("--no-local-dlls", action="store_true",
                         help="不重编 vs-fg / vsaji 的本地 DLL（默认每次都编）")
+    parser.add_argument("--no-interop", action="store_true",
+                        help="不启用本地互操作整套，退回旧的 lock mpv/vsfg 流程")
     parser.add_argument("--local", action="append", default=[], metavar="ID",
                         help="改从工作区取源码的组件（逗号分隔，可重复）；"
                              "默认 k7sfunc，all=全部可读工作区的组件，none=全走 lock")
@@ -374,8 +378,8 @@ def cmd_dev(rest: list[str]) -> int:
     known, passthrough = parser.parse_known_args(rest)
     if passthrough:
         say("[x] 无法识别的参数: " + " ".join(passthrough))
-        say("    可用参数: --pack NAME --no-archive --no-mpv --no-local-dlls --keep-stage "
-            "--player DIR --no-player --version VER --local ID[,ID]|all|none")
+        say("    可用参数: --pack NAME --no-archive --no-mpv --no-local-dlls --no-interop "
+            "--keep-stage --player DIR --no-player --version VER --local ID[,ID]|all|none")
         return 2
 
     # argparse 只解析第一个位置参数组，`dev a b --no-archive` 会把 b 丢进
@@ -405,6 +409,9 @@ def cmd_dev(rest: list[str]) -> int:
         cmd.append("--no-mpv")
     if known.no_local_dlls:
         cmd.append("--no-local-dlls")
+    if not known.no_interop:
+        # d 动作默认走本地互操作整套（vk-interop：ninja 并行重编全部组件）
+        cmd.append("--interop")
     if known.keep_stage:
         cmd.append("--keep-stage")
     if known.player:
@@ -578,7 +585,7 @@ MENU = """\
   ------------------------------------------------------------
    [1] 本地构建 --with-mpv   先重编 mpv 再装配（不压缩）
    [a] 本地构建              直接用缓存组件重新装配 + 测试（不压缩）
-   [d] 本地测试构建          工作区源码强制重编（mpv + 插件 DLL），覆盖 dev\\mpv
+   [d] 本地互操作构建        本地整套 ninja 并行重编（mpv/FFmpeg/VS/引擎）+ 覆盖 dev\\mpv
    [x] cl 重编插件          只重编 vs-fg / vsaji 的本地 DLL（cl.exe），不装配
    [2] 出发布包              装配 + 全部档位 7z + 校验
    [3] 只打 7z               压缩已有 stage

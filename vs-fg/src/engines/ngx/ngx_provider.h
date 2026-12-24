@@ -34,11 +34,12 @@ namespace vdlssg {
 
 enum class NgxProviderKind {
   Sm86,        // dlssg_for_sm86 pack: version.dll proxy, default
-  MfgUnlocker  // MFG-Unlocker style NGX provider (own D3D12 channel, host-owned parameters)
+  MfgUnlocker, // MFG-Unlocker style NGX provider (own D3D12 channel, host-owned parameters)
+  XeMfg        // MFGUnlocker.dll XeSS-FG provider (vxessfg only, D3D12, host-owned parameters)
 };
 
 const char* providerKindName(NgxProviderKind kind);
-// Parses "sm86"/"mfg" (case-insensitive). Returns false on anything else.
+// Parses "sm86"/"mfg"/"xemfg" (case-insensitive). Returns false on anything else.
 bool parseProviderKind(const std::string& text, NgxProviderKind& out);
 
 enum class NgxChannel {
@@ -138,5 +139,6 @@ std::unique_ptr<NgxProvider> createNgxProvider(NgxProviderKind kind);
 // Convenience factories used by the session and the tests.
 std::unique_ptr<NgxProvider> createSm86Provider();
 std::unique_ptr<NgxProvider> createMfgProvider();
+std::unique_ptr<NgxProvider> createXeMfgProvider();
 
 }  // namespace vdlssg

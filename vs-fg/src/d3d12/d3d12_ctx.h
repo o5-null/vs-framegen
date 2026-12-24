@@ -217,6 +217,10 @@ class Gpu {
   // copied once at init (two megabytes of traffic per pass that a constant field never needs).
   // The colour texture is not touched here: see recordUploadColor.
   void recordPreEvaluate(bool copyColor = true, bool copyMotion = false);
+  // XeSS-FG provider (MFGUnlocker) input-state hand-off: the provider assumes Depth/MVecs are in
+  // COPY_DEST (it transitions them to COPY_SOURCE and back itself), while this host leaves them
+  // in NON_PIXEL_SHADER_RESOURCE. Record right before a XeMfg evaluate.
+  void recordXeMfgInputs();
   // Upload the mapped colour buffer into the colour texture. Every frame goes through this, whether
   // it arrived from the host or from a super resolution pass; recording it separately keeps the copy
   // inside the caller's own timing bracket and lets the SR pass own the colour texture's state.

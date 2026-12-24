@@ -33,6 +33,9 @@ bool NgxSession::Impl::recordPass(bool reset, bool captureOutput, bool copyColor
   if (copyColor) gpu->recordUploadColor();
   gpu->recordColorProbe();
   gpu->recordPreEvaluate(copyColor, copyMotion);
+  // XeSS-FG provider (MFGUnlocker) assumes Depth/MVecs arrive in COPY_DEST; move them there before
+  // the provider records its own barriers.
+  if (provider && provider->kind() == NgxProviderKind::XeMfg) gpu->recordXeMfgInputs();
 
   NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
   buildEvalOptions(opt, width, height, reset, camera, cameraAffine);
@@ -65,7 +68,7 @@ bool NgxSession::Impl::recordPass(bool reset, bool captureOutput, bool copyColor
 
   // The provider path keeps its parameters in a host-owned object (the provider frees nothing);
   // the Sm86 path still sets the key on the runtime parameter object the runtime allocated.
-  if (provider && provider->kind() == NgxProviderKind::MfgUnlocker) {
+  if (provider && provider->kind() != NgxProviderKind::Sm86) {
     featureHandle.params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);
   } else {
     params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId++);

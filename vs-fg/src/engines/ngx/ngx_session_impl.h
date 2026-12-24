@@ -71,13 +71,14 @@ struct NgxSession::Impl : fg::HostSession {
   HMODULE proxyModule = nullptr;
   Engine engine = Engine::Dlss;
   NVSDK_NGX_Parameter* capabilities = nullptr;
-  // DLSS-G NGX provider selection: empty/"sm86" (the historical dlssg_for_sm86 version.dll proxy) or
-  // "mfg" (MFG-Unlocker style provider, still a skeleton). Resolved in createNgxProvider() from
-  // config.provider or the VDLSSG_PROVIDER environment variable.
+  // DLSS-G NGX provider selection: empty/"sm86" (the historical dlssg_for_sm86 version.dll proxy),
+  // "mfg" (MFG-Unlocker style provider) for vdlssg, or "xemfg" (MFGUnlocker.dll XeSS-FG provider)
+  // for vxessfg. Resolved in createNgxProvider() from config.provider or the VDLSSG_PROVIDER
+  // environment variable.
   std::unique_ptr<NgxProvider> provider;
   NgxProviderKind providerKind = NgxProviderKind::Sm86;
-  // True when capabilities points at a provider-owned parameter object (MfgUnlocker): the session
-  // must not destroy it via NVSDK_NGX_D3D12_DestroyParameters.
+  // True when capabilities points at a provider-owned parameter object (MfgUnlocker/XeMfg): the
+  // session must not destroy it via NVSDK_NGX_D3D12_DestroyParameters.
   bool capsHostOwned = false;
   // The created DLSS-G feature's parameters; owned by the feature, mirrored here for the per-pass
   // BackbufferFrameID update. The NGX handle itself lives inside featureHandle.
@@ -240,6 +241,12 @@ struct NgxSession::Impl : fg::HostSession {
   bool asyncEnv = true;
   bool upscalingActive() const;
   bool asyncRing() const;
+  // The NVIDIA runtime writes OutputDisableInterpolation on every pass; the XeMfg provider
+  // (MFGUnlocker) ignores that parameter, so the texture keeps the fail-closed initial 1 and
+  // must not be read as a suppression request (it held the previous frame on the 2x path).
+  bool providerReportsSuppression() const {
+    return providerKind != NgxProviderKind::XeMfg;
+  }
   // Engine pass duration (gpuMs/copyMs) per ring slot of the last pass recorded there. The slot's
   // timestamp readback can be overwritten by hostSubmit's reset-timing wait of the same slot.
   GpuTimings slotPass[Gpu::kRingSlots];

@@ -14,6 +14,8 @@ const char* providerKindName(NgxProviderKind kind) {
       return "sm86";
     case NgxProviderKind::MfgUnlocker:
       return "mfg";
+    case NgxProviderKind::XeMfg:
+      return "xemfg";
   }
   return "unknown";
 }
@@ -32,6 +34,10 @@ bool parseProviderKind(const std::string& text, NgxProviderKind& out) {
     out = NgxProviderKind::MfgUnlocker;
     return true;
   }
+  if (lower == "xemfg" || lower == "xemfg-unlocker") {
+    out = NgxProviderKind::XeMfg;
+    return true;
+  }
   return false;
 }
 
@@ -41,6 +47,8 @@ std::unique_ptr<NgxProvider> createNgxProvider(NgxProviderKind kind) {
       return createSm86Provider();
     case NgxProviderKind::MfgUnlocker:
       return createMfgProvider();
+    case NgxProviderKind::XeMfg:
+      return createXeMfgProvider();
   }
   return nullptr;
 }

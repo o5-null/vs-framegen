@@ -269,7 +269,7 @@ bool NgxSession::Impl::hostUnpack(const fg::HostRequest& req, int slot, Generate
   // The flag is the game's "do not present this frame" hint. Past the first slot of a pair the
   // runtime sets it even though the interpolation texture is written correctly (a slot evaluated
   // on its own matches the mid-sequence result bit for bit), so only the 2x path obeys it.
-  result.suppressed = slotWaited && slotSuppressed && req.mfCount <= 1;
+  result.suppressed = slotWaited && slotSuppressed && req.mfCount <= 1 && providerReportsSuppression();
   result.copyMs = copySpent;
   // Super resolution runs on its own device, so its cost is reported apart from the engine's:
   // summed into evaluateMs it would look like the frame generator got slower.

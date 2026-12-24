@@ -725,6 +725,12 @@ void Gpu::recordPreEvaluate(bool copyColor, bool copyMotion) {
 }
 
 
+void Gpu::recordXeMfgInputs() {
+  transition(depth_.Get(), depthState_, D3D12_RESOURCE_STATE_COPY_DEST);
+  transition(motion_.Get(), motionState_, D3D12_RESOURCE_STATE_COPY_DEST);
+}
+
+
 void Gpu::recordEvaluated() { mark(2); }
 
 

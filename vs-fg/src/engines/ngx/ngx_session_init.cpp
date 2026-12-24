@@ -109,18 +109,34 @@ bool loadSm86Proxy(const std::wstring& proxyDir, HMODULE& module, std::string& e
 }  // namespace
 
 bool NgxSession::Impl::init(const Config& config, std::string& error) {
-  // Resolve the provider kind first: the MfgUnlocker provider brings its own NGX runtime and must
-  // not load the sm86 proxy or write the preset INI (that path is Sm86 only).
+  // Resolve the provider kind first: the MfgUnlocker providers bring their own NGX runtime and
+  // must not load the sm86 proxy or write the preset INI (that path is Sm86 only). DLSS-G takes
+  // sm86/mfg; XeSS-FG takes xemfg only.
   providerKind = NgxProviderKind::Sm86;
-  if (engine == Engine::Dlss && !config.provider.empty()) {
+  // The Impl's `engine` member is assigned further down; the provider rules must look at the
+  // requested engine from the config, otherwise every engine looks like DLSS here.
+  const Engine requestedEngine = config.engine;
+  if (!config.provider.empty()) {
     if (!parseProviderKind(config.provider, providerKind)) {
       error = std::string("vdlssg: unknown provider \"") + config.provider + "\"";
       return false;
     }
+    if (requestedEngine == Engine::Xess && providerKind != NgxProviderKind::XeMfg) {
+      error = std::string("vxessfg: provider \"") + config.provider +
+              "\" is not supported for XeSS-FG (use \"xemfg\")";
+      return false;
+    }
+    if (requestedEngine == Engine::Dlss && providerKind == NgxProviderKind::XeMfg) {
+      error = "vdlssg: provider \"xemfg\" only applies to vxessfg (XeSS-FG)";
+      return false;
+    }
   }
-  const bool mfgProvider = engine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker;
+  const bool mfgProvider =
+      requestedEngine == Engine::Dlss && providerKind == NgxProviderKind::MfgUnlocker;
+  const bool xemfgProvider =
+      requestedEngine == Engine::Xess && providerKind == NgxProviderKind::XeMfg;
   // The mfg provider prefers its Vulkan NGX channel (private VkDevice + CPU frame upload path);
-  // VDLSSG_CHANNEL=d3d12 opts back to the D3D12 channel. Other engines and the sm86 provider
+  // VDLSSG_CHANNEL=d3d12 opts back to the D3D12 channel. Other engines and the sm86/xemfg providers
   // stay on D3D12.
   channel = NgxChannel::D3D12;
   if (mfgProvider) {
@@ -144,6 +160,14 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // cannot share the singleton.
   motionWidth = config.motionWidth ? config.motionWidth : config.width;
   motionHeight = config.motionHeight ? config.motionHeight : config.height;
+  // The MFGUnlocker XeSS-FG provider rejects a depth/motion size mismatch (its
+  // ChooseDepthMotionRects refuses differing extents); fail early with a clear message.
+  if (xemfgProvider && (motionWidth != width || motionHeight != height)) {
+    error = "vxessfg: provider xemfg: the motion field must be full resolution (motion " +
+            std::to_string(motionWidth) + "x" + std::to_string(motionHeight) + " vs frame " +
+            std::to_string(width) + "x" + std::to_string(height) + ")";
+    return false;
+  }
   mvWidth = motionWidth;
   mvHeight = motionHeight;
   camera = config.camera;
@@ -180,7 +204,10 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     }
   }
 
-  if (!stockEngine && !mfgProvider && !loadSm86Proxy(config.proxyDir, proxyModule, error)) return false;
+  if (!stockEngine && !mfgProvider && !xemfgProvider &&
+      !loadSm86Proxy(config.proxyDir, proxyModule, error)) {
+    return false;
+  }
 
   if (stockEngine && config.log) {
     FGLOG_I("vdlssg", "VDLSSG_NO_PROXY: running on the stock engine (no sm_86 pack)");
@@ -297,13 +324,14 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // The provider seam: capability query + feature create go through it instead of calling
   // ngxLeaseAcquire + NVSDK_NGX_D3D12_GetCapabilityParameters + NGX_D3D12_CREATE_DLSSG inline. The
   // default Sm86 provider performs exactly the calls that used to be here.
-  if (mfgProvider) {
-    // The MFG-Unlocker provider owns its own runtime selection: no sm86 proxy, no preset INI and
-    // no shared NGX lease. Its capability object is host-owned, so only the provider's reported
+  if (mfgProvider || xemfgProvider) {
+    // The MFG-Unlocker providers own their runtime selection: no sm86 proxy, no preset INI and
+    // no shared NGX lease. Their capability object is host-owned, so only the provider's reported
     // MultiFrameCountMax is used.
     provider = createNgxProvider(providerKind);
     if (!provider) {
-      error = "vdlssg: provider mfg is not available in this build";
+      error = std::string("vdlssg: provider ") + providerKindName(providerKind) +
+              " is not available in this build";
       return false;
     }
     NgxProviderConfig pc;
@@ -312,7 +340,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     pc.log = config.log;
     pc.channel = NgxChannel::D3D12;
     if (!provider->activate(pc, error)) return false;
-    ngxLease = ngxLeaseHandle();
+    ngxLease = mfgProvider ? ngxLeaseHandle() : nullptr;
   } else {
     // NGX's process-wide lifetime is the lease, shared with the SR session: this Init is a no-op
     // acquisition when the SR session came up first, and the SR session later adopts this device.
