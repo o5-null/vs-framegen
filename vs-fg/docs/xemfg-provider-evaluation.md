@@ -192,3 +192,19 @@
 - [ ] 确认 `vxessfg` 现有 R10G10B10A2 颜色路径与 `OutputReal` / `OutputInterpolated` 拷贝
       格式要求。
 - [ ] 确认 `RTXMFG-XeSS` 目录在 VapourSynth 宿主中的解析（模块目录 = `vxessfg.dll` 所在目录）。
+
+## 8. 接入结果与 2x（multi=2）生成帧等于前一帧的根因（2026-12-24）
+
+- 已按方案 A 接入：s-fg/src/engines/ngx/ngx_provider_xemfg.cpp 实现 `NgxProviderKind::XeMfg`，
+  运行时加载 `RTXMFG-XeSS\MFGUnlocker.dll`，通过 `MfgXeMFGProviderGetApi` 取 ABI v1 API 表。
+  `vxessfg` 多倍率 2..4 实测均可生成插值帧。
+- 现象：`multi=2`（每对 1 张生成帧，`mfCount=1`）时生成帧与前一实帧逐位相同；`multi=3/4` 正常。
+- 根因：host 的 `OutputDisableInterpolation` 标志纹理初始值按"fail closed"写 1
+  （`d3d12_ctx.cpp` `disableUpload_[0]=1`），只有 NVIDIA 运行时每 pass 回写 0/1。
+  MFGUnlocker 的 XeMfg provider 不读取也不写这个参数，标志永远为 1。
+  `ngx_session_host.cpp` `hostUnpack` 与 `ngx_resident.cpp` 只在 `mfCount<=1` 时遵从该标志，
+  于是 2x 路径每帧 `result.suppressed=true`，`fg_filter.cpp` 走 hold 分支直接返回前一实帧。
+- 修复：`NgxSession::Impl::providerReportsSuppression()`（`ngx_session_impl.h`）对
+  `NgxProviderKind::XeMfg` 返回 false，三处 suppressed 判定加该条件；不改变 Sm86 / MfgUnlocker 行为。
+- 验证（`probe_xemfg.py`，sintel 4 帧）：multi=2 out[1] 位于 src0/src1 中点（d_src0=0.0039, d_src1=0.0044）；
+  multi=3/4 各中间相位距离呈 1/3、2/3、1/4 等比例，均非前一帧复制。
