@@ -5,7 +5,7 @@
 | 插件 | 引擎 | 产物 | 引擎包目录 | `multi` | 输入纹理 |
 |---|---|---|---|---|---|
 | `vdlssg.FrameGen` | NVIDIA DLSS-G（sm86 解锁） | `bin\vdlssg.dll` | `dlss45\` | 2–6 | RGBA16F |
-| `vxessfg.FrameGen` | Intel XeSS-FG model 15/18 | `bin\vxessfg.dll` | `xessfg\` | 2–4 | R10G10B10A2 |
+| `vxessfg.FrameGen` | Intel XeSS-FG model 15/18 | `bin\vxessfg.dll` | `xessfg\` | 2–4（`provider=xemfg` 时 2–6） | R10G10B10A2 |
 | `vvfg.FrameGen` | NVIDIA Video Frame Generation | `bin\vvfg.dll` | `vfg\` | 2–8（单 context） | R10G10B10A2 |
 | `vfsr4.FrameGen` | AMD FSR 4 帧生成（SmoothMyVideo 桥 + FSR runtime） | `bin\vfsr4.dll` | `fsr4\` | 2（固定） | RGBA16F（可退 RGBA8） |
 | `vanr.FrameGen` | Apex Neural Rendering（D3D12） | `bin\vanr.dll` | `anr\` | 2–6 | RGBA16F |

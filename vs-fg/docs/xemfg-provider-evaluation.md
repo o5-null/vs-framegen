@@ -208,3 +208,8 @@
   `NgxProviderKind::XeMfg` 返回 false，三处 suppressed 判定加该条件；不改变 Sm86 / MfgUnlocker 行为。
 - 验证（`probe_xemfg.py`，sintel 4 帧）：multi=2 out[1] 位于 src0/src1 中点（d_src0=0.0039, d_src1=0.0044）；
   multi=3/4 各中间相位距离呈 1/3、2/3、1/4 等比例，均非前一帧复制。
+- 6x 上限：`fg_create.cpp` 原先用 `engineMaxMulti(Xess)=4`（原版 XeSS-FG 包 MaxGeneratedFrames=3）在
+  `validateMulti` 就拒绝 multi=5/6，而 xemfg provider 自报 maxGenerated=5。现在 provider 先于 multi 解析，
+  `provider == "xemfg"` 时 XeSS 上限放宽到 6（未选 xemfg 仍为 4）。
+  验证：multi=4/5/6 在 sintel 4 帧上分别产出 16/20/24 帧，每对 3/4/5 张生成帧均单调过渡且非复制；
+  multi=7 报 `multi must be between 2 and 6 for the xess engine`。

@@ -51,7 +51,7 @@ inline int engineMaxMulti(Engine engine) {
     case Engine::Dlss:
       return 6;  // MaxGeneratedFrames=5
     case Engine::Xess:
-      return 4;  // MaxGeneratedFrames=3
+      return 4;  // stock XeSS-FG pack: MaxGeneratedFrames=3; xemfg lifts this to 6 (fg_create.cpp)
     case Engine::Vfg:
       // Single context/effect: bind a pair once, then FrameMultiplier = count+1 with
       // FrameIndex 1..count. The session keeps dst/done slots for count <= 7 (8x total).

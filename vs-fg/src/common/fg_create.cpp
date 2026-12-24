@@ -504,7 +504,7 @@ std::string lowerText(const char* text) {
 // libxell.dll under proxy_dir\RTXMFG-XeSS). An absent argument falls back to VDLSSG_PROVIDER
 // (vdlssg) or VXESSFG_PROVIDER (vxessfg), then to the default. Naming it on another engine, or
 // naming a provider that belongs to the other engine, is an error rather than a silent no-op.
-bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, std::string& provider,
                   std::string& error) {
   int err = 0;
   const char* arg = vsapi->mapGetData(in, "provider", 0, &err);
@@ -530,7 +530,7 @@ bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& co
             engineName(engine);
     return false;
   }
-  config.provider = value;
+  provider = value;
   return true;
 }
 
@@ -715,9 +715,12 @@ bool srRequested(const VSAPI* vsapi, const VSMap* in) {
 // is only meaningful when super resolution is on, because then the node still does something (it
 // upscales). `sr` is read here, before readSuperResolution, so this is the only place that knows
 // whether a bare multi=1 has anything to do.
-bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& multi,
-                   std::string& error) {
-  const int maxMulti = engineMaxMulti(engine);
+bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, const std::string& provider,
+                   int& multi, std::string& error) {
+  // The stock XeSS-FG pack caps at 3 generated frames (4x); the xemfg provider reports up to 5
+  // (MaxGeneratedFrames=5), so the XeSS engine reaches 6x only when that provider is selected.
+  const int maxMulti =
+      engine == Engine::Xess && provider == "xemfg" ? 6 : engineMaxMulti(engine);
   int err = 0;
   const int64_t value = vsapi->mapGetInt(in, "multi", 0, &err);
   const bool given = err == 0;
@@ -741,8 +744,9 @@ bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, int& mult
     return true;
   }
   if (value < 2 || value > maxMulti) {
-    // Upper bound comes from the engine. DLSS-G reaches 6 with MaxGeneratedFrames=5, XeSS-FG stops
-    // at 3 (four output frames per pair). The video frame generation model only fills the middle of
+    // Upper bound comes from the engine. DLSS-G reaches 6 with MaxGeneratedFrames=5, XeSS-FG's
+    // stock pack stops at 3 (four output frames per pair) while the xemfg provider reports 5 (6x).
+    // The video frame generation model only fills the middle of
     // a pair and passes any repeat of it through, so it stays at 2x. ANR follows nr_fg.ini's
     // max_generated (fg_types.h), with the provider's own capability as the runtime authority.
     error = maxMulti == 2 ? std::string("the ") + engineName(engine) +
@@ -786,9 +790,12 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   const Engine engine = FG_ENGINE;
 
   int multi = 2;
+  std::string provider;
   {
     std::string error;
-    if (!validateMulti(vsapi, in, engine, multi, error)) {
+    // provider is resolved before multi: the xemfg provider lifts the XeSS multi bound from 4 to 6.
+    if (!readProvider(vsapi, in, engine, provider, error) ||
+        !validateMulti(vsapi, in, engine, provider, multi, error)) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       return;
     }
@@ -883,6 +890,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   data->log = vsapi->mapGetInt(in, "log", 0, &err) != 0 && err == 0;
 
   Config config;
+  config.provider = provider;
   config.width = uint32_t(vi->width);
   config.height = uint32_t(vi->height);
   config.format = format;
@@ -917,7 +925,6 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   {
     std::string error;
     if (!readPreset(vsapi, in, engine, config, error) ||
-        !readProvider(vsapi, in, engine, config, error) ||
         !readMode(vsapi, in, engine, config, error) ||
         !readLanes(vsapi, in, engine, multi, config, error) ||
         !readSharpness(vsapi, in, engine, config, error) ||
