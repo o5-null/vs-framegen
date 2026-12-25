@@ -534,6 +534,116 @@ bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, std::strin
   return true;
 }
 
+// XeSS-FG xemfg provider options (MFGUnlocker.dll): overrides of the OptiScaler.ini [XeFG]
+// settings. MFGUnlocker reads those only from the ini beside an identified OptiScaler module,
+// which a VapourSynth process never has; the fork's provider ABI SetOption passes them instead
+// (ngx_provider_xemfg.cpp, before D3D12Init). Only vxessfg's xemfg provider has them, so naming
+// any of them elsewhere is an error:
+//   xemfg_model                  -> XeFGModel: "default" (XeFG's 2x model) | "port" (MFG model)
+//   xemfg_tensor_cores           -> XeFGTensorCores: 0 (off) | 1 (on, default)
+//   xemfg_tensor_cores_mask      -> XeFGTensorCoresMask: hex, 0..0x1ffff (default 1ffff)
+//   xemfg_scene_change_threshold -> XeFGSceneChangeThreshold: "off" (default) | "intel" | 0..1
+//   xemfg_hdr10_flag             -> XeFGHdr10Flag: "off" (default) | "stock"
+//   xemfg_output_ring            -> XeFGOutputRing: 1 (XeFG's own single entry) | 2 (default ring)
+bool readXemfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine,
+                      const std::string& provider, Config& config, std::string& error) {
+  auto hasInt = [&](const char* key) {
+    int keyErr = 0;
+    vsapi->mapGetInt(in, key, 0, &keyErr);
+    return keyErr == 0;
+  };
+  auto hasData = [&](const char* key) {
+    int keyErr = 0;
+    vsapi->mapGetData(in, key, 0, &keyErr);
+    return keyErr == 0;
+  };
+  const bool any = hasData("xemfg_model") || hasInt("xemfg_tensor_cores") ||
+                   hasData("xemfg_tensor_cores_mask") || hasData("xemfg_scene_change_threshold") ||
+                   hasData("xemfg_hdr10_flag") || hasInt("xemfg_output_ring");
+  if (!any) return true;
+  if (engine != Engine::Xess || provider != "xemfg") {
+    error = "xemfg_* options only apply to vxessfg with provider=\"xemfg\"; this plugin is " +
+            std::string(engineName(engine)) +
+            (engine == Engine::Xess ? " (the default provider)" : "");
+    return false;
+  }
+  auto add = [&](const char* key, std::string value) {
+    config.xemfgOptions.emplace_back(key, std::move(value));
+  };
+
+  int err = 0;
+  const char* text = vsapi->mapGetData(in, "xemfg_model", 0, &err);
+  if (err == 0 && text && *text) {
+    const std::string value = lowerText(text);
+    if (value != "default" && value != "port") {
+      error = std::string("xemfg_model must be \"default\" (XeFG's 2x model) or \"port\" (MFG "
+                          "multi-frame model), got \"") + text + "\"";
+      return false;
+    }
+    add("XeFGModel", value);
+  }
+  err = 0;
+  const int64_t cores = vsapi->mapGetInt(in, "xemfg_tensor_cores", 0, &err);
+  if (err == 0) {
+    if (cores != 0 && cores != 1) {
+      error = "xemfg_tensor_cores must be 0 (off) or 1 (on, default), got " +
+              std::to_string(cores);
+      return false;
+    }
+    add("XeFGTensorCores", cores ? "on" : "off");
+  }
+  err = 0;
+  text = vsapi->mapGetData(in, "xemfg_tensor_cores_mask", 0, &err);
+  if (err == 0 && text && *text) {
+    const std::string value = lowerText(text);
+    char* end = nullptr;
+    const unsigned long mask = std::strtoul(value.c_str(), &end, 16);
+    if (!end || *end || value.size() > 6 || mask > 0x1fffful) {
+      error = std::string("xemfg_tensor_cores_mask must be a hex mask in 0..0x1ffff (which int8 "
+                          "layers run on tensor cores), got \"") + text + "\"";
+      return false;
+    }
+    add("XeFGTensorCoresMask", value);
+  }
+  err = 0;
+  text = vsapi->mapGetData(in, "xemfg_scene_change_threshold", 0, &err);
+  if (err == 0 && text && *text) {
+    const std::string value = lowerText(text);
+    if (value != "off" && value != "intel") {
+      char* end = nullptr;
+      const double threshold = std::strtod(value.c_str(), &end);
+      if (!end || *end || !(threshold >= 0.0 && threshold <= 1.0)) {
+        error = std::string("xemfg_scene_change_threshold must be \"off\" (default), \"intel\" "
+                            "(Intel's detector) or a number in 0..1, got \"") + text + "\"";
+        return false;
+      }
+    }
+    add("XeFGSceneChangeThreshold", value);
+  }
+  err = 0;
+  text = vsapi->mapGetData(in, "xemfg_hdr10_flag", 0, &err);
+  if (err == 0 && text && *text) {
+    const std::string value = lowerText(text);
+    if (value != "off" && value != "stock") {
+      error = std::string("xemfg_hdr10_flag must be \"off\" (default: the flag stays off) or "
+                          "\"stock\" (XeFG's own HDR10 handling), got \"") + text + "\"";
+      return false;
+    }
+    add("XeFGHdr10Flag", value);
+  }
+  err = 0;
+  const int64_t ring = vsapi->mapGetInt(in, "xemfg_output_ring", 0, &err);
+  if (err == 0) {
+    if (ring != 1 && ring != 2) {
+      error = "xemfg_output_ring must be 1 (XeFG's own single entry) or 2 (default ring), got " +
+              std::to_string(ring);
+      return false;
+    }
+    add("XeFGOutputRing", std::to_string(ring));
+  }
+  return true;
+}
+
 // LSFG (vlsfg) knobs, mirroring lsfg-vk's global/profile configuration:
 //   lsfg_perf         -> performance_mode: the +24 shader set with fewer intermediate layers
 //   lsfg_fp16         -> allow_fp16: the +48 half-precision shader set (Vulkan 1.2 shaderFloat16)
@@ -930,6 +1040,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
         !readSharpness(vsapi, in, engine, config, error) ||
         !readSrPreset(vsapi, in, engine, config, error) ||
         !readLsfgOptions(vsapi, in, engine, config, error) ||
+        !readXemfgOptions(vsapi, in, engine, provider, config, error) ||
         !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {
       fgError(vsapi, out, (FG_NS ": " + error).c_str());
       if (data->mvNode) vsapi->freeNode(data->mvNode);

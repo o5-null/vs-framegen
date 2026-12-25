@@ -26,6 +26,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 struct ID3D12GraphicsCommandList;
 struct ID3D12Device;
@@ -65,6 +67,9 @@ struct NgxProviderConfig {
   NgxChannel channel = NgxChannel::D3D12;
   // Filled when channel == Vulkan (the session's Vulkan runner supplies these handles).
   NgxVulkanDevice vulkan{};
+  // XeMfg only: [XeFG] key/value overrides (fg::Config::xemfgOptions) passed through the
+  // provider ABI's SetOption before D3D12Init; empty leaves MFGUnlocker's own defaults.
+  std::vector<std::pair<std::string, std::string>> xemfgOptions;
 };
 
 // One created DLSS-G feature. The provider owns the underlying NGX handle; the session treats it

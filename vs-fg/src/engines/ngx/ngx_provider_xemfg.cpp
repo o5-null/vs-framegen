@@ -53,6 +53,8 @@ struct XeMfgProviderApi {
   int32_t (*D3D12Evaluate)(ID3D12GraphicsCommandList*, void*, NVSDK_NGX_Parameter*);
   int32_t (*D3D12ReleaseFeature)(void*);
   int32_t (*D3D12Shutdown)(void);
+  // xemfg.opt.1 (fork): override one OptiScaler.ini [XeFG] setting before D3D12Init.
+  int32_t (*SetOption)(const char*, const char*);
 };
 static_assert(offsetof(XeMfgProviderApi, Refusal) == 56, "provider ABI: Refusal offset");
 static_assert(offsetof(XeMfgProviderApi, D3D12Init) == 64, "provider ABI: D3D12Init offset");
@@ -60,9 +62,11 @@ static_assert(offsetof(XeMfgProviderApi, D3D12CreateFeature) == 72, "provider AB
 static_assert(offsetof(XeMfgProviderApi, D3D12Evaluate) == 80, "provider ABI: Evaluate offset");
 static_assert(offsetof(XeMfgProviderApi, D3D12ReleaseFeature) == 88, "provider ABI: ReleaseFeature offset");
 static_assert(offsetof(XeMfgProviderApi, D3D12Shutdown) == 96, "provider ABI: Shutdown offset");
+static_assert(offsetof(XeMfgProviderApi, SetOption) == 104, "provider ABI: SetOption offset");
 constexpr uint32_t kXeMfgApiVersion = 1;
 constexpr uint32_t kXeMfgMaxGenerated = 5;
-// Bytes of the ABI this adapter needs (through D3D12Shutdown).
+// Bytes of the ABI this adapter needs (through D3D12Shutdown); SetOption is optional and checked
+// through `size` before use.
 constexpr uint32_t kXeMfgApiNeeded = uint32_t(offsetof(XeMfgProviderApi, D3D12Shutdown) + sizeof(void*));
 
 std::wstring baseNameOf(const std::wstring& path) {
@@ -117,6 +121,22 @@ class XeMfgProvider final : public NgxProvider {
     // and latches a process-wide refusal, so wait for the worker's first status publication
     // (xessAvailable:true) before initializing.
     if (!waitForRouteReady(error)) return false;
+    // Options must be in place before D3D12Init: MFGUnlocker reads the [XeFG] settings once, while
+    // it prepares the provider (model choice, tensor cores, scene detector, ...).
+    if (!config.xemfgOptions.empty()) {
+      if (!api_.SetOption) {
+        error = "vxessfg: provider xemfg: this MFGUnlocker.dll build does not take SetOption "
+                "(xemfg.opt.1); rebuild it from the fork to use xemfg_* options";
+        return false;
+      }
+      for (const auto& option : config.xemfgOptions) {
+        if (api_.SetOption(option.first.c_str(), option.second.c_str()) != 0) {
+          error = "vxessfg: provider xemfg: MFGUnlocker rejected option " + option.first +
+                  "=\"" + option.second + "\"";
+          return false;
+        }
+      }
+    }
     // The provider reports why it refuses to serve (missing/unsupported XeSS-FG pair, ...) before
     // any device work; surface that reason instead of a bare init failure.
     char reason[96] = {};
@@ -328,7 +348,12 @@ class XeMfgProvider final : public NgxProvider {
           } else {
             state.module = module;
             state.path = found;
-            state.api = *api;
+            // Copy only what the loaded DLL's ABI actually has: an older MFGUnlocker.dll (size 104)
+            // lacks the appended SetOption tail, which must stay null rather than read past it.
+            state.api = XeMfgProviderApi{};
+            const size_t apiBytes = api->size < sizeof(XeMfgProviderApi) ? api->size
+                                                                         : sizeof(XeMfgProviderApi);
+            std::memcpy(&state.api, api, apiBytes);
             state.ok = true;
           }
           if (!state.ok) FreeLibrary(module);

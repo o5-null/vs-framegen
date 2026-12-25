@@ -339,6 +339,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     pc.proxyDir = config.proxyDir;
     pc.log = config.log;
     pc.channel = NgxChannel::D3D12;
+    pc.xemfgOptions = config.xemfgOptions;
     if (!provider->activate(pc, error)) return false;
     ngxLease = mfgProvider ? ngxLeaseHandle() : nullptr;
   } else {
@@ -357,6 +358,7 @@ bool NgxSession::Impl::init(const Config& config, std::string& error) {
     pc.proxyDir = config.proxyDir;
     pc.log = config.log;
     pc.channel = NgxChannel::D3D12;
+    pc.xemfgOptions = config.xemfgOptions;
     if (!provider->activate(pc, error)) return false;
   }
 

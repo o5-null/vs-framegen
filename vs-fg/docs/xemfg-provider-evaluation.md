@@ -213,3 +213,41 @@
   `provider == "xemfg"` 时 XeSS 上限放宽到 6（未选 xemfg 仍为 4）。
   验证：multi=4/5/6 在 sintel 4 帧上分别产出 16/20/24 帧，每对 3/4/5 张生成帧均单调过渡且非复制；
   multi=7 报 `multi must be between 2 and 6 for the xess engine`。
+
+## 9. 自编译 fork 与 xemfg_* 选项（2026-12-25）
+
+- 原因：v1.8.1 的 `[XeFG]` 选项只在 `optiscaler_host.cpp` 的 `ReadXefgModel` / `ReadXefgIni`
+  里从「被识别为 OptiScaler 的模块同目录」的 `OptiScaler.ini` 读取，VapourSynth 进程没有
+  OptiScaler 模块，全部选项都读不到；原版 DLL 也没有任何选项 setter 导出。
+- fork：`repos/MFG-Unlocker`（基于 v1.8.1 本地提交之上；`repos/` 不进主仓库）。构建目录
+  `repos/MFG-Unlocker-build/build`（Ninja，`MFG_UNLOCK_BUILD_SINGLE_MODULE=ON`），生成器脚本
+  与 `build.ps1` 的 pin 已放宽到本机工具链（MSVC 14.44 / WinSDK 10.0.26100 / Vulkan SDK 1.4.350），
+  XeSS 程序集等 payload 从官方 DLL 的 RCDATA 资源重建；ampere 嵌入内核关闭。
+- 选项通道（ABI `xemfg.opt.1`，version 1 末尾追加字段）：
+  - `mfg_xemfg_provider.h` 结构体末尾追加 `int32_t (*SetOption)(const char* key, const char* value)`。
+  - `ngx_provider.cpp` 的 `SetOptionEntry` 转发到 `optiscaler_host::SetXefgOverride`。
+  - `optiscaler_host.cpp` 维护进程级覆盖表，`ReadXefgModel` 与 `ReadXefgIni` 先查覆盖再读 ini；
+    覆盖的 `XeFGModel` 在 `xess_mod.cpp` 记为 `model_source:"abi_override"`，`ProviderPortRequested`
+    按 ini 同等对待。必须在 `D3D12Init` 之前设置（选项在 `PrepareProvider` / `InstallProviderTensorCores`
+    里只读一次）。
+- 插件侧：`Config::xemfgOptions`（`fg_types.h`）由 `fg_create.cpp` 的 `readXemfgOptions` 从 vpy 参数解析，
+  经 `NgxProviderConfig::xemfgOptions` 在 `ngx_provider_xemfg.cpp` 的 `activate()` 里于 `D3D12Init`
+  前逐个调用 `SetOption`；旧 DLL 没有该字段时按 `size` 截断拷贝并报错拒绝选项。
+
+| vpy 参数 | ini 键 | 取值 |
+|---|---|---|
+| `xemfg_model` | `XeFGModel` | `"default"`（XeFG 2x 模型） / `"port"`（MFG 多帧模型，默认） |
+| `xemfg_tensor_cores` | `XeFGTensorCores` | `0` off / `1` on（默认） |
+| `xemfg_tensor_cores_mask` | `XeFGTensorCoresMask` | 16 进制 0..0x1ffff（默认 1ffff） |
+| `xemfg_scene_change_threshold` | `XeFGSceneChangeThreshold` | `"off"`（默认） / `"intel"` / 0..1 |
+| `xemfg_hdr10_flag` | `XeFGHdr10Flag` | `"off"`（默认） / `"stock"` |
+| `xemfg_output_ring` | `XeFGOutputRing` | `1`（XeFG 自身单条目） / `2`（默认环） |
+
+- 验证（sintel 4 帧，`multi=3`，日志 `C:\software\Python312\MFG-Unlocker\RTXMFG-python-*.log`）：
+  - 默认值：`host_unlock model:"ported_mfg_model"`、`d3d12_provider_ready model:"port"`、
+    `scene_change_detector mode:"off"`、`output_ring_patch depth:2`、`hdr10_flag_patch mode:"off"`。
+  - 传入上述选项后：`host_unlock model:"xefg_2x_model","model_source":"abi_override"`、
+    `d3d12_provider_ready model:"2x"`、`scene_change_detector setting:"0.5"`、
+    `output_ring_patch depth:1 setting:"1"`、`hdr10_flag_patch mode:"stock" setting:"stock"`；
+    生成帧仍为真实插值（中间相位非复制）。
+  - 非法值（model/cores/mask/threshold/hdr10/ring）与无 `provider="xemfg"` 时命名 `xemfg_*` 均在创建期报错。
