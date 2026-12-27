@@ -111,7 +111,14 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
   首对生成帧会退化成上一帧。会话首对先以 iteration=0、`cur` 放 layer0、`prev` 放 layer1
   跑一次预通道（与真实对同一对帧，只换层序），真实对从 iteration=1 开始（`cur` 进 layer1、
   `prev` 进 layer0）。实测不预热首对 blend_err≈0.0567，预热后 0.0010。
-- 限制：仅 CPU 路径（`Resident=1/2` 拒绝），GPU 驻留导出未实现。
+- GPU 驻留（`Resident=2`）：官方 lsfg-vk 4.0 管线支持（2026-12-27 起）：`Lsfg4VkPipeline` 在
+  `exportBuffers` 模式下把 upload（2 帧）与 readback 缓冲改为 `createExportableBuffer` 独占分配
+  （Win32 句柄导出给 CUDA 导入），`slotCount_=1`，`exportBufferHandles` 与 3.1 同构；`generateDevice`
+  首对先跑 iteration=0 预热（upload 已由 CUDA 写好 cur/prev）再从 iteration=1 跑真实对，与 CPU
+  路径一致。实测 4.0 的 GPU 驻留与 CPU 输出逐字节相同（R82 python 640x360 移动白条 12 帧
+  mean=0 max=0），1080p 每生成帧 9.38ms→4.98ms（约 1.9×）；真实 mpv（dev/mpv 互操作宿主，
+  `:gpu-in`）播放 48fps、丢帧 0。MAKO 备用 provider 仍仅 CPU（`gpuMode` 下直接报错要求
+  lsfg-vk.dll 的官方 4.0 着色器）。
 - 实测（RTX 3080，1080p，`.venv` python，multi=2）：首对 blend_err=0.0010、后续 0.0020–0.0023，
   init≈0.36s（驱动编译缓存后）；multi=3 + `lsfg_fp16=1` 六个中间帧全部通过（blend_err
   0.0015–0.0025）；`lsfg_flow=0.5` + `hdr10` + `pq` + `lsfg_perf=1` 组合通过；`lsfg_model=3.1`
@@ -145,7 +152,8 @@ performance=+24、half quality=+48、half performance=+72；`mipmaps` 与 `gener
 - 首对预热：4.0 用 `frameCopies[1-parity]` 作上一帧，会话首对源帧前先用 `prev` 作为当前帧单独跑一次
   parity=0 的预通道（相当于 MAKO 宿主的 `scheduleFrameHistory()`），该对本身在 parity=1 处理；不预热则首对
   与清零帧混合（实测 blend_err≈0.17）。
-- 首版限制（MAKO 路径，回退时生效）：仅 CPU 路径（`Resident=1/2` 拒绝）、仅 SDR sRGB（`lsfg_color_space`/`lsfg_transfer`
+- 首版限制（MAKO 路径，回退时生效）：仅 CPU 路径（`Resident=1/2` 拒绝：GPU 驻留需要 lsfg-vk.dll
+  的官方 4.0 着色器，MAKO 无导出缓冲）、仅 SDR sRGB（`lsfg_color_space`/`lsfg_transfer`
   非 srgb 拒绝）、没有 `lsfg_perf` / `lsfg_fp16` 变体（4.0 着色器集无这些变体）。
 - 实测（RTX 3080，1080p，`.venv` python）：首次翻译 32 个后 multi=2 全部通过（首对 blend_err 0.0040、
   其余 0.0024–0.0043）；缓存命中后不传 `lsfg_vkd3d` 仍通过（cache_hit=1, translated=0, cached=32,
@@ -190,6 +198,9 @@ GPU 已算完）、`rb_ms≈4.6–4.7`、`wall_ms≈4.6–4.7`。multi=2 无同�
   与导入，`lsfg_gpu_filter.cpp` 负责节奏组/切镜/输出帧。当前交接是主机同步版（CUDA 转换后
   `cuStreamSynchronize` 再跑 Vulkan 预/主通道，主通道完成后 CUDA 读回转换输出），尚未做跨 API
   时间线信号量异步化；`lanes>1` 在 GPU 路径被拒绝。
-- 验证：R82 python 跑 `vlsfg` CPU vs GPUUpload resident 对比（纯色 8 帧 multi=2 亮度逐帧一致；
-  移动方块 640x360 4 帧 multi=3 输出 12 帧 Y 平面逐像素 mean_diff=0 max=0），resident=1/2 拒绝
-  逻辑通过；R74 python 跑 `test/lsfg_test.py 2` CPU 路径通过（老核心打印退回 CPU warning）。
+- 验证：R82 python（dev/mpv/python.exe）跑 `vlsfg` CPU vs GPUUpload resident 对比：3.1 与 4.0 在
+  640x360 移动白条 6 帧 multi=2 下输出 12 帧逐字节相同（all_mean=0 all_max=0）；1080p 合成慢移
+  白条 12 帧 multi=2 每生成帧平均耗时（去掉首对预热与末帧 tail）：3.1 8.62ms→4.32ms、4.0
+  9.38ms→4.98ms（约 1.9–2.0×，GPU 路径计时不含主机回读）；真实 mpv 互操作宿主 `:gpu-in` 播放
+  3.1 与 4.0 均 48fps、drop/ddrop/vdrop=0。`resident=1/2` 拒绝逻辑通过；R74 python 跑
+  `test/lsfg_test.py 2` CPU 路径通过（老核心打印退回 CPU warning）。

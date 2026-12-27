@@ -30,11 +30,6 @@ bool Lsfg4VkPipeline::init(VkDeviceCtx* ctx, const Lsfg4VkShaderSet& shaders, ui
   width_ = width;
   height_ = height;
   opts_ = options;
-  if (opts_.exportBuffers) {
-    error = "LSFG 4.0 does not support the GPU-resident path (Resident=1/2) yet";
-    c_ = nullptr;
-    return false;
-  }
   flow_ = opts_.flow > 0.05f ? opts_.flow : 1.0f;
   opts_.flow = flow_;
   opts_.performance = false;  // 4.0 ships a single (quality) shader set
@@ -74,7 +69,8 @@ bool Lsfg4VkPipeline::init(VkDeviceCtx* ctx, const Lsfg4VkShaderSet& shaders, ui
     }
   }
 
-  slotCount_ = kSlots;
+  // GPU-resident mode exports a single readback slot (same reason as lsfg::Pipeline).
+  slotCount_ = opts_.exportBuffers ? 1 : kSlots;
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   pci.queueFamilyIndex = c_->family;
@@ -287,34 +283,46 @@ bool Lsfg4VkPipeline::createResources(std::string& error) {
   if (!makeUbo(uboPreBuf_, uboPreMem_, uboPre_)) return false;
   for (int i = 0; i < slotCount_; i++)
     if (!makeUbo(slots_[i].uboBuf, slots_[i].uboMem, slots_[i].ubo)) return false;
-  if (!c_->createBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        uploadBuf_, uploadMem_, error))
-    return false;
-  for (int i = 0; i < slotCount_; i++) {
-    Slot& s = slots_[i];
-    if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          s.readbackBuf, s.readbackMem, error) &&
-        !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          s.readbackBuf, s.readbackMem, error))
+  if (opts_.exportBuffers) {
+    // GPU-resident mode: CUDA imports these allocations and writes/reads them; no host mapping.
+    if (!c_->createExportableBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, uploadBuf_,
+                                    uploadMem_, error))
       return false;
+    if (!c_->createExportableBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    slots_[0].readbackBuf, slots_[0].readbackMem, error))
+      return false;
+  } else {
+    if (!c_->createBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          uploadBuf_, uploadMem_, error))
+      return false;
+    for (int i = 0; i < slotCount_; i++) {
+      Slot& s = slots_[i];
+      if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            s.readbackBuf, s.readbackMem, error) &&
+          !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            s.readbackBuf, s.readbackMem, error))
+        return false;
+    }
   }
-  void* ptr = nullptr;
-  if (vkMapMemory(c_->device, uploadMem_, 0, frameBytes_ * 2, 0, &ptr) != VK_SUCCESS) {
-    error = "map upload buffer failed";
-    return false;
-  }
-  upload_ = static_cast<uint8_t*>(ptr);
-  for (int i = 0; i < slotCount_; i++) {
-    Slot& s = slots_[i];
-    if (vkMapMemory(c_->device, s.readbackMem, 0, frameBytes_, 0, &ptr) != VK_SUCCESS) {
-      error = "map readback buffer failed";
+  if (!opts_.exportBuffers) {
+    void* ptr = nullptr;
+    if (vkMapMemory(c_->device, uploadMem_, 0, frameBytes_ * 2, 0, &ptr) != VK_SUCCESS) {
+      error = "map upload buffer failed";
       return false;
     }
-    s.readback = static_cast<uint8_t*>(ptr);
+    upload_ = static_cast<uint8_t*>(ptr);
+    for (int i = 0; i < slotCount_; i++) {
+      Slot& s = slots_[i];
+      if (vkMapMemory(c_->device, s.readbackMem, 0, frameBytes_, 0, &ptr) != VK_SUCCESS) {
+        error = "map readback buffer failed";
+        return false;
+      }
+      s.readback = static_cast<uint8_t*>(ptr);
+    }
   }
   return true;
 }
@@ -605,6 +613,23 @@ uint8_t* Lsfg4VkPipeline::uploadPrev() { return upload_ ? upload_ + frameBytes_ 
 uint8_t* Lsfg4VkPipeline::uploadCur() { return upload_; }
 const uint8_t* Lsfg4VkPipeline::readback(int slot) const {
   return (slot >= 0 && slot < slotCount_) ? slots_[slot].readback : nullptr;
+}
+
+bool Lsfg4VkPipeline::exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHandle,
+                                          std::string& error) {
+  uploadHandle = 0;
+  readbackHandle = 0;
+  if (!opts_.exportBuffers) {
+    error = "the LSFG 4.0 pipeline was not created in GPU-resident mode";
+    return false;
+  }
+  if (!c_->exportMemoryHandle(uploadMem_, uploadHandle, error)) return false;
+  if (!c_->exportMemoryHandle(slots_[0].readbackMem, readbackHandle, error)) {
+    CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(uploadHandle)));
+    uploadHandle = 0;
+    return false;
+  }
+  return true;
 }
 
 void Lsfg4VkPipeline::writeUbo(UniformBuffer* ubo, uint32_t iteration, float timestamp) {

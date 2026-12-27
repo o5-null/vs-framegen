@@ -19,14 +19,29 @@
   72.39 ms/对（55.3 fps），差距收窄到约 4%。
 - **初始化**：3.1 约 0.6 s，4.0 约 0.9 s（驱动编译缓存已热）；4.0 首次冷启动编译约 4–9 s。
 
+补充实测结论（同日稍晚，详见文末「后续实测」）：
+
+- **mpv 真实窗口端到端（1080p，multi=2，48 fps 目标）**：CPU 路径（`Resident=0` 模板）7 个配置
+  全部 48.0 fps 稳定、drop/ddrop/vdrop=0；GPU 驻留路径（`dev\mpv` 互操作宿主 + `:gpu-in`）3.1
+  与 4.0 同样 48.0 fps、丢帧 0。
+- **RGBS 输入路径（无 YUV 转换的 CPU 计时）**：1080p 最佳 3.1 `perf+fp16` 10.02 ms/对（199.7 fps），
+  4.0 默认 12.13 ms（164.8 fps）；4K 时 3.1 `perf+fp16` 29.40 ms（68.0 fps），4.0 fp32 33.75 ms
+  （59.3 fps）。RGBS 下 4K 的 `fp16` 对 3.1 有真实收益（quality −8.9%、perf −11.1%），4.0 无收益。
+- **画质差异**：慢镜头段 7 个配置 blend_err 都在 0.00214–0.00230，配置间输出几乎一致（互差 MAE
+  0.0002–0.0014）；快镜头段 blend_err 升到 0.049–0.051，配置间互差变大（3.1-q vs 4.0 MAE 0.0130，
+  3.1-q vs perf 0.0098，fp16 几乎无差 0.001）。blend_err 只衡量“接近线性混合”，不是真实画质。
+- **vlsfg GPU 驻留（新实现，3.1 与 4.0 官方 lsfg-vk 管线）**：1080p 合成输入下每生成帧
+  3.1 8.62→4.32 ms、4.0 9.38→4.98 ms（约 1.9–2.0×）；3.1/4.0 的 GPU 驻留输出与 CPU 输出逐字节
+  相同（12 帧 mean=max=0）。
+
 ## 测试环境与方法
 
 | 项 | 值 |
 | --- | --- |
-| 插件 | `E:\code\dlssg-vfi\vs-fg\bin\vlsfg.dll`，537088 B，2026-12-26 15:30:41 |
+| 插件 | 初测时 `E:\code\dlssg-vfi\vs-fg\bin\vlsfg.dll`，537088 B（2026-12-26 15:30）；后续实测时已重编为 544768 B（含 GPU 驻留 4.0） |
 | 着色器源 | `D:\SteamLibrary\steamapps\common\Lossless Scaling\lsfg-vk.dll`，3996160 B（含 3.1 与 4.0 官方 SPIR-V） |
 | 宿主 | `.venv\Scripts\python.exe`（VapourSynth R74，API 4.2）+ 自写 `bench_lsfg.py`，每个配置/轮次独立子进程 |
-| 路径 | vlsfg 只有 CPU 主线，无 GPU 驻留分支；`resident=0`（R74 下插件提示 API 4.2 只注册 CPU 路径） |
+| 路径 | 初测时 vlsfg 只有 CPU 主线（R74 宿主只注册 CPU 路径）；后续实测在 R82（`dev\mpv\python.exe`）下补测了 GPU 驻留路径 |
 | 输入 | 片源本身即目标分辨率 YUV420P8，直接喂 `ffms2` 帧（与 mpv 实际播放路径一致）；测试前预热源帧缓存，测量窗口内不再解码 |
 | 1080p 片源 | `E:\code\dlssg-vfi\media\sintel_trailer_1080p.mp4`，ffms2 核对 1920×1080 YUV420P8，start=90，32 源帧 |
 | 4K 片源 | `E:\code\dlssg-vfi\_scratch\vfg-cpu-4k5x-20261217\nsys2160\clip2160p.mkv`，ffms2 核对 3840×2160 YUV420P8，start=10，12 源帧 |
@@ -99,5 +114,110 @@
   1080p 约 10.5 ms/对，4K 约 43 ms/对，因此高分辨率下模型差距被压缩到 4% 左右。
 - GPU 采样（`nvidia-smi` 起止）：1080p 轮次 51%→64%、4K 轮次 51%→54%/54%→43%，显存约 4.9 GB
   基本不变（增量来自插件会话，占比小）；壁纸引擎等常驻占用导致 ±5% 级轮间波动，结论按 3 轮中位判断。
-- 未验证：mpv 真实窗口播放的端到端表现、RGBS 输入路径、画质差异（blend_err/视觉）以及 GPU 驻留
-  （vlsfg 无 GPU 驻留分支，仅 CPU 路径）。
+- 初测未覆盖项（mpv 真实窗口端到端、RGBS 输入路径、画质差异、GPU 驻留）已在文末「后续实测」
+  补齐：vlsfg 新增了 3.1/4.0 官方 lsfg-vk 管线的 GPU 驻留路径（4.0 MAKO 回退仍仅 CPU）。
+
+## 后续实测（2026-12-27 晚）
+
+### 1. mpv 真实窗口端到端（1080p，multi=2，48 fps）
+
+宿主：`E:\code\dlssg-vfi\dev\mpv\mpv.com`（`v0.41.0-950-g20cc7f1c1`，本地互操作构建，非官方
+shinchiro 包；支持 `vapoursynth:gpu-in`），真实窗口播放 `media\sintel_trailer_1080p.mp4`
+（start=10，4 s，`hwdec=vulkan`，`vo=gpu-next`）。CPU 路径用 `Resident=0` 的
+`VSFG_LSFG.vpy` 副本（`_bench_lsfg.vpy`），GPU 驻留路径用 `dev\mpv\portable_config\vs\VSFG_LSFG.vpy`
+（`Resident=2`）并加 `:gpu-in`。日志与 JSON 在 `_scratch\lsfg-perf-20261227\mpv\` 与 `mpv-gpu\`。
+
+CPU 路径（`--vf=vapoursynth=~~/vs/_bench_lsfg.vpy`）：
+
+| 配置 | wall_ms 中位 | eval_ms | up_ms | rb_ms | stat_fps_max | 末帧 fps | drop/ddrop/vdrop |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3.1-q | 14.29 | 2.98 | 8.68 | 2.19 | 48.0 | 47.52 | 0/0/0 |
+| 3.1-perf | 13.56 | 2.57 | 8.55 | 2.16 | 48.0 | 47.52 | 0/0/0 |
+| 3.1-fp16 | 14.26 | 2.92 | 8.75 | 2.23 | 48.0 | 47.52 | 0/0/0 |
+| 3.1-flow0.5 | 13.62 | 2.46 | 8.57 | 2.18 | 48.0 | 47.52 | 0/0/0 |
+| 4.0-fp32 | 15.89 | 4.29 | 9.12 | 2.24 | 48.0 | 47.52 | 0/0/0 |
+| 4.0-fp16 | 15.72 | 4.20 | 9.28 | 2.13 | 48.0 | 47.52 | 0/0/0 |
+| 4.0-flow0.5 | 15.21 | 3.43 | 9.42 | 2.25 | 48.0 | 47.52 | 0/0/0 |
+
+GPU 驻留路径（`--vf=vapoursynth=~~/vs/VSFG_LSFG.vpy:gpu-in`）：3.1 与 4.0 均
+`filter_failed=false`、`stat_fps_max=48.0`、末帧 47.52 fps、drop/ddrop/vdrop=0、rc=0。
+日志确认：`gpu-in: enabled 1920x1080 8-bit (NV12), 8 slots`、`GPU path enabled: 1920x1080 8-bit,
+VO Vulkan device, planes exported by vsxexport`、`gpu-in: 117 frames imported, 0 failed, ~1.0 ms/frame`、
+`gpu: 227 frames enqueued, 0 reordered`；vlsfg 会话 `resident=1`（3.1 init_ms≈410，4.0 init_ms≈167）。
+GPU 驻留路径插件不输出每帧 eval/up/rb 计时（日志为 `frame N src a/b slot 1 group g/1 gpu-resident
+pend P wait 0`），端到端只能看 mpv 的 fps/丢帧；逐帧性能见第 4 节的 python 计时。
+
+### 2. RGBS 输入路径（1080p / 4K，multi=2）
+
+复测原因：初测 YUV420P8 输入在 CPU 路径含每帧 CPU 侧 YUV→RGBA 打包（1080p 约 2 ms/帧、4K 约
+10 ms/帧），会盖住模型差异。RGBS 输入（VS `resize` 已转成浮点 RGB）时 vlsfg 打包只剩行拷贝，
+无 YUV 转换。为排除并行 GPU 负载干扰，本轮为串行 3 轮（`run_matrix.py --format rgb --rounds 3
+--outdir runs-rgb-clean`），结果如下。
+
+1080p RGBS：
+
+| 配置 | pair_ms | 范围 | fps | eval_ms |
+| --- | --- | --- | --- | --- |
+| 3.1-q-fp32 | 10.40 | 10.31–10.62 | 192.2 | 2.00 |
+| 3.1-perf-fp32 | 10.25 | 10.13–10.44 | 195.1 | 2.15 |
+| 3.1-q-fp16 | 10.41 | 10.23–10.72 | 192.2 | 2.17 |
+| 3.1-perf-fp16 | 10.02 | 9.88–10.23 | 199.7 | 1.72 |
+| 4.0-fp32 | 12.13 | 11.59–13.81 | 164.8 | 3.51 |
+| 4.0-fp16 | 12.38 | 11.79–12.77 | 161.6 | 3.38 |
+
+4K RGBS：
+
+| 配置 | pair_ms | 范围 | fps | eval_ms |
+| --- | --- | --- | --- | --- |
+| 3.1-q-fp32 | 33.03 | 31.53–33.92 | 60.5 | 8.27 |
+| 3.1-perf-fp32 | 33.09 | 31.85–35.08 | 60.4 | 7.14 |
+| 3.1-q-fp16 | 30.10 | 29.83–33.96 | 66.4 | 8.61 |
+| 3.1-perf-fp16 | 29.40 | 29.09–29.52 | 68.0 | 6.79 |
+| 4.0-fp32 | 33.75 | 33.42–47.18 | 59.3 | 10.16 |
+| 4.0-fp16 | 34.56 | 34.19–34.99 | 57.9 | 10.41 |
+
+解读：RGBS 下 pair_ms 比 YUV420P8 低 3–4 ms（1080p）与约 20 ms（4K），因为省掉了 CPU 打包里的
+YUV→RGBA。注意 bench 里 RGBS 转换由 VS `resize` 在缓存/预热阶段完成、不计入 pair_ms；真实播放
+时这步转换会落在 VS 线程上，是 RGBS 输入的实际代价。1080p RGBS 下 3.1 比 4.0 快约 18%，fp16 影响
+很小；4K RGBS 下 3.1 的 fp16 有真实收益（quality −8.9%，perf −11.1%），4.0 的 fp16 无收益。
+
+### 3. 画质差异（blend_err 与配置间互差）
+
+复测脚本 `quality_diff.py`（`.venv` + numpy + ffms2），取 `sintel_trailer_1080p.mp4` 两个片段：
+慢镜头 start=90、快镜头 start=734，每配置各 8 源帧 multi=2，比较生成帧与前后源帧线性混合的误差
+（blend_err）以及配置间生成帧的平均绝对差（MAE，0–1 尺度）。原始数据在 `_scratch\lsfg-perf-20261227\quality\`。
+
+| 配置 | 慢段 blend_err | 快段 blend_err |
+| --- | --- | --- |
+| 3.1-q-fp32 | 0.00230 | 0.04903 |
+| 3.1-q-fp16 | 0.00229 | 0.04907 |
+| 3.1-q-flow0.5 | 0.00218 | 0.04948 |
+| 3.1-perf | 0.00220 | 0.05055 |
+| 4.0-fp32 | 0.00219 | 0.05035 |
+| 4.0-fp16 | 0.00219 | 0.05041 |
+| 4.0-flow0.5 | 0.00214 | 0.05047 |
+
+快段配置间互差 MAE：3.1-q vs 4.0 0.01304；3.1-q vs perf 0.00983；3.1-q vs flow0.5 0.00668；
+3.1-q vs fp16 0.00098；4.0 fp32 vs fp16 0.00118；4.0 fp32 vs flow0.5 0.00427；3.1-perf vs 4.0 0.01112。
+慢段：3.1-q vs 4.0 0.00137；3.1-q vs perf 0.00097；q vs fp16 0.00026；4.0 fp32 vs fp16 0.00023。
+结论：同模型下 fp16 与 fp32 几乎无画质差；perf 与 flow 降档在快镜头下与 quality 的差异明显增大；
+4.0 与 3.1 在快镜头下差异最大。注意 blend_err 只是“接近线性混合”的度量，不是真实画质指标。
+
+### 4. vlsfg GPU 驻留（3.1 与 4.0 官方 lsfg-vk 管线）
+
+- 实现：`Lsfg4VkPipeline` 增加 `exportBuffers` 模式（upload 2 帧、readback 1 帧改为
+  `createExportableBuffer` 独占分配并导出 Win32 句柄，`slotCount_=1`），`exportBufferHandles`
+  与 3.1 同构；`generateDevice` 首对先跑 iteration=0 预热再从 iteration=1 跑真实对。MAKO 备用
+  回退在 `gpuMode` 下直接报错（要求 lsfg-vk.dll 的官方 4.0 着色器）。`lsfg_session.cpp` 移除
+  4.0 `gpuMode` 拒绝。
+- 顺带修复：`vs-fg\src\common\fg_create.cpp` 的 `readProvider` 在无 `provider` 文本时只给
+  dlss/xess 设默认值，其它引擎（含 lsfg/fsr4）会落入“provider only applies to vdlssg …”错误；
+  已补 `return true` 让无 provider 选项的引擎忽略该参数（该文件同时含用户未提交的 mfg/xemfg WIP）。
+- 正确性：`gpu_resident_test.py`（`dev\mpv\python.exe`，VS R82，640×360 YUV420P8 移动白条 6 帧
+  multi=2）CPU `resident=1` 与 `std.GPUUpload` + `resident=2` 对比，3.1 与 4.0 输出 12 帧逐字节
+  相同（all_mean=0.0000，all_max=0）。
+- 性能：`gpu_resident_bench.py`（`dev\mpv\python.exe`，1920×1080 合成慢移白条 12 帧 multi=2，
+  `get_frame` 循环计时，GPU 路径不含主机回读，剔除末帧 tail）：3.1 每生成帧 8.62 ms → 4.32 ms
+  （约 2.0×）；4.0 9.38 ms → 4.98 ms（约 1.9×）。CPU 路径相邻帧交替出现 14–16 ms 与 1.5–2 ms，
+  是 HostScheduler 两槽环把预通道与解包重叠所致，均值取稳。
+- 真实 mpv 互操作宿主 `:gpu-in` 播放结果见第 1 节：3.1 与 4.0 均 48 fps、丢帧 0。

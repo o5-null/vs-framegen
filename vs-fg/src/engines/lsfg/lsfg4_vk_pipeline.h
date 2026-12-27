@@ -43,6 +43,9 @@ class Lsfg4VkPipeline {
   uint8_t* uploadCur();
   const uint8_t* readback(int slot = 0) const;
   VkDeviceSize frameBytes() const { return frameBytes_; }
+  // GPU-resident mode: export the upload/readback allocations as Win32 handles for CUDA import
+  // (mirrors lsfg::Pipeline::exportBufferHandles).
+  bool exportBufferHandles(uint64_t& uploadHandle, uint64_t& readbackHandle, std::string& error);
 
   bool runPrePass(uint32_t iteration, std::string& error);
   bool submitPrePass(uint32_t iteration, std::string& error);

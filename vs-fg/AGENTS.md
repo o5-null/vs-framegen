@@ -14,9 +14,9 @@ VapourSynth 帧生成插件组源码：六个引擎、七个发布 DLL（ANR 的
 | `bin\` | 编译产物：`vdlssg.dll` `vxessfg.dll` `vvfg.dll` `vfsr4.dll` `vanr.dll` `vanrvk.dll` `vflyhigh.dll` 等，**不入库** |
 | `bin\dlss45\` `bin\xessfg\` `bin\vfg\` `bin\fsr4\` `bin\anr\` `bin\flyhigh\` | 引擎包（随 DLL 同级布局；插件按 `<DLL 目录>\<引擎>` 找） |
 | `docs\` | 架构、日志规范、引擎对比、GPU 驻留笔记（`vdlssg-gpu-resident.md`、`vvfg-gpu-resident.md`） |
-| `test\` | `mf6.vpy`、`vfg4.vpy`、`xess4.vpy`、`fsr4.vpy`、`all_engines.py`、`smoke.py` 等 |
+| `test\` | `VSFG_DLSSG.vpy`、`VSFG_XESSFG.vpy`、`VSFG_VFG.vpy`、`VSFG_FSR4.vpy`、`VSFG_FLYHIGH.vpy`、`VSFG_LSFG.vpy`、`VSFG_ANR.vpy`、`all_engines.py`、`smoke.py` 等 |
 | `dist\` | 交付归档 `vs-framegen-<版本>.zip`（发布时由 release 流程生成） |
-| `mpv\` | 旧 mpv-lazy 用模板（历史参考，现用模板在 `..\k7sfunc\mpv\portable_config\vs\`） |
+| `mpv\` | mpv 直连 VS 模板 `VSFG_*.vpy`（每个引擎一个，不经过 k7，按 `vs-plugins\` 布局找插件）；`k7f_*.lua` 为旧 k7 前端参考（现用 k7 模板在 `..\k7sfunc\mpv\portable_config\vs\`） |
 
 ## 构建
 
@@ -32,7 +32,7 @@ build.bat
 ```
 
 - GPU 分支自动判定：`VS_R82_INCLUDE\VSVulkan4.h`、cuda.h、nvcc 都在才编
-  `vdlssg`/`vxessfg`/`vvfg` 的 GPU 驻留分支（`FG_RESIDENT_BUILD`）；缺任一退回 CPU-only 构建。
+  `vdlssg`/`vxessfg`/`vvfg`/`vlsfg` 的 GPU 驻留分支（`FG_RESIDENT_BUILD`）；缺任一退回 CPU-only 构建。
 - 单独编某个目标用 `build.bat <目标>`（如 `build.bat vvfg`，可给多个）；目标清单在
   `src\CMakeLists.txt`。构建树在 `vs-fg\obj\ninja\`（已忽略），改一个文件只重编它并重新链接。
 - 构建产物在 `bin\`；**不要提交 DLL/引擎包**（.gitignore 已挡）。
@@ -46,8 +46,10 @@ build.bat
   （`getVulkanAPI`、`VSVulkanCoreInfo`、`addBorrow`、`VSVulkanExportedSemaphore`）、`vfg_bridge*.cpp`、
   `vsgpu_cu.cpp`；需要 API 4.3/R82 与能接 GPU 帧的宿主。
 - `Resident` 语义（见 `src\common\fg_create.cpp`）：`0`（默认）= 自动跟随 clip，GPU 帧强制走设备路径、
-  CPU 帧走 CPU 路径；`1` = 强制 CPU 路径；`2` = 强制 GPU 驻留路径。仅带 GPU 驻留桥的引擎
-  （`dlss`/`vfg`）接受该参数，其它引擎传入会报错。
+  CPU 帧走 CPU 路径；`1` = 强制 CPU 路径；`2` = 强制 GPU 驻留路径。带 GPU 驻留桥的引擎
+  （`dlss`/`xess`/`vfg`/`lsfg`）接受该参数，其它引擎传入会报错；`dlss`（含 `provider=mfg`）与
+  `xess`（含 `provider=xemfg`）的 D3D12/Vulkan 两条 NGX 通道均支持 GPU 驻留；`lsfg` 的 3.1 与
+  4.0 官方 lsfg-vk 管线支持 GPU 驻留（4.0 MAKO 备用回退仅 CPU）。
 
 判错方向时先读 `..\AGENT.md`「两条路径」与 `docs\vdlssg-gpu-resident.md` / `docs\vvfg-gpu-resident.md`。
 测试报告必须写清宿主、`Resident` 值、脚本名。
@@ -58,6 +60,8 @@ build.bat
   它从 stage 装配，DLL 来自 `sources.lock.json` 锁的归档或本地 stage）；
   GPU 驻留包同步到 `..\vk-interop\dev\mpv-playkit-resident\vs-plugins\`（`vk-interop\build.ps1 -Target engines` 会自动发）。
 - 测试脚本 `test\all_engines.py` 四引擎各起子进程跑一遍；`test\smoke.py` 冒烟。
+- 每个引擎都要有一个独立的 `.vpy` 测试脚本（`test\VSFG_DLSSG.vpy`、`VSFG_XESSFG.vpy`、`VSFG_VFG.vpy`、`VSFG_FSR4.vpy`、`VSFG_FLYHIGH.vpy`、`VSFG_LSFG.vpy`、`VSFG_ANR.vpy`），方便单独测试。
+- VS 环境（mpv 里也如此）的 vpy 直接通过 VapourSynth 的 `LoadPlugin` 调用本仓库插件，不经过 k7；不要走 k7 封装。命名统一用 `VSFG_<引擎>.vpy` 前缀，与 k7 的 `MEMC_*.vpy` 区分开。
 - VapourSynth R82 核 python：`C:\msys64\clang64\bin\python.exe`；R74：`.venv\Scripts\python.exe`。
 - 帧生成插件必须显式 `LoadPlugin`，禁止被 `VAPOURSYNTH_EXTRA_PLUGIN_PATH` autoload（见 `..\vk-interop\AGENTS.md`）。
 

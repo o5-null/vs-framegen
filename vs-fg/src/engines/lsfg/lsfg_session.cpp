@@ -349,8 +349,9 @@ struct HostPipeline {
     }
   }
   bool exportBufferHandles(uint64_t& upload, uint64_t& readback, std::string& error) {
-    if (is4()) {
-      error = "GPU-resident export is not available for lsfg_model=4.0";
+    if (kind == kVk4) return p4v.exportBufferHandles(upload, readback, error);
+    if (kind == kMako) {
+      error = "GPU-resident export is not available for the MAKO LSFG 4.0 fallback";
       return false;
     }
     return p31.exportBufferHandles(upload, readback, error);
@@ -527,10 +528,6 @@ struct LsfgSession::Impl : fg::HostSession {
     Lsfg4VkShaderSet vkShaders;
     std::string vkShaderError;
     if (model4) {
-      if (gpuMode) {
-        error = "lsfg_model=4.0 does not support the GPU-resident path (Resident=1/2) yet";
-        return false;
-      }
       if (fileExists(options.dllPath) &&
           loadLsfg4VkShaders(options.dllPath, options.pipe.halfPrecision, vkShaders,
                              vkShaderError)) {
@@ -538,6 +535,13 @@ struct LsfgSession::Impl : fg::HostSession {
       } else {
         if (!fileExists(options.dllPath)) {
           vkShaderError = "lsfg-vk.dll not found at " + wideToUtf8(options.dllPath);
+        }
+        if (gpuMode) {
+          // The MAKO Lossless.dll fallback has no exported buffers: the GPU-resident path needs the
+          // official 4.0 shader set from lsfg-vk.dll.
+          error = "lsfg_model=4.0 GPU-resident path (Resident=1/2) needs the official 4.0 shaders in "
+                  "lsfg-vk.dll: " + vkShaderError;
+          return false;
         }
         // Fall back to the MAKO provider; validate its narrower option support first.
         if (options.pipe.performance || options.pipe.halfPrecision) {
@@ -602,10 +606,11 @@ struct LsfgSession::Impl : fg::HostSession {
       if (provider == HostPipeline::kVk4) {
         FGLOG_I("vlsfg",
                 "session: model=4.0 provider=lsfg-vk size=%ux%u flow=%.2f fp16=%d color=%u "
-                "transfer=%u shaders=%u passes=%u iters=%u init_ms=%.1f",
+                "transfer=%u shaders=%u passes=%u iters=%u resident=%d init_ms=%.1f",
                 width, height, options.pipe.flow, int(options.pipe.halfPrecision),
                 options.pipe.colorSpace, options.pipe.transferFunction, pipeline.p4v.shaderCount(),
-                pipeline.p4v.passCount(), pipeline.p4v.iterationLimit(), nowMs() - t0);
+                pipeline.p4v.passCount(), pipeline.p4v.iterationLimit(), int(gpuMode),
+                nowMs() - t0);
       } else if (provider == HostPipeline::kMako) {
         FGLOG_I("vlsfg",
                 "session: model=4.0 provider=mako size=%ux%u flow=%.2f color=%u transfer=%u passes=%u "
@@ -805,6 +810,17 @@ bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t p
         error = "LSFG pre-pass (priming) failed: " + pipeError;
         return false;
       }
+    }
+    if (s.iteration == 0 && s.pipeline.kind == HostPipeline::kVk4) {
+      // Seed iteration 0 with the first pair itself (the upload buffer already holds cur/prev from
+      // the CUDA stage): gives the temporal flow history a real field before the pair's own
+      // pre-pass runs at iteration 1 with the parity swapped, same as hostPreparePair.
+      if (!s.pipeline.runPrePass(0, pipeError)) {
+        s.pairValid = false;
+        error = "LSFG 4.0 pre-pass (priming) failed: " + pipeError;
+        return false;
+      }
+      s.iteration = 1;
     }
     if (!s.pipeline.runPrePass(s.iteration, pipeError)) {
       s.pairValid = false;
