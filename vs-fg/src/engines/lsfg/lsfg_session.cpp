@@ -15,6 +15,7 @@
 #include "engines/lsfg/lsfg_pipeline.h"
 #include "engines/lsfg/lsfg_vk.h"
 #include "common/row_pack.h"
+#include "common/row_pool.h"
 #include "common/yuv.h"
 
 #include <windows.h>
@@ -228,28 +229,35 @@ std::string adapterKeyOf(const fg::Config& config) {
 
 // One source frame (RGBS float planes or planar YUV) into RGBA8, alpha opaque. Same packing as the
 // FlyHigh session: HDR transfers are not decoded here, code values go to the 8-bit engine directly.
+// Rows are independent, so the shared row pool splits the frame into bands: packing is memory bound
+// (YUV -> float RGB -> RGBA8) and was the largest host-side cost of the CPU path at 1080p/4K.
 void packFrame(const fg::PlaneView& src, const fg::ColorFormat& format, uint32_t w, uint32_t h,
                uint8_t* dst) {
   const size_t rowBytes = size_t(w) * 4;
   if (!format.isYuv()) {
-    for (uint32_t y = 0; y < h; y++) {
-      const float* r = reinterpret_cast<const float*>(src.data[0] + ptrdiff_t(y) * src.stride[0]);
-      const float* g = reinterpret_cast<const float*>(src.data[1] + ptrdiff_t(y) * src.stride[1]);
-      const float* b = reinterpret_cast<const float*>(src.data[2] + ptrdiff_t(y) * src.stride[2]);
-      fg::packRow(r, g, b, reinterpret_cast<unsigned*>(dst + size_t(y) * rowBytes), w, true);
-    }
+    vdlssg::parallelRows(h, [&](uint32_t y0, uint32_t y1) {
+      for (uint32_t y = y0; y < y1; y++) {
+        const float* r = reinterpret_cast<const float*>(src.data[0] + ptrdiff_t(y) * src.stride[0]);
+        const float* g = reinterpret_cast<const float*>(src.data[1] + ptrdiff_t(y) * src.stride[1]);
+        const float* b = reinterpret_cast<const float*>(src.data[2] + ptrdiff_t(y) * src.stride[2]);
+        fg::packRow(r, g, b, reinterpret_cast<unsigned*>(dst + size_t(y) * rowBytes), w, true);
+      }
+    });
     return;
   }
   fg::ColorFormat plain = format;
   plain.transfer = 2;
   const fg::YuvQuant quant = fg::yuvQuant(plain.bits, plain.fullRange);
   const fg::YuvCoefficients co = fg::yuvCoefficients(plain.matrix);
-  std::vector<float> r(w), g(w), b(w);
-  for (uint32_t y = 0; y < h; y++) {
-    fg::yuvRowToRgb(src, plain, int(w), int(h), int(y), quant, co, r.data(), g.data(), b.data());
-    fg::packRow(r.data(), g.data(), b.data(), reinterpret_cast<unsigned*>(dst + size_t(y) * rowBytes),
-                w, true);
-  }
+  vdlssg::parallelRows(h, [&](uint32_t y0, uint32_t y1) {
+    // Per-band scratch: each worker band converts one row at a time through float RGB.
+    std::vector<float> r(w), g(w), b(w);
+    for (uint32_t y = y0; y < y1; y++) {
+      fg::yuvRowToRgb(src, plain, int(w), int(h), int(y), quant, co, r.data(), g.data(), b.data());
+      fg::packRow(r.data(), g.data(), b.data(), reinterpret_cast<unsigned*>(dst + size_t(y) * rowBytes),
+                  w, true);
+    }
+  });
 }
 
 // One RGBA8 frame from the engine into the caller's planes (float RGBS, or planar YUV through the
@@ -258,39 +266,165 @@ void unpackFrame(const uint8_t* src, const fg::ColorFormat& format, uint32_t w, 
                  const fg::PlaneSink& out) {
   const size_t rowBytes = size_t(w) * 4;
   if (!format.isYuv()) {
-    for (uint32_t y = 0; y < h; y++) {
-      const uint8_t* in = src + size_t(y) * rowBytes;
-      float* r = reinterpret_cast<float*>(out.data[0] + ptrdiff_t(y) * out.stride[0]);
-      float* g = reinterpret_cast<float*>(out.data[1] + ptrdiff_t(y) * out.stride[1]);
-      float* b = reinterpret_cast<float*>(out.data[2] + ptrdiff_t(y) * out.stride[2]);
-      fg::unpackRow(reinterpret_cast<const unsigned*>(in), r, g, b, w, true);
-    }
+    vdlssg::parallelRows(h, [&](uint32_t y0, uint32_t y1) {
+      for (uint32_t y = y0; y < y1; y++) {
+        const uint8_t* in = src + size_t(y) * rowBytes;
+        float* r = reinterpret_cast<float*>(out.data[0] + ptrdiff_t(y) * out.stride[0]);
+        float* g = reinterpret_cast<float*>(out.data[1] + ptrdiff_t(y) * out.stride[1]);
+        float* b = reinterpret_cast<float*>(out.data[2] + ptrdiff_t(y) * out.stride[2]);
+        fg::unpackRow(reinterpret_cast<const unsigned*>(in), r, g, b, w, true);
+      }
+    });
     return;
   }
   fg::ColorFormat plain = format;
   plain.transfer = 2;
   fg::YuvRowWriter writer;
   writer.bind(out, plain, int(w), int(h));
-  const int subH = format.subH;
-  std::vector<float> rgb(size_t(w) * 3 * size_t(subH));
-  const float* rows[6] = {};
-  for (int cy = 0; cy < writer.chromaRows(); cy++) {
-    int count = 0;
-    for (int dy = 0; dy < subH; dy++) {
-      const uint32_t y = uint32_t(cy) * uint32_t(subH) + uint32_t(dy);
-      if (y >= h) break;
-      const uint8_t* in = src + size_t(y) * rowBytes;
-      float* r = rgb.data() + size_t(count) * 3 * size_t(w);
-      float* g = r + w;
-      float* b = r + size_t(w) * 2;
-      fg::unpackRow(reinterpret_cast<const unsigned*>(in), r, g, b, w, true);
-      rows[count * 3 + 0] = r;
-      rows[count * 3 + 1] = g;
-      rows[count * 3 + 2] = b;
-      count++;
+  const uint32_t subH = uint32_t(format.subH);
+  // 8-bit 4:2:0 SDR: the packed RGBA8 -> YUV420 AVX2 path reads the RGBA rows directly (no float RGB
+  // rows through memory). Odd heights keep their single last luma row on the generic path below.
+  const bool packedFast = plain.bits == 8 && plain.subW == 2 && plain.subH == 2 && w >= 8;
+  vdlssg::parallelRows(uint32_t(writer.chromaRows()), [&](uint32_t c0, uint32_t c1) {
+    std::vector<float> rgb(size_t(w) * 3 * size_t(subH));
+    for (uint32_t cy = c0; cy < c1; cy++) {
+      const uint32_t y0 = cy * uint32_t(format.subH);
+      if (packedFast && y0 + 1 < h) {
+        writer.writeBlock8Bit420PackedAvx2(
+            int(cy), reinterpret_cast<const unsigned*>(src + size_t(y0) * rowBytes),
+            reinterpret_cast<const unsigned*>(src + size_t(y0 + 1) * rowBytes), true);
+        continue;
+      }
+      const float* rows[6] = {};
+      int count = 0;
+      for (uint32_t dy = 0; dy < subH; dy++) {
+        const uint32_t y = y0 + dy;
+        if (y >= h) break;
+        const uint8_t* in = src + size_t(y) * rowBytes;
+        float* r = rgb.data() + size_t(count) * 3 * size_t(w);
+        float* g = r + w;
+        float* b = r + size_t(w) * 2;
+        fg::unpackRow(reinterpret_cast<const unsigned*>(in), r, g, b, w, true);
+        rows[count * 3 + 0] = r;
+        rows[count * 3 + 1] = g;
+        rows[count * 3 + 2] = b;
+        count++;
+      }
+      writer.writeBlock(int(cy), rows, count);
     }
-    writer.writeBlock(cy, rows, count);
+  });
+}
+
+// ── GPU YUV fast path (lsfg_yuv_convert.h) ──────────────────────────────────────────────────────
+// When the source is 8-bit 4:2:0 with left-sited chroma (shiftX == 0: chromaLocation 0 or 2) the
+// conversion runs on the GPU instead of the host: the upload slot holds the source planes packed
+// row by row (rows padded to 4 bytes) and the readback buffer holds the generated frame in the same
+// packed layout, so both host sides reduce to row copies. Any other format keeps the CPU path.
+bool yuvGpuFast(const fg::ColorFormat& format) {
+  return format.isYuv() && format.bits == 8 && format.subW == 2 && format.subH == 2 &&
+         (format.chromaLocation == 0 || format.chromaLocation == 2);
+}
+
+// VFG_LSFG_YUV_GPU overrides the GPU conversion (A/B verification and debugging):
+// 0 = host RGBA8 conversion both ways, 1/unset = GPU both ways, 2 = GPU upload, host readback.
+bool yuvGpuEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("VFG_LSFG_YUV_GPU");
+    return !v || std::atoi(v) != 0;
+  }();
+  return on;
+}
+
+YuvConvertParams yuvConvertParams(const fg::ColorFormat& format) {
+  fg::ColorFormat plain = format;
+  plain.transfer = 2;  // code values, same as packFrame/unpackFrame
+  const fg::YuvQuant q = fg::yuvQuant(plain.bits, plain.fullRange);
+  const fg::YuvCoefficients co = fg::yuvCoefficients(plain.matrix);
+  YuvConvertParams p;
+  p.kr = co.kr;
+  p.kg = co.kg;
+  p.kb = co.kb;
+  p.lumaOffset = q.lumaOffset;
+  p.lumaScale = q.lumaScale;
+  p.chromaOffset = q.chromaOffset;
+  p.chromaScale = q.chromaScale;
+  p.lumaOutOffset = q.lumaOutOffset;
+  p.lumaOutScale = q.lumaOutScale;
+  p.chromaOutOffset = q.chromaOutOffset;
+  p.chromaOutScale = q.chromaOutScale;
+  p.shiftY = format.chromaLocation == 2 ? 1.0f : 0.0f;
+  return p;
+}
+
+// Packed layout shared with the conversion shaders (lsfg_yuv_shaders.h / lsfg_yuv_convert.cpp).
+struct YuvPackedLayout {
+  uint32_t yStride, cw, ch, cwStride;
+  size_t uOff, vOff;
+};
+
+YuvPackedLayout yuvPackedLayout(uint32_t w, uint32_t h) {
+  YuvPackedLayout l{};
+  l.yStride = (w + 3u) & ~3u;
+  l.cw = (w + 1u) / 2u;
+  l.ch = (h + 1u) / 2u;
+  l.cwStride = (l.cw + 3u) & ~3u;
+  l.uOff = size_t(l.yStride) * h;
+  l.vOff = l.uOff + size_t(l.cwStride) * l.ch;
+  return l;
+}
+
+// Copies rows [r0, r1) of one plane. When both sides share a stride the band is one contiguous
+// copy: VapourSynth frames are usually row-aligned to the packed stride already (64-byte rows for
+// widths that are a multiple of 64), so one memcpy per band replaces a row-by-row loop.
+void copyPlaneRows(uint8_t* dst, ptrdiff_t dstStride, const uint8_t* src, ptrdiff_t srcStride,
+                   uint32_t rowBytes, uint32_t r0, uint32_t r1, bool contig) {
+  if (r1 <= r0) return;
+  if (contig) {
+    std::memcpy(dst + ptrdiff_t(r0) * dstStride, src + ptrdiff_t(r0) * srcStride,
+                size_t(r1 - r0) * size_t(dstStride));
+    return;
   }
+  for (uint32_t row = r0; row < r1; row++) {
+    std::memcpy(dst + ptrdiff_t(row) * dstStride, src + ptrdiff_t(row) * srcStride, rowBytes);
+  }
+}
+
+// Source planes -> packed YUV upload slot (row copies only).
+void packFrameYuv(const fg::PlaneView& src, uint32_t w, uint32_t h, uint8_t* dst) {
+  const YuvPackedLayout l = yuvPackedLayout(w, h);
+  uint8_t* y = dst;
+  uint8_t* u = dst + l.uOff;
+  uint8_t* v = dst + l.vOff;
+  const bool yContig = src.stride[0] == ptrdiff_t(l.yStride);
+  const bool cContig =
+      src.stride[1] == ptrdiff_t(l.cwStride) && src.stride[2] == ptrdiff_t(l.cwStride);
+  vdlssg::parallelRows(h, [&](uint32_t r0, uint32_t r1) {
+    copyPlaneRows(y, ptrdiff_t(l.yStride), src.data[0], src.stride[0], w, r0, r1, yContig);
+    const uint32_t c1 = std::min(r1, l.ch);
+    if (r0 < c1) {
+      copyPlaneRows(u, ptrdiff_t(l.cwStride), src.data[1], src.stride[1], l.cw, r0, c1, cContig);
+      copyPlaneRows(v, ptrdiff_t(l.cwStride), src.data[2], src.stride[2], l.cw, r0, c1, cContig);
+    }
+  });
+}
+
+// Packed YUV readback -> caller's planes (row copies only).
+void unpackFrameYuv(const uint8_t* src, uint32_t w, uint32_t h, const fg::PlaneSink& out) {
+  const YuvPackedLayout l = yuvPackedLayout(w, h);
+  const uint8_t* y = src;
+  const uint8_t* u = src + l.uOff;
+  const uint8_t* v = src + l.vOff;
+  const bool yContig = out.stride[0] == ptrdiff_t(l.yStride);
+  const bool cContig =
+      out.stride[1] == ptrdiff_t(l.cwStride) && out.stride[2] == ptrdiff_t(l.cwStride);
+  vdlssg::parallelRows(h, [&](uint32_t r0, uint32_t r1) {
+    copyPlaneRows(out.data[0], out.stride[0], y, ptrdiff_t(l.yStride), w, r0, r1, yContig);
+    const uint32_t c1 = std::min(r1, l.ch);
+    if (r0 < c1) {
+      copyPlaneRows(out.data[1], out.stride[1], u, ptrdiff_t(l.cwStride), l.cw, r0, c1, cContig);
+      copyPlaneRows(out.data[2], out.stride[2], v, ptrdiff_t(l.cwStride), l.cw, r0, c1, cContig);
+    }
+  });
 }
 
 // Dispatches to whichever shader generation the session was built for:
@@ -313,6 +447,39 @@ struct HostPipeline {
   uint8_t* uploadPrev() {
     return kind == kVk4 ? p4v.uploadPrev() : (kind == kMako ? p40->uploadPrev() : p31.uploadPrev());
   }
+  uint8_t* uploadSlot(int slot) {
+    return kind == kVk4 ? p4v.uploadSlot(slot) : (kind == kMako ? p40->uploadSlot(slot) : p31.uploadSlot(slot));
+  }
+  void setUploadCurSlot(int slot) {
+    if (kind == kVk4) {
+      p4v.setUploadCurSlot(slot);
+    } else if (kind == kMako) {
+      p40->setUploadCurSlot(slot);
+    } else {
+      p31.setUploadCurSlot(slot);
+    }
+  }
+  bool gpuYuvAvailable() const {
+    if (kind == kVk4) return p4v.gpuYuvAvailable();
+    if (kind == kMako) return false;  // MAKO fallback keeps the host RGBA8 conversion
+    return p31.gpuYuvAvailable();
+  }
+  void setYuvConvert(bool uploadYuv, bool readbackYuv, const YuvConvertParams& params) {
+    if (kind == kVk4) {
+      p4v.setYuvConvert(uploadYuv, readbackYuv, params);
+    } else if (kind == k31) {
+      p31.setYuvConvert(uploadYuv, readbackYuv, params);
+    }
+  }
+  void setYuvReusePrev(bool reuse) {
+    if (kind == kVk4) {
+      p4v.setYuvReusePrev(reuse);
+    } else if (kind == kMako) {
+      if (p40) p40->setYuvReusePrev(reuse);
+    } else {
+      p31.setYuvReusePrev(reuse);
+    }
+  }
   const uint8_t* readback(int slot) const {
     return kind == kVk4 ? p4v.readback(slot) : (kind == kMako ? p40->readback(slot) : p31.readback(slot));
   }
@@ -329,6 +496,10 @@ struct HostPipeline {
   bool submitPrePass(uint32_t iteration, std::string& error) {
     if (kind == kVk4) return p4v.submitPrePass(iteration, error);
     return kind == kMako ? p40->submitPrePass(iteration, error) : p31.submitPrePass(iteration, error);
+  }
+  bool waitPrePass(std::string& error) {
+    if (kind == kVk4) return p4v.waitPrePass(error);
+    return kind == kMako ? p40->waitPrePass(error) : p31.waitPrePass(error);
   }
   bool runMain(uint32_t iteration, float timestamp, int slot, std::string& error) {
     if (kind == kVk4) return p4v.runMain(iteration, timestamp, slot, error);
@@ -396,12 +567,74 @@ struct LsfgSession::Impl : fg::HostSession {
   uint32_t hostIteration = 0;
   uint32_t hostMfCount = 0;
 
+  // Previous pair's packed current frame (guarded by lock): when the next pair's `prev` is the same
+  // frame (consecutive pairs of one stream), it is still in its upload slot and need not be packed
+  // again -- packing `prev` is half of the upload cost.
+  bool lastCurValid = false;
+  int lastCurSlot = 0;
+  const uint8_t* lastCurData0 = nullptr;
+  uint64_t lastCurStream = 0;
+  int64_t lastCurPairIndex = -1;
+  fg::ColorFormat lastCurFormat;
+  // True when the current pair's readback buffer holds packed YUV (GPU conversion path) rather
+  // than RGBA8; set in hostPreparePair before any frame of the pair is submitted/unpacked.
+  bool readbackYuv = false;
+  // Per ring slot: whether that slot's readback buffer holds packed YUV. With look-ahead the next
+  // pair's prepare runs before this pair is unpacked, so hostUnpack reads the slot's own flag.
+  bool slotReadbackYuv[fg::kHostSlots] = {false, false};
+
+  // Look-ahead hint from the filter (guarded by lock): the next pair's current frame, valid only
+  // inside the generate() call that set it.
+  struct NextHint {
+    bool valid = false;
+    uint64_t streamId = 0;
+    int64_t pairIndex = -1;
+    fg::PlaneView cur;
+  } nextHint;
+
   bool hostPreparePair(const fg::HostRequest& req, int slot, std::string& error) override {
     (void)slot;
     const double u0 = nowMs();
-    // uploadCur() goes to source layer iteration%2, uploadPrev() to layer (iteration+1)%2.
-    packFrame(*req.cur, *req.format, width, height, pipeline.uploadCur());
-    packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
+    // The pair's current frame goes to upload slot curSlot and the previous frame to the other slot;
+    // setUploadCurSlot tells the pipeline which slot is the current one (regions[0] -> layer
+    // iteration%2, regions[1] -> layer (iteration+1)%2). When `prev` is the frame packed as the
+    // previous pair's `cur` (same stream, next pair index, same format, same plane pointers) it is
+    // still in the upload buffer, so only the new current frame is packed into the other slot.
+    const bool reusePrev = lastCurValid && req.streamId == lastCurStream &&
+                           req.pairIndex == lastCurPairIndex + 1 &&
+                           lastCurFormat.matches(*req.format) && lastCurData0 != nullptr &&
+                           req.prev->data[0] == lastCurData0;
+    const int prevSlot = reusePrev ? lastCurSlot : 0;
+    const int curSlot = reusePrev ? 1 - lastCurSlot : 1;
+    // 8-bit 4:2:0 sources go through the GPU YUV conversion when the pipeline supports it: the
+    // upload slots hold packed planes (host copies rows only), the pre-pass converts them into the
+    // source image layers and the main pass writes packed YUV into the readback buffer.
+    const bool fastYuv =
+        yuvGpuEnabled() && pipeline.gpuYuvAvailable() && yuvGpuFast(*req.format);
+    // VFG_LSFG_YUV_GPU=2 keeps the GPU upload conversion but the host readback conversion
+    // (debugging: isolates the upload side from the readback side).
+    static const bool yuvOutDisabled = [] {
+      const char* v = std::getenv("VFG_LSFG_YUV_GPU");
+      return v && std::atoi(v) == 2;
+    }();
+    readbackYuv = fastYuv && !yuvOutDisabled;
+    if (fastYuv) {
+      pipeline.setYuvConvert(true, readbackYuv, yuvConvertParams(*req.format));
+      if (!reusePrev) packFrameYuv(*req.prev, width, height, pipeline.uploadSlot(prevSlot));
+      packFrameYuv(*req.cur, width, height, pipeline.uploadSlot(curSlot));
+    } else {
+      pipeline.setYuvConvert(false, false, YuvConvertParams{});
+      if (!reusePrev) {
+        packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(prevSlot));
+      }
+      packFrame(*req.cur, *req.format, width, height, pipeline.uploadSlot(curSlot));
+    }
+    // With the packed previous frame still in its slot, its source layer conversion from the
+    // previous pair is still valid too: the GPU upload shader then converts the current frame only.
+    // The reused previous frame is still in the other upload slot, and its layer/image in the
+    // pipeline still holds that frame from the previous pair's pre-pass: skip copying it again.
+    pipeline.setYuvReusePrev(reusePrev);
+    pipeline.setUploadCurSlot(curSlot);
     const double uploadMs = nowMs() - u0;
     std::string pipeError;
     // The alpha result keeps three iteration groups and the main-pass shaders blend the current
@@ -420,23 +653,26 @@ struct LsfgSession::Impl : fg::HostSession {
       // frameCopies[parity] (the current one), so the previous frame must already be in history.
       // Run one extra pre-pass at parity 0 with `prev` as its current frame (what MAKO's host does
       // with scheduleFrameHistory() on the first real frame); the pair's own pre-pass then runs at
-      // parity 1 with `cur` as current and `prev` as the previous copy.
-      packFrame(*req.prev, *req.format, width, height, pipeline.uploadCur());
-      packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
+      // parity 1 with `cur` as current and `prev` as the previous copy. The prime uses both slots
+      // for `prev`, so the pair's own cur/prev are packed again afterwards.
+      packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(0));
+      packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(1));
+      pipeline.setUploadCurSlot(0);
       std::string primeError;
       if (!pipeline.runPrePass(0, primeError)) {
         error = "LSFG 4.0 pre-pass (priming) failed: " + primeError;
         return false;
       }
       iteration = 1;
+      packFrame(*req.cur, *req.format, width, height, pipeline.uploadSlot(curSlot));
+      packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(prevSlot));
+      pipeline.setUploadCurSlot(curSlot);
     }
     if (iteration == 0 && pipeline.kind == HostPipeline::kVk4) {
       // Seed iteration 0 with the first pair itself: the shaders read layer iteration%2 as the
       // current frame, so putting cur in layer 0 and prev in layer 1 here gives the temporal flow
       // history (betaTemporalImage) a real flow field before the pair's own pre-pass runs at
       // iteration 1 with the parity swapped (cur in layer 1, prev in layer 0).
-      packFrame(*req.cur, *req.format, width, height, pipeline.uploadCur());
-      packFrame(*req.prev, *req.format, width, height, pipeline.uploadPrev());
       std::string primeError;
       if (!pipeline.runPrePass(0, primeError)) {
         error = "LSFG 4.0 pre-pass (priming) failed: " + primeError;
@@ -453,6 +689,12 @@ struct LsfgSession::Impl : fg::HostSession {
     hostIteration = iteration;
     hostMfCount = req.mfCount;
     ++iteration;
+    lastCurValid = true;
+    lastCurSlot = curSlot;
+    lastCurData0 = req.cur->data[0];
+    lastCurStream = req.streamId;
+    lastCurPairIndex = req.pairIndex;
+    lastCurFormat = *req.format;
     pairValid = true;
     pairStream = req.streamId;
     pairIndex = req.pairIndex;
@@ -465,6 +707,7 @@ struct LsfgSession::Impl : fg::HostSession {
   }
 
   bool hostSubmit(uint32_t mfIndex, int slot, std::string& error) override {
+    if (slot >= 0 && slot < fg::kHostSlots) slotReadbackYuv[slot] = readbackYuv;
     const float t = float(mfIndex) / float(hostMfCount + 1);
     std::string pipeError;
     if (!pipeline.runMain(hostIteration, t, slot, pipeError)) {
@@ -491,13 +734,53 @@ struct LsfgSession::Impl : fg::HostSession {
       return false;
     }
     const double p0 = nowMs();
-    unpackFrame(rb, *req.format, width, height, *req.sink);
+    const bool yuvSlot = slot >= 0 && slot < fg::kHostSlots && slotReadbackYuv[slot];
+    if (yuvSlot) {
+      unpackFrameYuv(rb, width, height, *req.sink);
+    } else {
+      unpackFrame(rb, *req.format, width, height, *req.sink);
+    }
     FGLOG_D("vlsfg", "host unpack: slot=%d unpack=%.2f", slot, nowMs() - p0);
     result.valid = true;
     return true;
   }
 
   void hostDrain() override { pipeline.waitIdle(); }
+
+  // Look-ahead: the filter handed over the next pair's current frame (srcA+2) for the last
+  // in-between of this pair. When the hint matches, the next pair is prepared and its first
+  // in-between submitted on the other ring slot before this frame is waited and unpacked, so the
+  // host pack/unpack overlaps the GPU evaluation instead of alternating with it. VFG_LSFG_LOOKAHEAD=0
+  // turns it off (A/B runs).
+  static bool lookaheadEnabled() {
+    static const bool enabled = [] {
+      const char* v = std::getenv("VFG_LSFG_LOOKAHEAD");
+      return !(v && std::atoi(v) == 0);
+    }();
+    return enabled;
+  }
+  bool hostCanPrefetchNextPair(const fg::HostRequest& req) const override {
+    if (!lookaheadEnabled() || gpuMode || !nextHint.valid || !nextHint.cur.data[0]) return false;
+    return nextHint.streamId == req.streamId && nextHint.pairIndex == req.pairIndex + 1;
+  }
+  bool hostPrefetchNextPair(const fg::HostRequest& req, int slot, std::string& error) override {
+    // The previous pair's pre-pass may still be copying its frames out of the upload buffer: wait
+    // for it before packing the next pair into the slot it reads (its main pass is still in flight
+    // and keeps the GPU busy meanwhile).
+    std::string pipeError;
+    if (!pipeline.waitPrePass(pipeError)) {
+      error = "LSFG pre-pass wait failed: " + pipeError;
+      return false;
+    }
+    fg::HostRequest next = req;
+    next.prev = req.cur;  // the next pair's previous frame is this pair's current frame
+    next.cur = &nextHint.cur;
+    next.pairIndex = req.pairIndex + 1;
+    next.mfIndex = 1;
+    next.sink = nullptr;  // the pass is unpacked by the generate() call that consumes it
+    if (!hostPreparePair(next, slot, error)) return false;
+    return hostSubmit(1, slot, error);
+  }
 
   // What a filter must agree on to share this session (besides the frame size).
   std::string adapterKey;
@@ -735,6 +1018,21 @@ void LsfgSession::release(LsfgSession* session) {
   }
 }
 
+void LsfgSession::setNextPairHint(uint64_t streamId, int64_t pairIndex, const fg::PlaneView* cur,
+                                  const fg::PlaneView* mv) {
+  (void)mv;
+  std::lock_guard<std::mutex> guard(impl_->lock);
+  Impl& s = *impl_;
+  if (!cur || !cur->data[0]) {
+    s.nextHint.valid = false;
+    return;
+  }
+  s.nextHint.valid = true;
+  s.nextHint.streamId = streamId;
+  s.nextHint.pairIndex = pairIndex;
+  s.nextHint.cur = *cur;
+}
+
 bool LsfgSession::generate(const fg::PlaneView& prev, const fg::PlaneView& cur,
                            const fg::PlaneView* prevMv, const fg::PlaneView* curMv,
                            uint64_t streamId, int64_t pairIndex, uint32_t multiFrameCount,
@@ -794,6 +1092,10 @@ bool LsfgSession::generateDevice(uint64_t streamId, int64_t pairIndex, int64_t p
             " is out of range";
     return false;
   }
+  // The CUDA stage always writes cur into upload slot 0 and prev into slot 1, and the CPU-path
+  // prev-reuse tracking no longer describes the upload buffer.
+  s.pipeline.setUploadCurSlot(0);
+  s.lastCurValid = false;
   const float t = float(multiFrameIndex) / float(multiFrameCount + 1);
   const double tStart = nowMs();
 

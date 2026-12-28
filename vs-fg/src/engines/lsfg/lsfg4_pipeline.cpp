@@ -867,10 +867,24 @@ void Lsfg4Pipeline::writeUbo(uint32_t index, float timestamp) {
 void Lsfg4Pipeline::recordPrePass(VkCommandBuffer cmd, uint32_t iteration) {
   const uint32_t p = iteration & 1u;
   const uint32_t q = 1u - p;
-  // uploadCur() (offset 0) is the current frame, uploadPrev() (offset frameBytes) the previous.
+  // Look-ahead submits the next pair's pre-pass while the previous pair's main pass is still in
+  // flight on this queue: order every earlier queue access before the pre-pass overwrites the
+  // source images it read (see lsfg::Pipeline::recordUploadAndPrePass).
+  {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = mb.srcAccessMask;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         1, &mb, 0, nullptr, 0, nullptr);
+  }
+  // regions[0] is the current frame (upload slot uploadCurSlot_), regions[1] the previous frame
+  // (the other slot); see lsfg::Pipeline::recordUploadAndPrePass.
+  const int curSlot = uploadCurSlot_ & 1;
   VkBufferImageCopy regions[2] = {};
   for (int k = 0; k < 2; k++) {
-    regions[k].bufferOffset = VkDeviceSize(k) * frameBytes_;
+    regions[k].bufferOffset = VkDeviceSize(k == 0 ? curSlot : 1 - curSlot) * frameBytes_;
     regions[k].bufferRowLength = 0;
     regions[k].bufferImageHeight = 0;
     regions[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -879,8 +893,11 @@ void Lsfg4Pipeline::recordPrePass(VkCommandBuffer cmd, uint32_t iteration) {
   }
   vkCmdCopyBufferToImage(cmd, uploadBuf_, sourceImages_[p]->image, VK_IMAGE_LAYOUT_GENERAL, 1,
                          &regions[0]);
-  vkCmdCopyBufferToImage(cmd, uploadBuf_, sourceImages_[q]->image, VK_IMAGE_LAYOUT_GENERAL, 1,
-                         &regions[1]);
+  // A reused previous frame is still in sourceImages_[q] from the previous pair's pre-pass.
+  if (!yuvReusePrev_) {
+    vkCmdCopyBufferToImage(cmd, uploadBuf_, sourceImages_[q]->image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                           &regions[1]);
+  }
   VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1041,6 +1058,9 @@ void Lsfg4Pipeline::waitIdle() {
 
 uint8_t* Lsfg4Pipeline::uploadPrev() { return upload_ ? upload_ + frameBytes_ : nullptr; }
 uint8_t* Lsfg4Pipeline::uploadCur() { return upload_; }
+uint8_t* Lsfg4Pipeline::uploadSlot(int slot) {
+  return upload_ ? upload_ + VkDeviceSize(slot & 1) * frameBytes_ : nullptr;
+}
 
 const uint8_t* Lsfg4Pipeline::readback(int slot) const {
   if (slot < 0 || slot >= kSlots) return nullptr;

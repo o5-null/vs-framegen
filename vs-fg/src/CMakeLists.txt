@@ -119,6 +119,7 @@ set(FG_VFG_GPU gpu/vsgpu_cu.cpp gpu/gpu_stage.cpp gpu/gpu_filter.cpp engines/vfg
 # GPU-resident stage and its own stage/filter halves (plus the shared vsgpu conversion kernels).
 set(FG_VLSFG_CORE
   engines/lsfg/lsfg_session.cpp engines/lsfg/lsfg_vk.cpp engines/lsfg/lsfg_pipeline.cpp
+  engines/lsfg/lsfg_yuv_convert.cpp
   engines/lsfg/lsfg4_shaders.cpp engines/lsfg/lsfg4_pipeline.cpp
   engines/lsfg/lsfg4_vk_signature.cpp engines/lsfg/lsfg4_vk_shaders.cpp
   engines/lsfg/lsfg4_vk_pipeline.cpp)

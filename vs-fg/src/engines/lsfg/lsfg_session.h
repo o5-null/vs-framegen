@@ -47,6 +47,13 @@ class LsfgSession {
                 uint32_t multiFrameCount, uint32_t multiFrameIndex, const fg::ColorFormat& format,
                 const fg::PlaneSink& out, fg::GenerateResult& result, std::string& error);
 
+  // Look-ahead hint from the filter (valid only during the generate() call of a pair's last
+  // in-between): the next pair's current frame (srcA+2) and its motion field. The CPU path uses it
+  // to prepare and submit the next pair while this frame is still in flight. Passing cur == nullptr
+  // clears the hint.
+  void setNextPairHint(uint64_t streamId, int64_t pairIndex, const fg::PlaneView* cur,
+                       const fg::PlaneView* mv);
+
   // GPU-resident variant: the caller has already converted the pair into the exported upload
   // buffer (and synchronised its CUDA stream). Runs the passes and leaves the generated RGBA8 frame
   // in the exported readback buffer; the caller converts it into the output frame.

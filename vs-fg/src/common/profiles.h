@@ -137,6 +137,9 @@
 #define FG_SESSION_HEADER "engines/lsfg/lsfg_session.h"
 #define FG_SESSION_NS lsfg
 #define FG_SESSION_CLASS LsfgSession
+// The filter hands the session the next pair's current frame (srcA+2) for the last in-between of
+// a pair, so the CPU path can submit the next pair before this frame is waited and unpacked.
+#define FG_SESSION_LOOKAHEAD 1
 // A staged package holds lsfg-vk.dll here; proxy_dir= may instead point at the Steam install folder.
 #define FG_PROXY_DIR L"lsfg"
 #define FG_RESIDENT 1

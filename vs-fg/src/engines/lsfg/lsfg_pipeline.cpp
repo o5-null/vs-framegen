@@ -193,7 +193,20 @@ bool Pipeline::init(VkDeviceCtx* ctx, const std::wstring& dllPath, uint32_t widt
     }
   }
   if (!createResources(error) || !createDescriptors(error) ||
-      !createPipelines(dllPath, error) || !transitionAll(error)) {
+      !createPipelines(dllPath, error)) {
+    shutdown();
+    return false;
+  }
+  if (!opts_.exportBuffers) {
+    VkBuffer rb[kSlots] = {};
+    for (int i = 0; i < slotCount_; i++) rb[i] = slots_[i].readbackBuf;
+    if (!yuv_.init(c_, width_, height_, slotCount_, uploadBuf_, source_->image, output_->image, rb,
+                   error)) {
+      shutdown();
+      return false;
+    }
+  }
+  if (!transitionAll(error)) {
     shutdown();
     return false;
   }
@@ -204,6 +217,7 @@ void Pipeline::shutdown() {
   if (!c_ || !c_->device) return;
   // Any slot or pre-pass still in flight must finish before its buffers and images go away.
   waitIdle();
+  yuv_.shutdown();
   VkDevice dev = c_->device;
   for (auto* img : images_) {
     if (img->view) vkDestroyImageView(dev, img->view, nullptr);
@@ -300,7 +314,9 @@ bool Pipeline::createResources(std::string& error) {
   }
 
   source_ = makeImage(width_, height_, rgba8, 2,
-                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, error);
+                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_STORAGE_BIT,
+                      error);
   if (!source_) return false;
   output_ = makeImage(width_, height_, rgba8, 1,
                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, error);
@@ -408,7 +424,11 @@ bool Pipeline::createResources(std::string& error) {
                                     slots_[0].readbackBuf, slots_[0].readbackMem, error))
       return false;
   } else {
-    if (!c_->createBuffer(frameBytes_ * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    // The CPU path also runs the GPU YUV conversion (lsfg_yuv_convert.h): the upload slots and
+    // readback buffers are storage buffers for the conversion shaders, and the transfer usage
+    // stays for the RGBA8 fallback path.
+    if (!c_->createBuffer(frameBytes_ * 2,
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           uploadBuf_, uploadMem_, error))
       return false;
@@ -416,11 +436,13 @@ bool Pipeline::createResources(std::string& error) {
       Slot& s = slots_[i];
       // Readback is consumed by the CPU as fast as possible: a write-combined (uncached) staging
       // mapping costs ~1 s per 1080p frame, so prefer a cached host type and fall back if absent.
-      if (!c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      if (!c_->createBuffer(frameBytes_,
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                             s.readbackBuf, s.readbackMem, error) &&
-          !c_->createBuffer(frameBytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+          !c_->createBuffer(frameBytes_,
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                             s.readbackBuf, s.readbackMem, error))
@@ -678,6 +700,9 @@ bool Pipeline::transitionAll(std::string& error) {
 
 uint8_t* Pipeline::uploadPrev() { return upload_ ? upload_ + frameBytes_ : nullptr; }
 uint8_t* Pipeline::uploadCur() { return upload_; }
+uint8_t* Pipeline::uploadSlot(int slot) {
+  return upload_ ? upload_ + VkDeviceSize(slot & 1) * frameBytes_ : nullptr;
+}
 const uint8_t* Pipeline::readback(int slot) const {
   return (slot >= 0 && slot < slotCount_) ? slots_[slot].readback : nullptr;
 }
@@ -736,21 +761,46 @@ void Pipeline::dispatchPass(VkCommandBuffer cmd, int shader, uint32_t gx, uint32
 void Pipeline::recordUploadAndPrePass(VkCommandBuffer cmd, uint32_t iteration) {
   const uint32_t curLayer = iteration & 1u;
   const uint32_t prevLayer = (iteration + 1u) & 1u;
-  VkBufferImageCopy regions[2] = {};
-  for (int k = 0; k < 2; k++) {
-    regions[k].bufferOffset = VkDeviceSize(k) * frameBytes_;
-    regions[k].bufferRowLength = 0;
-    regions[k].bufferImageHeight = 0;
-    regions[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k == 0 ? curLayer : prevLayer, 1};
-    regions[k].imageOffset = {0, 0, 0};
-    regions[k].imageExtent = {width_, height_, 1};
+  // regions[0] is the current frame (upload slot uploadCurSlot_), regions[1] the previous frame
+  // (the other slot). The session may have left `prev` in the slot the previous pair's `cur` was
+  // packed into, so the two buffer offsets are not always 0 and frameBytes_.
+  const int curSlot = uploadCurSlot_ & 1;
+  if (uploadYuv_ && yuv_.valid()) {
+    // Packed YUV upload slots -> source_ layers on the GPU (ends with a compute->compute barrier).
+    // When the previous frame was reused its layer still holds that frame's conversion.
+    yuv_.recordUpload(cmd, curSlot, curLayer, prevLayer, yuvParams_, !yuvReusePrev_);
+  } else {
+    // A reused previous frame is still in its layer from the previous pair's pre-pass: copy only
+    // the current frame (its upload slot is the one the host did not just overwrite).
+    // Look-ahead submits the next pair's pre-pass while the previous pair's main pass is still in
+    // flight on this queue: that main pass reads the source layers this copy overwrites, so the
+    // copy waits for the previous main pass's compute stages to complete. (The packed-YUV branch
+    // copies to a private staging buffer instead and puts the same wait in front of its shader.)
+    {
+      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    const int regionCount = yuvReusePrev_ ? 1 : 2;
+    VkBufferImageCopy regions[2] = {};
+    for (int k = 0; k < regionCount; k++) {
+      regions[k].bufferOffset = VkDeviceSize(k == 0 ? curSlot : 1 - curSlot) * frameBytes_;
+      regions[k].bufferRowLength = 0;
+      regions[k].bufferImageHeight = 0;
+      regions[k].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k == 0 ? curLayer : prevLayer, 1};
+      regions[k].imageOffset = {0, 0, 0};
+      regions[k].imageExtent = {width_, height_, 1};
+    }
+    vkCmdCopyBufferToImage(cmd, uploadBuf_, source_->image, VK_IMAGE_LAYOUT_GENERAL, regionCount,
+                           regions);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
   }
-  vkCmdCopyBufferToImage(cmd, uploadBuf_, source_->image, VK_IMAGE_LAYOUT_GENERAL, 2, regions);
-  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       0, 1, &mb, 0, nullptr, 0, nullptr);
 
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0, 1, &descPre_, 0,
                           nullptr);
@@ -813,6 +863,12 @@ void Pipeline::recordMainPass(VkCommandBuffer cmd, int slot) {
 
   const Dim gen{std::max(1u, (width_ + 15) >> 4), std::max(1u, (height_ + 15) >> 4)};
   dispatchPass(cmd, kGenerate, gen.w, gen.h, 0, 0);
+
+  if (readbackYuv_ && yuv_.valid()) {
+    // output_ -> packed YUV in the readback buffer on the GPU; the host copies planes only.
+    yuv_.recordReadback(cmd, slot, yuvParams_);
+    return;
+  }
 
   // The generated frame lives in output_ (GENERAL); make it visible to the readback copy.
   VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};

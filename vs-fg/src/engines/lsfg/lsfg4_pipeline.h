@@ -52,11 +52,20 @@ class Lsfg4Pipeline {
   // readback(slot) returns the generated RGBA8 frame once waitSlot(slot) succeeded.
   uint8_t* uploadPrev();
   uint8_t* uploadCur();
+  // Frame slot `slot` (0 or 1) of the two-frame upload buffer (uploadCur is slot 0, uploadPrev slot 1).
+  uint8_t* uploadSlot(int slot);
+  // Which upload slot holds the pair's current frame in the next pre-pass (see lsfg::Pipeline).
+  void setUploadCurSlot(int slot) { uploadCurSlot_ = slot & 1; }
+  // Skip copying the previous frame in the next pre-pass (its image still holds it from the
+  // previous pair's pre-pass); the session sets this when the previous frame was reused.
+  void setYuvReusePrev(bool reuse) { yuvReusePrev_ = reuse; }
   const uint8_t* readback(int slot = 0) const;
   VkDeviceSize frameBytes() const { return frameBytes_; }
 
   bool runPrePass(uint32_t iteration, std::string& error);
   bool submitPrePass(uint32_t iteration, std::string& error);
+  // Wait for the pending pre-pass (if any) to finish; the upload buffer is free afterwards.
+  bool waitPrePass(std::string& error);
   // Launches the synthesis pass (404) of the pair identified by `iteration` (parity) into `slot`.
   bool runMain(uint32_t iteration, float timestamp, int slot, std::string& error);
   bool waitSlot(int slot, std::string& error);
@@ -129,6 +138,8 @@ class Lsfg4Pipeline {
   VkBuffer uploadBuf_ = VK_NULL_HANDLE;
   VkDeviceMemory uploadMem_ = VK_NULL_HANDLE;
   uint8_t* upload_ = nullptr;
+  int uploadCurSlot_ = 0;
+  bool yuvReusePrev_ = false;
 
   Slot slots_[kSlots];
   VkCommandBuffer cmdPre_ = VK_NULL_HANDLE;
@@ -152,7 +163,6 @@ class Lsfg4Pipeline {
   void recordPrePass(VkCommandBuffer cmd, uint32_t iteration);
   void recordMainPass(VkCommandBuffer cmd, int parity, int slot);
   bool submitPrePassLocked(uint32_t iteration, std::string& error);
-  bool waitPrePass(std::string& error);
   bool waitFence(VkFence fence, std::string& error);
   void computeBarrier(VkCommandBuffer cmd);
   void writeUbo(uint32_t index, float timestamp);

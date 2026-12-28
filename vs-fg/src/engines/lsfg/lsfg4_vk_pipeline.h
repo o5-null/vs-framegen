@@ -14,6 +14,7 @@
 #include "engines/lsfg/lsfg4_vk_signature.h"
 #include "engines/lsfg/lsfg_pipeline.h"
 #include "engines/lsfg/lsfg_vk.h"
+#include "engines/lsfg/lsfg_yuv_convert.h"
 
 #include <cstdint>
 #include <string>
@@ -41,7 +42,22 @@ class Lsfg4VkPipeline {
 
   uint8_t* uploadPrev();
   uint8_t* uploadCur();
+  // Frame slot `slot` (0 or 1) of the two-frame upload buffer (uploadCur is slot 0, uploadPrev slot 1).
+  uint8_t* uploadSlot(int slot);
+  // Which upload slot holds the pair's current frame in the next pre-pass (see lsfg::Pipeline).
+  void setUploadCurSlot(int slot) { uploadCurSlot_ = slot & 1; }
   const uint8_t* readback(int slot = 0) const;
+
+  // CPU-path GPU YUV conversion (see lsfg::Pipeline / lsfg_yuv_convert.h).
+  bool gpuYuvAvailable() const { return yuv_.valid(); }
+  void setYuvConvert(bool uploadYuv, bool readbackYuv, const YuvConvertParams& params) {
+    uploadYuv_ = uploadYuv;
+    readbackYuv_ = readbackYuv;
+    yuvParams_ = params;
+  }
+  // True when the session reused the previous frame's packed upload slot and its source layer
+  // conversion from the previous pair: the pre-pass then converts only the current layer.
+  void setYuvReusePrev(bool reuse) { yuvReusePrev_ = reuse; }
   VkDeviceSize frameBytes() const { return frameBytes_; }
   // GPU-resident mode: export the upload/readback allocations as Win32 handles for CUDA import
   // (mirrors lsfg::Pipeline::exportBufferHandles).
@@ -49,6 +65,8 @@ class Lsfg4VkPipeline {
 
   bool runPrePass(uint32_t iteration, std::string& error);
   bool submitPrePass(uint32_t iteration, std::string& error);
+  // Wait for the pending pre-pass (if any) to finish; the upload buffer is free afterwards.
+  bool waitPrePass(std::string& error);
   bool runMain(uint32_t iteration, float timestamp, int slot, std::string& error);
   bool waitSlot(int slot, std::string& error);
   void waitIdle();
@@ -125,7 +143,15 @@ class Lsfg4VkPipeline {
   VkBuffer uploadBuf_ = VK_NULL_HANDLE;
   VkDeviceMemory uploadMem_ = VK_NULL_HANDLE;
   uint8_t* upload_ = nullptr;
+  int uploadCurSlot_ = 0;
   VkCommandPool pool_ = VK_NULL_HANDLE;
+
+  // GPU YUV conversion (CPU path only; invalid in GPU-resident mode).
+  YuvConvert yuv_;
+  bool uploadYuv_ = false;
+  bool readbackYuv_ = false;
+  bool yuvReusePrev_ = false;
+  YuvConvertParams yuvParams_;
 
   bool createResources(std::string& error);
   bool createDescriptors(std::string& error);
@@ -138,7 +164,6 @@ class Lsfg4VkPipeline {
   void recordUploadAndPrePass(VkCommandBuffer cmd, uint32_t iteration);
   void recordMainPass(VkCommandBuffer cmd, int slot);
   bool submitPrePassLocked(uint32_t iteration, std::string& error);
-  bool waitPrePass(std::string& error);
   bool waitFence(VkFence fence, std::string& error);
   void writeUbo(UniformBuffer* ubo, uint32_t iteration, float timestamp);
   void flushUbo(VkDeviceMemory mem);

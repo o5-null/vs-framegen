@@ -306,3 +306,116 @@ GPU 较空闲），m2 数值比初测表快约 12%（初测时壁纸引擎等占
   GPU 空闲时复测。
 - 说明：真实 mpv 窗口的 multi>2 端到端未测——本机显示为 2560×1440@60Hz（multi=3 即 72 fps 超出
   刷新率），且复测期间后台游戏占满 GPU；需要时可加 `--untimed` 或换高刷显示再测。
+
+
+---
+
+## 六、CPU 路径传输/转换优化（2026-12-28）：GPU YUV 转换 + look-ahead 预取
+
+目标：把 CPU 路径的「主机打包 → 上传 → 回读 → 解包」开销降到可忽略。两条互补改动，都保持
+**逐字节 bit-exact**（与优化前的 CPU 路径输出完全一致，0 字节差）。
+
+### 6.1 GPU YUV420P8 ↔ RGBA8 转换（`lsfg_yuv_convert.cpp` + `shaders/*.comp`）
+
+原来 CPU 路径每帧在主机侧用 AVX2 做 YUV420P8 ↔ RGBA8 转换（1080p 每对约 1.1 ms 打包 + 2.2 ms
+解包，4K 约 0.8 + 1.2 ms 纯转换，外加内存带宽）。现在把转换放进 Vulkan compute shader，CPU 只
+做行拷贝（`memcpy` 每 band 一次，源/目标 stride 连续时整块拷贝）：
+
+- `lsfg_rgba8_to_yuv420.comp`：RGBA8 源图（2 层：prev/cur）→ 打包 YUV（Y 4 对齐行距 + U/V 半尺寸、
+  4 对齐行距，`packedBytes_ = yStride*h + 2*cwStride*ch`）。BT.601/709 系数、limited/full range、
+  chromaLocation（`shiftY`）全部经 64 字节 push constant 传入。
+- `lsfg_yuv420_to_rgba8.comp`：打包 YUV → RGBA8（2 个回读槽位，`slotBytes_ = w*h*4`）。
+- 位精确要点（与 CPU AVX2 公式逐项对齐）：RGB→Y 用 `fma` 顺序与 CPU 一致；YUV→RGB 的除法用
+  Markstein 序列（`q = a * (1.0f / d)` 等）复现 CPU 的 `_mm256_div_ps` 结果；所有 `round` 用
+  `roundEven`（`_mm256_cvtps_epi32` 是 banker's rounding）。验证方法：13 个用例 × 4 组配置
+  （host / gpu / gpu+la0 / gpu+la1）两两对比 0 字节差（`verify_all_yuv.py`）。
+- 上传走 **DMA staging**：主机 `uploadBuf_`（host-visible）→ `vkCmdCopyBuffer` 到
+  `uploadDevBuf_`（DEVICE_LOCAL，2 槽）→ shader 读 `uploadDevBuf_`。回读只拷 `packedBytes_`
+  （不再拷整帧 RGBA），回读槽位仍 host-visible 直接映射。
+- 复用优化：`reusePrev`（上一对 cur 复用为这一对 prev）时跳过 prev 层的转换（`setYuvReusePrev`，
+  YUV 与 RGBA 两条路径都生效）；输出 shader 去掉重复加载/重复的 `xw0` 计算。
+- 支持范围：YUV420P8（`subsampling 2x2`、8bit、chromaLocation 0 或 2），其他格式自动回退 CPU 转换；
+  MAKO 4.0（`lsfg4_pipeline`）无 GPU 转换，走原 CPU 路径。
+- 开关：`VFG_LSFG_YUV_GPU` 默认开；`=0` 强制 CPU 转换；`=2` 仅用于验证（关闭输出转换）。
+
+### 6.2 look-ahead 预取（把主机打包/解包藏到 GPU 求值后面）
+
+`HostScheduler::run` 已有通用机制：一对的最后一个中间帧生成完后，若 `hostCanPrefetchNextPair`
+为真则调 `hostPrefetchNextPair` 提前准备下一对的第 0 个中间帧（准备 + 提交），随后的 `hostWait`
+等的是当前帧，下一对的 GPU 求值因此与当前帧的回读/解包重叠。之前只有 NgxSession 实现了这对钩子
+（`FG_SESSION_LOOKAHEAD`），vlsfg 没有。本次：
+
+- `common/profiles.h` 的 vlsfg profile 打开 `FG_SESSION_LOOKAHEAD`。
+- `fg_filter.cpp`（已有代码）在 `slot == mult-1` 且 `srcA+2 < numFrames` 时多请求 `srcA+2`，作为
+  `setNextPairHint(streamId, srcA+1, hintCur, hintMv)` 交给 session。
+- `LsfgSession` 新增 `setNextPairHint`，`Impl` 实现 `hostCanPrefetchNextPair` /
+  `hostPrefetchNextPair`：把 hint 帧当作下一对的 cur、当前 cur 当作 prev，按 `pairIndex+1`、
+  `mfIndex=1` 调 `hostPreparePair` + `hostSubmit` 进另一个槽位。
+- 关键坑：预取打包下一对 cur 时，当前对 pre-pass 可能还在读上传槽（第一对 prev 的拷贝还没完），
+  曾导致第 1 帧偶发 4.45% 字节差异。修复：`hostPrefetchNextPair` 先 `pipeline.waitPrePass()` 等
+  当前对 pre-pass 的 fence；同时 `recordUploadAndPrePass` 在拷贝前加 compute→transfer 屏障，
+  并把 YUV 分支的屏障移到 DMA 拷贝之后（`TRANSFER_WRITE|SHADER_READ|SHADER_WRITE → SHADER_READ|SHADER_WRITE`，
+  阶段 `TRANSFER|COMPUTE → COMPUTE`），保证 DMA 写入可见且不撞上一对 main pass 的读。
+- 开关：`VFG_LSFG_LOOKAHEAD` 默认开，`=0` 关闭（仅 CPU 路径生效）。
+
+### 6.3 性能结果
+
+**A. GPU YUV 转换 vs 主机转换**（`ab_gpuyuv3.py`，机器有后台游戏，绝对数偏高，看同轮对比；
+pair 为 host→gpu 一对总耗时中位数 ms）：
+
+| 用例 | host 转换 pair | GPU 转换 pair | 加速 |
+| --- | --- | --- | --- |
+| 1080p 3.1-q m2 | 4.62 | 3.05 | 1.51× |
+| 1080p 3.1-perf-fp16 m2 | 3.87 | 2.27 | 1.70× |
+| 1080p 4.0-fp32 m2 | 5.46 | 4.03 | 1.35× |
+| 1080p 4.0-fp16 m2 | 5.12 | 4.17 | 1.23× |
+| 1080p 3.1-q m4 | 6.18 | 4.03 | 1.53× |
+| 1080p 4.0-fp32 m4 | 6.83 | 5.03 | 1.36× |
+| 4K 3.1-q m2 | 12.19 | 7.22 | 1.69× |
+| 4K 3.1-perf-fp16 m2 | 10.94 | 5.99 | 1.83× |
+| 4K 4.0-fp32 m2 | 14.66 | 9.80 | 1.50× |
+| 4K 4.0-fp16 m2 | 15.07 | 9.71 | 1.55× |
+| 4K 3.1-q m4 | 19.54 | 13.08 | 1.49× |
+| 4K 4.0-fp32 m4 | 22.19 | 13.85 | 1.60× |
+
+**B. look-ahead 关 vs 开**（`ab_la.py`，GPU 转换均开；`recheck` 为两者交替各 3 轮）：
+
+| 用例 | la=0 pair | la=1 pair | 加速 |
+| --- | --- | --- | --- |
+| 1080p 3.1-q m2 | 3.39 | 2.24 | 1.51× |
+| 1080p 3.1-perf-fp16 m2 | 2.44 | 1.93 | 1.27× |
+| 1080p 4.0-fp32 m2 | 4.65 | 3.75 | 1.24× |
+| 1080p 4.0-fp16 m2 | 4.44 | 3.80 | 1.17× |
+| 1080p 3.1-q m4 | 6.18 | 5.62 | 1.10× |
+| 1080p 4.0-fp32 m4 | 7.05 | 6.21 | 1.14× |
+| 4K 3.1-q m2 | 9.62 | 7.42 | 1.30× |
+| 4K 3.1-perf-fp16 m2 | 7.65 | 5.52 | 1.39× |
+| 4K 4.0-fp32 m2 | 12.76 | 9.80 | 1.30× |
+| 4K 4.0-fp16 m2 | 12.99 | 10.10 | 1.29× |
+| 4K 3.1-q m4 | 17.32 | 15.35 | 1.13× |
+| 4K 4.0-fp32 m4 | 16.58 | 13.22 | 1.25× |
+
+交替复测（同机同时刻，含后台游戏）：1080p 3.1-q m2 la0 2.62–2.86 ms（fps 700–764）→ la1
+1.28–1.83 ms（fps 1094–1560）；4K 3.1-q m2 la0 7.51–7.88 ms（fps 254–266）→ la1 5.83–6.55 ms
+（fps 305–343）。屏障调整后再测（`recheck2`，机器负载更重）：1080p la1 2.13–2.27 ms、4K la1
+6.48–6.56 ms；同轮 la0 基线 4K eval 中位 6.19 ms、pair 8.60 ms。结论：两者叠加后，主机打包/解包
+已基本被 GPU 求值盖住，剩余的是 GPU 侧转换 + DMA 拷贝（4K 约 1.3 ms/对，1080p 约 0.5 ms/对）
+和引擎本身耗时。
+
+**C. 真实 mpv 窗口**（`dev/mpv`，48 fps 目标，`_bench_lsfg.vpy`，新 vlsfg.dll）：3.1-q：
+`filter_failed=false`，生成 116 帧，每帧 wall 中位 0.725 ms（eval 0.45 / up 0 / rb 0.28），
+`stat_fps_max 48.0`、丢帧 0；4.0-fp32：wall 1.265 ms（eval 1.01 / up 0 / rb 0.23），48.0 fps、
+丢帧 0。
+
+### 6.4 复现
+
+```
+# 构建 vlsfg
+cmd /c "cd /d E:\code\dlssg-vfi\vs-fg\src && build.bat vlsfg"
+# 位精确验证（13 用例 × 4 配置）
+.venv\Scripts\python.exe _scratch\lsfg-perf-20261227\verify_all_yuv.py
+# look-ahead A/B
+.venv\Scripts\python.exe _scratch\lsfg-perf-20261227\ab_la.py
+# 真实窗口 mpv
+.venv\Scripts\python.exe _scratch\lsfg-perf-20261227\run_mpv_lsfg.py --label la-3.1-q --model 3.1 --outdir _scratch\lsfg-perf-20261227\mpv-la
+```

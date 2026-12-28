@@ -9,6 +9,7 @@
 #pragma once
 
 #include "engines/lsfg/lsfg_vk.h"
+#include "engines/lsfg/lsfg_yuv_convert.h"
 
 #include <cstdint>
 #include <string>
@@ -64,7 +65,27 @@ class Pipeline {
   // generated frame back from readback(slot). Both are plain RGBA8, width*height*4 bytes.
   uint8_t* uploadPrev();
   uint8_t* uploadCur();
+  // Frame slot `slot` (0 or 1) of the two-frame upload buffer (uploadCur is slot 0, uploadPrev slot 1).
+  uint8_t* uploadSlot(int slot);
+  // Which upload slot holds the pair's current frame in the next pre-pass (0 by default: cur at 0,
+  // prev at 1). The session sets 1 when the previous pair's current frame already sits in slot 1 and
+  // only the new current frame had to be packed (avoids re-packing `prev` every pair).
+  void setUploadCurSlot(int slot) { uploadCurSlot_ = slot & 1; }
   const uint8_t* readback(int slot = 0) const;
+
+  // CPU-path GPU YUV conversion (see lsfg_yuv_convert.h): when the session enables it the upload
+  // slots hold packed 8-bit 4:2:0 YUV planes instead of RGBA8, the pre-pass converts them into
+  // source_ on the GPU, and the main pass converts output_ into packed YUV in the readback buffer
+  // (so readback() points at packed YUV, not RGBA8). Unavailable in GPU-resident mode.
+  bool gpuYuvAvailable() const { return yuv_.valid(); }
+  void setYuvConvert(bool uploadYuv, bool readbackYuv, const YuvConvertParams& params) {
+    uploadYuv_ = uploadYuv;
+    readbackYuv_ = readbackYuv;
+    yuvParams_ = params;
+  }
+  // True when the session reused the previous frame's packed upload slot and its source layer
+  // conversion from the previous pair: the pre-pass then converts only the current layer.
+  void setYuvReusePrev(bool reuse) { yuvReusePrev_ = reuse; }
 
   // GPU-resident mode: the upload and readback buffers are exportable allocations instead of host
   // mappings. exportBufferHandles returns new Win32 NT handles the caller closes.
@@ -77,6 +98,8 @@ class Pipeline {
   // Asynchronous pre-pass for the CPU path: submits the upload + pre-pass without waiting; the
   // main pass submitted afterwards on the same queue is ordered after it.
   bool submitPrePass(uint32_t iteration, std::string& error);
+  // Wait for the pending pre-pass (if any) to finish; the upload buffer is free afterwards.
+  bool waitPrePass(std::string& error);
   // Records and submits the main pass for timestamp = index/(total+1) into slot, without waiting.
   bool runMain(uint32_t iteration, float timestamp, int slot, std::string& error);
   // Waits for the slot's main pass and makes its readback buffer visible to the host.
@@ -159,6 +182,14 @@ class Pipeline {
   VkBuffer uploadBuf_ = VK_NULL_HANDLE;
   VkDeviceMemory uploadMem_ = VK_NULL_HANDLE;
   uint8_t* upload_ = nullptr;
+  int uploadCurSlot_ = 0;
+
+  // GPU YUV conversion (CPU path only; invalid in GPU-resident mode).
+  YuvConvert yuv_;
+  bool uploadYuv_ = false;
+  bool readbackYuv_ = false;
+  bool yuvReusePrev_ = false;
+  YuvConvertParams yuvParams_;
 
   VkCommandPool pool_ = VK_NULL_HANDLE;
 
@@ -172,7 +203,6 @@ class Pipeline {
   void recordUploadAndPrePass(VkCommandBuffer cmd, uint32_t iteration);
   void recordMainPass(VkCommandBuffer cmd, int slot);
   bool submitPrePassLocked(uint32_t iteration, std::string& error);
-  bool waitPrePass(std::string& error);
   bool waitFence(VkFence fence, std::string& error);
   void writeUbo(UniformBuffer* ubo, uint32_t iteration, float timestamp);
   void flushUbo(VkDeviceMemory mem);

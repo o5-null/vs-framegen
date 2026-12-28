@@ -1,0 +1,156 @@
+#version 450
+// RGBA8 storage image -> packed 8-bit 4:2:0 YUV (LSFG CPU-path readback conversion).
+//
+// One invocation handles 4 chroma samples of one chroma row: the U/V bytes of those samples and the
+// luma bytes of the 8x2 luma pixels they cover (two uint words per luma row). Mirrors the CPU AVX2
+// path (common/yuv_pack420.h writeBlock8Bit420PackedAvx2 and its scalar tail): RGB averaged over
+// the 2x2 block with row-partial sums, BT matrix, clamp to [0, 255], + 0.5, truncate.
+// Packed YUV layout matches lsfg_yuv420_to_rgba8.comp (rows padded to 4 bytes).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) readonly buffer InBuf { uint data[]; } inBuf;
+layout(binding = 1, rgba8) uniform writeonly image2D dstImage;
+layout(binding = 2, rgba8) uniform readonly image2D srcImage;
+layout(binding = 3) writeonly buffer OutBuf { uint data[]; } outBuf;
+
+layout(push_constant) uniform PC {
+  uint baseOffset;
+  uint width;
+  uint height;
+  uint pad0;
+  float kr;
+  float kg;
+  float kb;
+  float lumaOffset;
+  float lumaScale;
+  float chromaOffset;
+  float chromaScale;
+  float lumaOutOffset;
+  float lumaOutScale;
+  float chromaOutOffset;
+  float chromaOutScale;
+  float shiftY;
+  float kgInv;
+  float cbDenInv;
+  float crDenInv;
+} pc;
+
+// Correctly rounded a / b. GLSL '/' is allowed ~2.5 ulp and the driver's division is approximate,
+// while the CPU kernels use IEEE division; one Markstein step with the host's correctly rounded
+// reciprocal of b restores the IEEE quotient.
+precise float divRounded(float a, float b, float invB) {
+  precise float q0 = a * invB;
+  precise float e = fma(-q0, b, a);
+  return fma(e, invB, q0);
+}
+
+// writeBlock store8: clamp to [0, 255], + 0.5, truncate.
+uint quant8(float v) {
+  precise float c = clamp(v, 0.0, 255.0);
+  precise float q = c + 0.5;
+  return uint(q);
+}
+
+// UNORM texel -> the CPU unpackRow float (byte * (1 / 255)).
+vec3 loadRgb(ivec2 p) {
+  vec4 t = imageLoad(srcImage, p);
+  return vec3(round(t.r * 255.0), round(t.g * 255.0), round(t.b * 255.0)) * (1.0 / 255.0);
+}
+
+uint lumaByte(vec3 rgb) {
+  precise float Y = pc.kr * rgb.r + pc.kg * rgb.g + pc.kb * rgb.b;
+  precise float v = pc.lumaOutOffset + Y * pc.lumaOutScale;
+  return quant8(v);
+}
+
+void main() {
+  const uint tx = gl_GlobalInvocationID.x;
+  const uint cy = gl_GlobalInvocationID.y;
+  const uint w = pc.width;
+  const uint h = pc.height;
+  const uint cw = (w + 1u) / 2u;
+  const uint ch = (h + 1u) / 2u;
+  if (cy >= ch) return;
+  const uint yStride = (w + 3u) & ~3u;
+  const uint cwStride = (cw + 3u) & ~3u;
+  const uint yOff = pc.baseOffset;
+  const uint uOff = yOff + yStride * h;
+  const uint vOff = uOff + cwStride * ch;
+  const uint y0 = cy * 2u;
+  const uint y1 = y0 + 1u;
+  const bool has1 = y1 < h;
+  const uint cxBase = tx * 4u;
+  if (cxBase >= cwStride) return;
+
+  const uint xw0 = cxBase * 2u;
+  // Load each luma pixel once into registers: the luma loop fills top/bot and the chroma loop
+  // reuses them (a second pass of imageLoads was the bulk of this shader's work).
+  vec3 top[8];
+  vec3 bot[8];
+  for (uint i = 0u; i < 8u; i++) {
+    top[i] = vec3(0.0);
+    bot[i] = vec3(0.0);
+  }
+  uint yWords0[2] = uint[2](0u, 0u);
+  uint yWords1[2] = uint[2](0u, 0u);
+  for (uint i = 0u; i < 8u; i++) {
+    const uint x = xw0 + i;
+    if (x >= w) break;
+    top[i] = loadRgb(ivec2(int(x), int(y0)));
+    yWords0[i >> 2u] |= lumaByte(top[i]) << ((i & 3u) * 8u);
+    if (has1) {
+      bot[i] = loadRgb(ivec2(int(x), int(y1)));
+      yWords1[i >> 2u] |= lumaByte(bot[i]) << ((i & 3u) * 8u);
+    }
+  }
+
+  uint uWord = 0u;
+  uint vWord = 0u;
+  for (uint k = 0u; k < 4u; k++) {
+    const uint cx = cxBase + k;
+    if (cx >= cw) break;
+    const bool hasB = cx * 2u + 1u < w;
+    const vec3 p00 = top[2u * k];
+    const vec3 p01 = hasB ? top[2u * k + 1u] : vec3(0.0);
+    const vec3 p10 = has1 ? bot[2u * k] : vec3(0.0);
+    const vec3 p11 = (has1 && hasB) ? bot[2u * k + 1u] : vec3(0.0);
+    // Row-partial sums, then rows added (writeBlockScalar order).
+    precise float s0r = p00.r + (hasB ? p01.r : 0.0);
+    precise float s0g = p00.g + (hasB ? p01.g : 0.0);
+    precise float s0b = p00.b + (hasB ? p01.b : 0.0);
+    precise float s1r = has1 ? (p10.r + (hasB ? p11.r : 0.0)) : 0.0;
+    precise float s1g = has1 ? (p10.g + (hasB ? p11.g : 0.0)) : 0.0;
+    precise float s1b = has1 ? (p10.b + (hasB ? p11.b : 0.0)) : 0.0;
+    // 1/count for count in {1, 2, 4}; literal powers of two keep it exact (GPU '/' is approximate).
+    const float inv = (has1 && hasB) ? 0.25 : ((has1 || hasB) ? 0.5 : 1.0);
+    precise float R = (s0r + s1r) * inv;
+    precise float G = (s0g + s1g) * inv;
+    precise float B = (s0b + s1b) * inv;
+    precise float Y = pc.kr * R + pc.kg * G + pc.kb * B;
+    precise float cbDen = 2.0 * (1.0 - pc.kb);
+    precise float crDen = 2.0 * (1.0 - pc.kr);
+    precise float cb = divRounded(B - Y, cbDen, pc.cbDenInv);
+    precise float cr = divRounded(R - Y, crDen, pc.crDenInv);
+    precise float uVal = pc.chromaOutOffset + cb * pc.chromaOutScale;
+    precise float vVal = pc.chromaOutOffset + cr * pc.chromaOutScale;
+    const uint ub = quant8(uVal);
+    const uint vb = quant8(vVal);
+    uWord |= ub << (k * 8u);
+    vWord |= vb << (k * 8u);
+  }
+
+  const uint rowWords = yStride >> 2u;
+  const uint yBase0 = (yOff >> 2u) + y0 * rowWords;
+  const uint yBase1 = (yOff >> 2u) + y1 * rowWords;
+  if (xw0 < yStride) {
+    outBuf.data[yBase0 + (xw0 >> 2u)] = yWords0[0];
+    if (has1) outBuf.data[yBase1 + (xw0 >> 2u)] = yWords1[0];
+  }
+  if (xw0 + 4u < yStride) {
+    outBuf.data[yBase0 + ((xw0 + 4u) >> 2u)] = yWords0[1];
+    if (has1) outBuf.data[yBase1 + ((xw0 + 4u) >> 2u)] = yWords1[1];
+  }
+  const uint cwWords = cwStride >> 2u;
+  outBuf.data[(uOff >> 2u) + cy * cwWords + tx] = uWord;
+  outBuf.data[(vOff >> 2u) + cy * cwWords + tx] = vWord;
+}

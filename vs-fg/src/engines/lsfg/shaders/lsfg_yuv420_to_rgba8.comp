@@ -1,0 +1,112 @@
+#version 450
+// Packed 8-bit 4:2:0 YUV -> RGBA8 storage image (LSFG CPU-path upload conversion).
+//
+// Mirrors the CPU path bit for bit (common/yuv_matrix.h yuvRowToRgb8Bit420Avx2 + the scalar
+// fallback, then common/row_pack.h packRow): bilinear chroma with left-sited samples
+// (shiftX == 0) and optional top-sited shiftY, BT matrix with true division by kg, clamp to
+// [0, 1] and round-half-up to 8 bits. Rows of the packed YUV buffer are padded to 4 bytes:
+//   Y at baseOffset + row * yStride (yStride = align4(width)),
+//   U at baseOffset + yStride * height + row * cwStride, V follows U (cwStride = align4(cw)).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) readonly buffer InBuf { uint data[]; } inBuf;
+layout(binding = 1, rgba8) uniform writeonly image2D dstImage;
+layout(binding = 2, rgba8) uniform readonly image2D srcImage;
+layout(binding = 3) writeonly buffer OutBuf { uint data[]; } outBuf;
+
+layout(push_constant) uniform PC {
+  uint baseOffset;
+  uint width;
+  uint height;
+  uint pad0;
+  float kr;
+  float kg;
+  float kb;
+  float lumaOffset;
+  float lumaScale;
+  float chromaOffset;
+  float chromaScale;
+  float lumaOutOffset;
+  float lumaOutScale;
+  float chromaOutOffset;
+  float chromaOutScale;
+  float shiftY;
+  float kgInv;
+  float cbDenInv;
+  float crDenInv;
+} pc;
+
+// Correctly rounded a / b. GLSL '/' is allowed ~2.5 ulp and the driver's division is approximate,
+// while the CPU kernels use IEEE division; one Markstein step with the host's correctly rounded
+// reciprocal of b restores the IEEE quotient.
+precise float divRounded(float a, float b, float invB) {
+  precise float q0 = a * invB;
+  precise float e = fma(-q0, b, a);
+  return fma(e, invB, q0);
+}
+
+uint byteAt(uint off) {
+  return (inBuf.data[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+
+// packRow: NaN and <= 0 -> 0, >= 1 -> 255, else trunc(v * 255 + 0.5).
+uint quant8(float v) {
+  if (!(v > 0.0)) return 0u;
+  if (v >= 1.0) return 255u;
+  precise float q = v * 255.0 + 0.5;
+  return uint(q);
+}
+
+void main() {
+  const uint x = gl_GlobalInvocationID.x;
+  const uint y = gl_GlobalInvocationID.y;
+  if (x >= pc.width || y >= pc.height) return;
+  const uint w = pc.width;
+  const uint h = pc.height;
+  const uint yStride = (w + 3u) & ~3u;
+  const uint cw = (w + 1u) / 2u;
+  const uint ch = (h + 1u) / 2u;
+  const uint cwStride = (cw + 3u) & ~3u;
+  const uint uOff = pc.baseOffset + yStride * h;
+  const uint vOff = uOff + cwStride * ch;
+
+  // Chroma bilinear: horizontal blend per row first, then vertical (same order as the CPU kernel).
+  const float cx = float(x) * 0.5;
+  const int cx0 = int(floor(cx));
+  const float fx = cx - float(cx0);
+  const int cxa = clamp(cx0, 0, int(cw) - 1);
+  const int cxb = clamp(cx0 + 1, 0, int(cw) - 1);
+  const float cy = (float(y) - pc.shiftY) * 0.5;
+  const int cy0 = int(floor(cy));
+  const float fy = cy - float(cy0);
+  const int cya = clamp(cy0, 0, int(ch) - 1);
+  const int cyb = clamp(cy0 + 1, 0, int(ch) - 1);
+  const uint uRowA = uOff + uint(cya) * cwStride;
+  const uint uRowB = uOff + uint(cyb) * cwStride;
+  const uint vRowA = vOff + uint(cya) * cwStride;
+  const uint vRowB = vOff + uint(cyb) * cwStride;
+  precise float uT = float(byteAt(uRowA + uint(cxa))) * (1.0 - fx) +
+                     float(byteAt(uRowA + uint(cxb))) * fx;
+  precise float uB = float(byteAt(uRowB + uint(cxa))) * (1.0 - fx) +
+                     float(byteAt(uRowB + uint(cxb))) * fx;
+  precise float vT = float(byteAt(vRowA + uint(cxa))) * (1.0 - fx) +
+                     float(byteAt(vRowA + uint(cxb))) * fx;
+  precise float vB = float(byteAt(vRowB + uint(cxa))) * (1.0 - fx) +
+                     float(byteAt(vRowB + uint(cxb))) * fx;
+  precise float uRaw = uT * (1.0 - fy) + uB * fy;
+  precise float vRaw = vT * (1.0 - fy) + vB * fy;
+
+  precise float Y = (float(byteAt(pc.baseOffset + y * yStride + x)) - pc.lumaOffset) * pc.lumaScale;
+  precise float U = (uRaw - pc.chromaOffset) * pc.chromaScale;
+  precise float V = (vRaw - pc.chromaOffset) * pc.chromaScale;
+  precise float cbDen = 2.0 * (1.0 - pc.kb);
+  precise float crDen = 2.0 * (1.0 - pc.kr);
+  precise float bv = Y + cbDen * U;
+  precise float rv = Y + crDen * V;
+  precise float gNum = Y - pc.kr * rv - pc.kb * bv;
+  precise float gv = divRounded(gNum, pc.kg, pc.kgInv);
+
+  imageStore(dstImage, ivec2(int(x), int(y)),
+             vec4(float(quant8(rv)) / 255.0, float(quant8(gv)) / 255.0, float(quant8(bv)) / 255.0,
+                  1.0));
+}
