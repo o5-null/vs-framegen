@@ -1,6 +1,7 @@
 # vs-fg（vs-framegen）子项目代理须知
 
-VapourSynth 帧生成插件组源码：六个引擎、七个发布 DLL（ANR 的 D3D12/Vulkan 双后端）。
+VapourSynth 帧生成插件组源码：七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 双后端；
+FlyHigh / LSFG 只本地构建、不进附件）。
 本仓库是根工作区 `E:\code\dlssg-vfi` 下独立 .git；目录职责总览见 `..\AGENT.md` 的
 「工作目录与子项目」，全局文案术语与日志规范同样以 `..\AGENT.md` 为准。
 
@@ -11,7 +12,7 @@ VapourSynth 帧生成插件组源码：六个引擎、七个发布 DLL（ANR 的
 | `src\common\` `src\gpu\` `src\d3d12\` `src\nvof\` `src\flow\` `src\engines\` `src\experiments\` | 共用核心与 ABI、GPU 驻留调度层、D3D12/CUDA/光流工具、各引擎目录（`ngx` `vfg` `fsr4` `anr` `flyhigh` `lsfg`）；分层说明见 `docs\architecture.md` |
 | `src\CMakeLists.txt` | CMake + Ninja 构建定义，9 个目标（8 个 DLL + `sront`）及 CPU/GPU 分支源清单 |
 | `src\build.bat` | 构建入口（MSVC `vcvars64` + `cmake -G Ninja`），并行且增量；环境变量可覆盖路径，`build.bat <目标>` 只编单个目标 |
-| `bin\` | 编译产物：`vdlssg.dll` `vxessfg.dll` `vvfg.dll` `vfsr4.dll` `vanr.dll` `vanrvk.dll` `vflyhigh.dll` 等，**不入库** |
+| `bin\` | 编译产物：`vdlssg.dll` `vxessfg.dll` `vvfg.dll` `vfsr4.dll` `vanr.dll` `vanrvk.dll` `vflyhigh.dll` `vlsfg.dll` 等，**不入库** |
 | `bin\dlss45\` `bin\xessfg\` `bin\vfg\` `bin\fsr4\` `bin\anr\` `bin\flyhigh\` | 引擎包（随 DLL 同级布局；插件按 `<DLL 目录>\<引擎>` 找） |
 | `docs\` | 架构、日志规范、引擎对比、GPU 驻留笔记（`vdlssg-gpu-resident.md`、`vvfg-gpu-resident.md`） |
 | `test\` | `VSFG_DLSSG.vpy`、`VSFG_XESSFG.vpy`、`VSFG_VFG.vpy`、`VSFG_FSR4.vpy`、`VSFG_FLYHIGH.vpy`、`VSFG_LSFG.vpy`、`VSFG_ANR.vpy`、`all_engines.py`、`smoke.py` 等 |

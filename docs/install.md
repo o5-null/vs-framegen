@@ -92,9 +92,12 @@ K7 的 `MEMC_*.vpy` 为了兼容会先试 `vs-plugins\bin\<引擎>` 再试同级
 
 | 文件 | 内容 |
 |---|---|
-| `vs-framegen-<版本>.zip` | 六个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk`）+ 五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），都在 `vs-plugins\` 下、与 DLL 同级 |
+| `vs-framegen-<版本>.zip` | 六个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk`）+ 三个 CUDA cubin（`dlssg_kernels.cubin` / `vsgpu_kernels.cubin` / `cuda_flow_kernels.cubin`）+ 五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），都在 `vs-plugins\` 下、与 DLL 同级；`xessfg\` 内带 `RTXMFG-XeSS\`（xemfg provider 运行库） |
 
 每个 release 正文里附 sha256。覆盖安装会保留你自己的 `portable_config`，只动 `vs-plugins\`。
+三个 cubin 必须与 DLL 放在同一目录：`dlssg_kernels.cubin` 供 `vdlssg` / `vxessfg` 的 GPU 驻留路径加载，
+`vsgpu_kernels.cubin` 供 `vvfg` / `vlsfg` 的 GPU 驻留路径加载，`cuda_flow_kernels.cubin` 供 `vanr` 的
+`anr_flow="cuda"` 原生光流加载。
 
 `vvfg` / `vfsr4` 的引擎包是 NVIDIA Video Effects 与 AMD FidelityFX 的原厂二进制（体积大，`vfg` 约
 200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。`anr` 包来自游戏
@@ -117,6 +120,7 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 | `mode` | 1 | 仅 `vvfg`：模型档 `0` low / `1` medium / `2` high；`VFG_MODE` 环境变量可覆盖 |
 | `lanes` | 1 | 仅 `vvfg`：多 lane CPU 路径的 lane 数，钳到 `min(lanes, 7, multi-1)`；每条 lane 独立 CUDA context、显存每 lane 约 +0.6 GB；只在 CPU 路径生效，默认保持 1 |
 | `provider` | 无（`sm86`） | 仅 `vdlssg` / `vxessfg`：`sm86` = 历史 dlssg_for_sm86 代理（默认）；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2-6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；`xemfg` = MFGUnlocker.dll XeSS-FG provider（默认 Vulkan，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2-6×，需 `proxy_dir\RTXMFG-XeSS`）；环境变量 `VDLSSG_PROVIDER` / `VXESSFG_PROVIDER` |
+| `xemfg_model` / `xemfg_tensor_cores` / `xemfg_tensor_cores_mask` / `xemfg_scene_change_threshold` / `xemfg_hdr10_flag` / `xemfg_output_ring` | `port` / `1` / `1ffff` / `off` / `off` / `2` | 仅 `vxessfg` 且 `provider=xemfg`：模型（`default` / `port`）、Tensor Core 开关与掩码（16 进制 `0..0x1ffff`）、场景切换阈值（`off` / `intel` / `0..1`）、HDR10 标志（`off` / `stock`）、输出环（`1` / `2`）；无 `provider=xemfg` 时传入报错 |
 | `lsfg_model` | 3.1 | 仅 `vlsfg`：`3.1`（`lsfg-vk.dll` 的 SPIR-V，可走 GPU 驻留）/ `4.0`（`Lossless.dll` 经 `libvkd3d-shader` 转 SPIR-V 并缓存；首版仅 CPU 路径、仅 SDR sRGB，无 perf/fp16 变体） |
 | `lsfg_perf` / `lsfg_fp16` | 0 | 仅 `vlsfg`：性能模式 / fp16 加速（需 Vulkan 1.2 + `shaderFloat16`）；4.0 不支持 |
 | `lsfg_flow` | 1.0 | 仅 `vlsfg`：光流强度，钳到 `0.25..1.0` |
@@ -165,7 +169,7 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | 插件 | 引擎 | 倍率 | 依赖 |
 |---|---|---|---|
 | `core.vdlssg.FrameGen` | DLSS-G | 2-6× | RTX 20/30 系（sm86 解锁）；6× 需要本仓库 `dlss45` 包 |
-| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2-4× | 无硬件锁定，走同一套代理；上限 4×（`MaxGeneratedFrames=3`）；sm86 上旧的 3×/4× `0xe0d55001` 已由新桥修复 |
+| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2-4× | 无硬件锁定，走同一套代理；上限 4×（`MaxGeneratedFrames=3`）；sm86 上旧的 3×/4× `0xe0d55001` 已由新桥修复；`provider=xemfg` 走 MFGUnlocker XeSS-FG provider（2-6×，需 `xessfg\RTXMFG-XeSS\`） |
 | `core.vvfg.FrameGen` | VFG（NVIDIA Video Frame Generation） | 2-8× | NVIDIA Video Effects 运行库（不随本仓库源码分发） |
 | `core.vfsr4.FrameGen` | FSR4（AMD FidelityFX Frame Generation） | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库源码分发） |
 | `core.vanr.FrameGen` | ANR（Apex Neural Rendering，D3D12） | 2-6× | 引擎包 `anr\` 随 release 附件提供；上游无 LICENSE/NOTICE，再分发自行确认授权 |
@@ -174,7 +178,7 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | `core.vlsfg.FrameGen` | LSFG（Lossless Scaling） | 2-8× | `vlsfg.dll` 与 `lsfg\` 引擎包不随 release 附件分发：DLL 本地构建，引擎包自备（Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`） |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
-0.5.0 起源码七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 两个后端；FlyHigh / LSFG 只本地构建，不进附件），`build.bat` 一次编九个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
+0.6.0 起源码七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 两个后端；FlyHigh / LSFG 只本地构建，不进附件），`build.bat` 一次编九个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
 
 ## 7. 排错
 
