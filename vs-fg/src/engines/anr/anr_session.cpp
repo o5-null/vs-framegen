@@ -33,6 +33,8 @@
 #include "d3d12/fg_io.h"
 #include "nvof/nvof_motion.h"
 
+#include "flow/cuda_flow.h"
+
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_defs_dlssg.h>
 #include <nvsdk_ngx_helpers_dlssg_d3d.h>
@@ -655,6 +657,16 @@ struct AnrSession::Impl : fg::HostSession {
   uint32_t nvofFails = 0;
   bool nvofArmed = false;
 
+  // 原生 CUDA 光流（flow/cuda_flow.h）：无宿主 mv 时的默认运动来源，不依赖 NVOF。
+  // VDLSSG_ANR_FLOW 选来源：cuda（默认）/ nvof / off；未设时旧的 VDLSSG_ANR_NVOF=0 等价 off。
+  // CUDA 初始化或计算失败会记日志并回退到 NVOF（可用时）或零场，不中断播放。
+  enum class FlowSource { Cuda, Nvof, Off };
+  FlowSource flowSource = FlowSource::Cuda;
+  std::unique_ptr<vdlssg::CudaFlow> cudaFlow;
+  bool cudaFlowDisabled = false;
+  // 按需初始化 NVOF 前端（FLOW=nvof，或 CUDA 不可用时的回退）。失败会置 nvofDisabled。
+  bool ensureNvof();
+
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t motionWidth = 0;
@@ -770,6 +782,33 @@ struct AnrSession::Impl : fg::HostSession {
 
 AnrSession::AnrSession() : impl_(std::make_unique<Impl>()) {}
 
+bool AnrSession::Impl::ensureNvof() {
+  if (nvof != nullptr) return true;
+  if (nvofDisabled) return false;
+  // VDLSSG_ANR_NVOF_GRID 可选 1/2/4，默认 4——本机 1600x900 平移实测 grid 4/2/1 的中点
+  // PSNR 为 53.1 / 52.1 / 51.6 dB，4x4 块最干净也最便宜。
+  std::string nvError;
+  if (!gpu->enableLumaFromColor(nvError)) {
+    logLine("NVOF disabled: %s", nvError.c_str());
+    nvofDisabled = true;
+    return false;
+  }
+  uint32_t grid = 4;
+  if (const char* gridEnv = std::getenv("VDLSSG_ANR_NVOF_GRID")) {
+    const int parsed = std::atoi(gridEnv);
+    if (parsed == 1 || parsed == 2 || parsed == 4) grid = static_cast<uint32_t>(parsed);
+  }
+  auto nv = std::make_unique<vdlssg::NvOfMotion>();
+  if (!nv->init(gpu->device(), width, height, grid, nullptr, nvError)) {
+    logLine("NVOF disabled: %s", nvError.c_str());
+    nvofDisabled = true;
+    return false;
+  }
+  nvof = std::move(nv);
+  logLine("NVOF enabled (grid %u)", grid);
+  return true;
+}
+
 bool AnrSession::Impl::init(const Config& config, std::string& error) {
   g_logEnabled = config.log;
 
@@ -814,30 +853,35 @@ bool AnrSession::Impl::init(const Config& config, std::string& error) {
   }
   gpu->setProfiling(true);
 
-  // 光流前端默认打开：宿主不传 mv 时这是 ANR 唯一的运动来源（VDLSSG_ANR_NVOF=0 可关掉，
-  // VDLSSG_ANR_NVOF_GRID 可选 1/2/4，默认 4——本机 1600x900 平移实测 grid 4/2/1 的中点
-  // PSNR 为 53.1 / 52.1 / 51.6 dB，4x4 块最干净也最便宜）。
-  const char* nvofEnv = std::getenv("VDLSSG_ANR_NVOF");
-  const bool wantNvof = !(nvofEnv != nullptr && std::string(nvofEnv) == "0");
-  if (wantNvof) {
-    std::string nvError;
-    if (!gpu->enableLumaFromColor(nvError)) {
-      logLine("NVOF disabled: %s", nvError.c_str());
-    } else {
-      uint32_t grid = 4;
-      if (const char* gridEnv = std::getenv("VDLSSG_ANR_NVOF_GRID")) {
-        const int parsed = std::atoi(gridEnv);
-        if (parsed == 1 || parsed == 2 || parsed == 4) grid = static_cast<uint32_t>(parsed);
-      }
-      auto nv = std::make_unique<vdlssg::NvOfMotion>();
-      if (!nv->init(gpu->device(), width, height, grid, nullptr, nvError)) {
-        logLine("NVOF disabled: %s", nvError.c_str());
-      } else {
-        nvof = std::move(nv);
-        logLine("NVOF enabled (grid %u)", grid);
-      }
+  // 光流前端：宿主不传 mv 时 ANR 唯一的运动来源。默认走原生 CUDA 光流（flow/cuda_flow.h，
+  // 多尺度 LK/CLG，纯 CUDA 内核），VDLSSG_ANR_FLOW 可选 cuda（默认）/ nvof（旧 NVOF，grid 见
+  // ensureNvof）/ off（零场）；未设 FLOW 时旧的 VDLSSG_ANR_NVOF=0 仍表示关闭。CUDA 初始化失败
+  // 会记日志并回退到 NVOF，再不行就零场（等价两帧交叉淡化），不中断播放。
+  flowSource = FlowSource::Cuda;
+  if (const char* flowEnv = std::getenv("VDLSSG_ANR_FLOW")) {
+    if (std::strcmp(flowEnv, "nvof") == 0) {
+      flowSource = FlowSource::Nvof;
+    } else if (std::strcmp(flowEnv, "off") == 0) {
+      flowSource = FlowSource::Off;
     }
+  } else if (const char* nvofEnv = std::getenv("VDLSSG_ANR_NVOF")) {
+    if (std::string(nvofEnv) == "0") flowSource = FlowSource::Off;
   }
+  if (flowSource == FlowSource::Cuda) {
+    std::string cuError;
+    auto cu = std::make_unique<vdlssg::CudaFlow>();
+    if (cu->init(width, height, cuError)) {
+      cudaFlow = std::move(cu);
+      logLine("CUDA optical flow enabled (%ux%u)", width, height);
+    } else {
+      logLine("CUDA optical flow disabled: %s", cuError.c_str());
+      cudaFlowDisabled = true;
+      flowSource = ensureNvof() ? FlowSource::Nvof : FlowSource::Off;
+    }
+  } else if (flowSource == FlowSource::Nvof) {
+    if (!ensureNvof()) flowSource = FlowSource::Off;
+  }
+  if (flowSource == FlowSource::Off) logLine("optical flow disabled: zero motion field");
 
   if (format.isYuv()) {
     fg::ColorFormat packed = format;
@@ -923,6 +967,7 @@ void AnrSession::Impl::shutdown() {
     }
   }
   params.reset();
+  cudaFlow.reset();
   nvof.reset();
   gpu.reset();
   initialized = false;
@@ -1132,12 +1177,13 @@ bool AnrSession::Impl::preparePairFrame(const fg::HostRequest& req, std::string&
   ++pushedFrames;
   hookReset = firstPush;
 
-  // Motion source priority: the host's mv for this frame; otherwise the NVOF estimate; otherwise
-  // the zero field (the host's mv crop lacks this frame). A self-measured flow is "this frame ->
-  // the previously pushed frame", matching the engine's stored history order; a jump (seek, filter
-  // restart) makes the two frames non-adjacent and seeds again from a zero field.
+  // Motion source priority: the host's mv for this frame; otherwise the native CUDA flow
+  // (default); otherwise the NVOF estimate; otherwise the zero field. A self-measured flow is
+  // "this frame -> the previously pushed frame", matching the engine's stored history order.
   bool nvofMotion = false;
-  const bool nv = nvofReady();
+  bool cudaMotion = false;
+  bool fresh = false;
+  double flowMs = 0.0;
   zeroMotion = false;
   if (hookCurMv != nullptr) {
     const double m0 = nowMs();
@@ -1150,39 +1196,89 @@ bool AnrSession::Impl::preparePairFrame(const fg::HostRequest& req, std::string&
       nvofPrevValid = false;
       nvofLumaPending = false;
     }
-  } else if (nv) {
-    if (nvofPrevValid && lastPairValid && req.pairIndex != lastPairIndex + 1) {
-      nvofPrevValid = false;
-      nvofLumaPending = false;
-      nvofArmed = true;
-    }
-    const double t0 = nowMs();
-    bool fresh = false;
-    if (!estimateMotion(error, false, &fresh)) {
-      return false;
-    }
-    uploadMs += nowMs() - t0;
-    if (fresh) {
-      nvofFails = 0;
-    } else if (!nvofArmed && zeroMotion && nvofFails < 8) {
-      // Recent pairs were zero fields: run zero this pair too, and quietly retry later.
-      ++nvofFails;
-    } else {
-      zeroMotion = false;
-      nvofFails = 0;
-    }
-    nvofMotion = !zeroMotion;
-    if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
-      FGLOG_I("vanr", "NVOF frame=%llu estimate=%.2f ms fresh=%d zero=%d", pushFrameId,
-                   nowMs() - t0, (int)fresh, (int)zeroMotion);
-    }
   } else {
-    zeroMotion = true;
+    // 1) 原生 CUDA 光流：两帧都在 CPU 侧（req.prev = 上一帧、req.cur = 当前帧），直接取亮度
+    //    计算，不经过 D3D12 读回。每一对独立计算、无历史状态：首帧、seek/跳组同样直接按这
+    //    两帧算。结果写进 motion 上传缓冲，recordPreEvaluate(copyMotion=true) 再把它复制进
+    //    引擎的 motion 纹理；同一对的多帧只走一次 hostPreparePair，所以只算一次。
+    if (flowSource == FlowSource::Cuda && cudaFlow != nullptr && !cudaFlowDisabled) {
+      const double t0 = nowMs();
+      std::string cuError;
+      vdlssg::FlowSink sink;
+      bool ok = false;
+      sink.data = gpu->mapMotion(cuError);
+      if (sink.data != nullptr) {
+        sink.width = gpu->motionWidth();
+        sink.height = gpu->motionHeight();
+        sink.rowPitch = gpu->motionRowPitch();
+        ok = cudaFlow->compute(*req.prev, *req.cur, *req.format, sink, cuError);
+        gpu->unmapMotion();
+      }
+      flowMs = nowMs() - t0;
+      uploadMs += flowMs;
+      if (ok) {
+        cudaMotion = true;
+        fresh = true;
+      } else {
+        // 光流失败不该让播放线失败：本会话停用 CUDA 光流，有 NVOF 就切过去（从头播种），
+        // 否则走下面的零场分支。
+        logLine("CUDA optical flow disabled: %s", cuError.c_str());
+        cudaFlowDisabled = true;
+        if (ensureNvof()) {
+          flowSource = FlowSource::Nvof;
+          nvofPrevValid = false;
+          nvofLumaPending = false;
+          nvofArmed = true;
+          nvofFails = 0;
+        } else {
+          flowSource = FlowSource::Off;
+        }
+      }
+    }
+    // 2) NVOF 估流（VDLSSG_ANR_FLOW=nvof，或 CUDA 光流不可用时的回退）。
+    if (!cudaMotion && flowSource == FlowSource::Nvof && nvofReady()) {
+      if (nvofPrevValid && lastPairValid && req.pairIndex != lastPairIndex + 1) {
+        nvofPrevValid = false;
+        nvofLumaPending = false;
+        nvofArmed = true;
+      }
+      const double t0 = nowMs();
+      if (!estimateMotion(error, false, &fresh)) {
+        return false;
+      }
+      flowMs = nowMs() - t0;
+      uploadMs += flowMs;
+      if (fresh) {
+        nvofFails = 0;
+      } else if (!nvofArmed && zeroMotion && nvofFails < 8) {
+        // Recent pairs were zero fields: run zero this pair too, and quietly retry later.
+        ++nvofFails;
+      } else {
+        zeroMotion = false;
+        nvofFails = 0;
+      }
+      nvofMotion = !zeroMotion;
+    } else if (!cudaMotion) {
+      // 3) 没有可用的光流来源：显式写零场（也清掉失败/停用前留在上传缓冲里的旧场）。
+      if (!vdlssg::fgZeroMotion(*gpu, error)) {
+        return false;
+      }
+      zeroMotion = true;
+    }
+  }
+
+  if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
+    const char* source = hookCurMv != nullptr ? "host"
+                         : cudaMotion         ? "cuda"
+                         : nvofMotion         ? "nvof"
+                                              : "zero";
+    FGLOG_I("vanr", "FLOW source=%s frame=%llu estimate=%.2f ms fresh=%d zero=%d", source,
+            pushFrameId, flowMs, (int)fresh, (int)zeroMotion);
   }
 
   // Whether this pair's motion buffer was just written (host field, self-measured field, or the
   // explicit zero). Later indexes of the same pair do not copyMotion again.
-  hookCopyMotion = hookCurMv != nullptr || nvofMotion || zeroMotion;
+  hookCopyMotion = hookCurMv != nullptr || cudaMotion || nvofMotion || zeroMotion;
   return true;
 }
 

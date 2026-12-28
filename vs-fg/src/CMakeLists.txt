@@ -226,8 +226,12 @@ fg_plugin(vanr FG_PLUGIN_VANR "${VS_INCLUDE}"
   SOURCES ${FG_CORE}
           engines/anr/anr_session.cpp
           ${FG_D3D12} d3d12/fg_io.cpp ${FG_FLOW} gpu/vsgpu_cu.cpp
+          flow/cuda_flow.cpp
   INCS "${CUDA_PATH}/include"
   LIBDIRS "${CUDA_PATH}/lib/x64")
+# Native CUDA optical flow cubin for ANR (loaded by cuda_flow.cpp from the DLL directory).
+fg_cubin(vanr_flow cuda_flow_kernels.cubin flow/cuda_flow_kernels.cu)
+add_dependencies(vanr vanr_flow_kernels)
 
 fg_plugin(vanrvk FG_PLUGIN_VANRVK "${VS_INCLUDE}"
   SOURCES ${FG_CORE}
