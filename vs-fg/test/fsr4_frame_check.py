@@ -5,7 +5,7 @@ import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-script = os.path.join(HERE, os.environ.get("FSR4_SCRIPT", "fsr4.vpy"))
+script = os.path.join(HERE, os.environ.get("FSR4_SCRIPT", "VSFG_FSR4.vpy"))
 ns = {"__file__": script, "__name__": "__main__"}
 with open(script, "r", encoding="utf-8") as f:
     exec(compile(f.read(), script, "exec"), ns)

@@ -1,45 +1,82 @@
-### NVIDIA Video Frame Generation 补帧（NVVFG 模型）—— N 卡专用
-### 依赖：vs-plugins\vvfg.dll + vs-plugins\bin\vfg\（引擎包：nvVFXVideoFrameGeneration.dll 等）
-### 用法：vf set vapoursynth="~~/vs/MEMC_VFG_NV.vpy"
-### 特点：2×~6× 可调；每个内插点独占一条 CUDA lane（各写自己的模型历史）
-### 特点：模型档位 low/medium/high 可调，默认 medium（与 high 只差 0.4 dB PSNR-Y，快一倍多）
-### 注意：medium 档 1080p 每张内插约 3 ms、每条 lane 约 0.7 GB 显存；high 档约 30 ms / 1.4 GB
-### 注意：4K 像素 4 倍，10 GB 卡只够 2×；倍数越高真实输出越低（1080p60 源实测 2× 约 32 fps，6× 约 7 fps）
-### 注意：NGX 路径的 DLSS-G/XeSS-FG 与本引擎不要加载进同一个进程
+### NVIDIA Video Frame Generation 补帧（直连 VapourSynth 插件，不经过 k7sfunc）
+### 依赖：vs-plugins\vvfg.dll + vs-plugins\vfg\（引擎包：nvVFXVideoFrameGeneration.dll 等）
+### 用法：vf set vapoursynth="~~/vs/VSFG_VFG.vpy"
+### 特点：直接在相邻两帧之间插 Multi-1 张，输出帧率 = 源帧率 × Multi
+### 注意：k7sfunc 的对应模板叫 MEMC_VFG_NV.vpy；本脚本不做 k7 的参数面板/OSD 通道
+### 参数：已接入插件支持的全部 vvfg 选项
 
-import k7sfunc as k7f
+import os
+
+import vapoursynth as vs
+
+core = vs.core
 
 ############
 # 用户选项 #
 ############
 
-Multi = 2
-Mode = 1
-Scene = 0.12
-Dup = 0.005
-Gpu = None
-Pre_H = 0
-Log = False
-## 整数 2..6：输出倍数。插件为每个内插点开一条 CUDA lane（显存 ×(Multi-1)），
-##   vfg 模型本身能连续内插，不需要"只填中点"；越界会被钳回 2..6
-## 整数 0..2：模型档位，0 低 / 1 中（默认）/ 2 高。medium 已接近 high 的画质，
-##   却快一倍多；high 留给静态画面/画质优先的场景。越界会被钳回 0..2
-## 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
-##   闪光/曝光跳变不会误判；快节奏素材可调到 0.15~0.2
-## 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧、跳过引擎；0 关闭
-## 整数，DXGI 显卡序号，0 为排序一号；None 用 0（本引擎不经过 sm86 代理，没有"跟随代理"这回事）
-## 整数，>0 时先把源预缩到这个高度再补帧
-## <True|False> 每帧向 stderr 打一行 evaluate 耗时
+Multi = 2        # 整数 2..8，帧率倍数；每对相邻源帧插 Multi-1 张
+Mode = 1         # 整数 0..2，模型档位：0 低 / 1 中（默认）/ 2 高
+Lanes = 1        # 整数 1..min(Multi-1,7)，CPU 插帧并行 lane 数（每条约 0.6GB@1080p 显存）
+Scene = 0.12     # 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
+Dup = 0.005      # 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧；0 关闭
+Cadence = 0.0    # 浮点 0..1，一拍二/拍三节奏阈值；>0 时改由组调度处理重复帧（Dup 失效），0 关闭
+Force8 = False   # <True|False> 强制引擎按 8bit 处理
+Gpu = None       # 整数，显卡序号，0 为排序一号；None 用 0
+Resident = 0     # <0|1|2> 0 跟随 clip / 1 仅 CPU 路径 / 2 要求 GPU 驻留路径
+Pre_H = 0        # 整数，>0 时先把源预缩到这个高度再补帧
+Proxy = ""       # 字符串，引擎包目录；留空按 vs-plugins\vfg 找
+Log = False      # <True|False> 每帧向 stderr 打一行 evaluate 耗时
 
-#### OSD 参数通道 ####
-# 前端脚本用 vf set 的 user-data 子参数传值，例如
-#   vf set @VVFG:vapoursynth="~~/vs/MEMC_VFG_NV.vpy":user-data="scene=0.12;duplicate=0.005;gpu=0"
-# 优先级：字面量 < 环境变量（VVFG_*）< user_data；解析/插件定位/上行报告都在 k7f.FRAMEGEN_VPY 里
 
-out = k7f.FRAMEGEN_VPY(
-	video_in, __file__, engine="vvfg", fps_in=container_fps,
-	user_data=globals().get("user_data"),
-	multi=Multi, mode=Mode, scene=Scene, duplicate=Dup, pre_h=Pre_H, gpu=Gpu, log=Log,
+def load_plugin(name):
+    """按 vs-plugins 布局显式 LoadPlugin；找不到就报错。"""
+    here = os.path.dirname(os.path.abspath(os.fspath(__file__)))
+    dll = name + ".dll"
+    for cand in (
+        os.path.join(here, os.pardir, os.pardir, "vs-plugins", dll),
+        os.path.join(here, os.pardir, "vs-plugins", dll),
+        os.path.join(here, dll),
+    ):
+        if os.path.isfile(cand):
+            core.std.LoadPlugin(os.path.abspath(cand))
+            return
+    raise vs.Error("VSFG_VFG: 找不到 " + dll)
+
+
+load_plugin("vvfg")
+
+clip = video_in
+if Pre_H and clip.height > Pre_H:
+    w = int(round(clip.width * Pre_H / clip.height / 2.0)) * 2
+    clip = core.resize.Bilinear(clip, width=w, height=Pre_H)
+
+kw = {}
+if Gpu is not None:
+    kw["gpu"] = Gpu
+if Proxy:
+    kw["proxy_dir"] = Proxy
+
+out = core.vvfg.FrameGen(
+    clip,
+    multi=Multi,
+    mode=Mode,
+    lanes=Lanes,
+    scene_threshold=Scene,
+    duplicate_threshold=Dup,
+    cadence_threshold=Cadence,
+    force8bit=1 if Force8 else 0,
+    resident=Resident,
+    log=1 if Log else 0,
+    **kw,
 )
-
+# 输出帧率必须显式声明：互操作版 vf_vapoursynth 的帧请求窗口依赖输出帧率推算 pts，
+# 未声明时 out_expected_pts() 始终返回未知，滤镜不会向 VS 请求任何帧（表现为播放卡住）。
+fps_in = globals().get("container_fps", 0)
+if fps_in and fps_in > 0:
+    out = core.std.AssumeFPS(
+        out,
+        fpsnum=int(round(fps_in * 1000)) * Multi,
+        fpsden=1000,
+    )
 out.set_output()

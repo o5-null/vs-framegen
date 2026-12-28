@@ -1,5 +1,5 @@
 # XeSS-FG smoke: 1080p source through xessfg (Engine=XeSS, MaxGeneratedFrames=3 -> 4x).
-# Run:  vspipe -p test\xess4.vpy NUL
+# Run:  vspipe -p test\VSFG_XESSFG.vpy NUL
 import os
 
 import vapoursynth as vs

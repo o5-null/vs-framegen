@@ -1,5 +1,5 @@
 # NVIDIA Video Frame Generation smoke: 1080p source through vfg (Video Effects SDK 1.3).
-# Run:  vspipe -p test\vfg4.vpy NUL
+# Run:  vspipe -p test\VSFG_VFG.vpy NUL
 # Needs the in-process sm_89 -> sm_86 unlock, which vfg_session.cpp installs on the model DLL's IAT.
 import os
 

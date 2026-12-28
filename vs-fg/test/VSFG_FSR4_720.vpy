@@ -1,4 +1,4 @@
-# Timing probe: same graph as fsr4.vpy but at 720p, to tell a bandwidth-bound readback
+# Timing probe: same graph as VSFG_FSR4.vpy but at 720p, to tell a bandwidth-bound readback
 # from a fixed cross-device sync cost.
 import os
 import vapoursynth as vs

@@ -1,5 +1,5 @@
 # 6x smoke: 1080p source through dlss45 (MaxGeneratedFrames=5 -> 5 interpolated frames).
-# Run:  cmd /c "E:\code\dlssg-vfi\.venv\Scripts\vspipe.exe -p test\mf6.vpy NUL"
+# Run:  cmd /c "E:\code\dlssg-vfi\.venv\Scripts\vspipe.exe -p test\VSFG_DLSSG.vpy NUL"
 # The DLSS-G model preset comes from VDLSSG_PRESET: "a" (default model), "c" (FG Lite, faster and
 # slightly softer), or "b" (refused - it needs a HUD-less image plus a UI plane the plugin cannot
 # hand over). The plugin writes the value into <proxy_dir>\dlssg_sm86.ini before it pins it.
