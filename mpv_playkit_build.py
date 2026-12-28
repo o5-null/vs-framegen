@@ -9,7 +9,8 @@
 不带动作 = 交互菜单；带动作 = 跑一次就退出。
 
 设计要点：
-  * 只保留本地开发用的两个动作：``d/dev`` 本地互操作构建、``x/cl`` 只重编插件 DLL；
+  * 只保留本地开发用的两个动作：``d/dev`` 本地测试构建（交互选档位包 / CPU 或互操作 /
+    mpv 与 vs-fg 来源 / 输出目录）、``x/cl`` 只重编插件 DLL；
     旧的本地构建/发布/打包/冒烟/回归/配置/pin/状态/清理/shell 入口已移除；
   * 构建链本体（mpv-playkit/build 包）一行没改，这里只做「调用 + 选择 + 报告」；
   * dev 构建直接覆盖 ``dev\\mpv``，不再生成 zip/7z 等归档；
@@ -38,8 +39,8 @@ ACTIONS = {
 USAGE = """\
 mpv-playkit-build.bat [动作] [附加参数...]
 
-  d / dev        本地互操作构建：本地整套 ninja 并行重编（mpv/FFmpeg/VS/引擎）+ 覆盖 dev\\mpv
-                 （不生成 zip/7z 归档）
+  d / dev        本地测试构建：交互选档位包、CPU 驻留或互操作、mpv/vs-fg 来源、输出目录
+                 （dev\\mpv 或 mpv-playkit\\dist\\stage；不生成 zip/7z 归档）
   x / cl         只重编本地插件 DLL（vs-fg + vsaji），不装配
   h / help       显示本帮助
 
@@ -135,14 +136,60 @@ def pick_pack() -> str:
     return " ".join(chosen)
 
 
-def cmd_dev(rest: list[str]) -> int:
-    """本地互操作构建：整套 vk-interop（mpv/FFmpeg/VS R82/vsxexport/引擎/配置）
-    从本地源码用 ninja 并行重编，装配结果直接覆盖 dev\\mpv 播放器目录。
+def ask_choice(prompt: str, choices: dict[str, str], default: str) -> str:
+    """读一个选项：输入 key 映射到值；空回车（或 EOF）取 default；非法输入重问。"""
+    while True:
+        raw = ask(prompt)
+        if not raw:
+            return default
+        key = raw.lower()
+        if key in choices:
+            return choices[key]
+        say(f"  [x] 没有这个选项: {raw}")
 
-    走 build_dev.py --interop：普通组件照 lock 下载，k7sfunc 直接读磁盘工作区。
-    互操作整套来自 ..\\vk-interop 的本地构建（ninja 并行），不再下载 lock 里的
-    正式版 mpv / vsfg；--no-interop 才退回旧的 lock mpv + vsfg 正式版/本地模式。
-    产物只有 <工作区根>\\dev\\mpv（直接跑里面的 mpv.exe），不再打 zip/7z 归档。
+
+def pick_path() -> str:
+    """选运行路径：CPU 驻留（playkit-pre 主线）还是互操作（vk-interop 本地整套）。"""
+    say("  运行路径:")
+    say("    [1] CPU 驻留（playkit-pre 主线：官方 mpv + lock vsfg，非互操作）")
+    say("    [2] 互操作（本地 vk-interop 整套：mpv/FFmpeg/VS R82/引擎，GPU 驻留）")
+    return ask_choice("选哪个（回车 = 2）: ", {"1": "cpu", "2": "interop"}, "interop")
+
+
+def pick_sources() -> tuple[str, str]:
+    """CPU 路径下分别选 mpv 与 vs-fg 的来源：官方正式版还是本地源码构建。"""
+    say("  mpv 来源:")
+    say("    [1] 官方正式版（shinchiro 官方构建，不重编）")
+    say("    [2] 本地源码构建（从 mpv-src 重编）")
+    say("    [3] 缓存（不下载也不重编）")
+    mpv = ask_choice("选哪个（回车 = 1）: ",
+                     {"1": "official", "2": "fork", "3": "cache"}, "official")
+    say("  vs-fg 来源:")
+    say("    [1] 本地源码构建（重编 vs-fg 引擎 DLL + vsaji）")
+    say("    [2] 官方正式版（lock 里的 vs-framegen）")
+    say("    [3] 缓存（全走 lock）")
+    vsfg = ask_choice("选哪个（回车 = 1）: ",
+                      {"1": "local", "2": "official", "3": "cache"}, "local")
+    return mpv, vsfg
+
+
+def pick_output() -> str:
+    """选输出去向：覆盖本机测试播放器 dev\\mpv，还是只装配到 mpv-playkit\\dist\\stage。"""
+    say("  输出目录:")
+    say(f"    [1] {PLAYER_DIR}（覆盖本机测试播放器）")
+    say(f"    [2] {REPO / 'dist' / 'stage'}（只装配到 stage，不覆盖播放器）")
+    return ask_choice("选哪个（回车 = 1）: ", {"1": "player", "2": "stage"}, "player")
+
+
+def cmd_dev(rest: list[str]) -> int:
+    """本地测试构建：无参数（菜单进入）时逐项交互提问——档位包、运行路径
+    （CPU 驻留 / 本地互操作整套）、mpv 与 vs-fg 来源（官方正式版 / 本地源码构建）、
+    输出目录（dev\\mpv 或 mpv-playkit\\dist\\stage）。
+
+    互操作路径走 build_dev.py --interop：整套 vk-interop（mpv/FFmpeg/VS R82/
+    vsxexport/引擎/配置）从本地源码 ninja 并行重编；CPU 路径走 --no-interop 的
+    lock mpv + vsfg 流程（可用 --mpv-source/--vsfg-source 选来源）。
+    命令行带参数（如 `d vsdlssg`）时不再提问，按参数与默认值直接跑。
     """
     packs = _known_packs()
     parser = argparse.ArgumentParser(prog="dev", add_help=False)
@@ -155,7 +202,16 @@ def cmd_dev(rest: list[str]) -> int:
     parser.add_argument("--no-local-dlls", action="store_true",
                         help="不重编 vs-fg / vsaji 的本地 DLL（默认每次都编）")
     parser.add_argument("--no-interop", action="store_true",
-                        help="不启用本地互操作整套，退回旧的 lock mpv/vsfg 流程")
+                        help="不启用本地互操作整套，退回旧的 lock mpv/vsfg 流程（CPU 路径）")
+    parser.add_argument("--interop", action="store_true",
+                        help="启用本地互操作整套（默认；与 --no-interop 互斥）")
+    parser.add_argument("--mpv-source", choices=("official", "fork", "cache"),
+                        help="mpv 来源（仅 CPU 路径；默认 official）")
+    parser.add_argument("--vsfg-source", choices=("local", "official", "cache"),
+                        help="vs-fg 来源（仅 CPU 路径；默认 local）")
+    parser.add_argument("--stage-dir", metavar="DIR",
+                        help="装配 stage 输出根目录（默认 .work\\dev-stage；"
+                             "配 --no-player 时保留 stage，例如 mpv-playkit\\dist\\stage）")
     parser.add_argument("--local", action="append", default=[], metavar="ID",
                         help="改从工作区取源码的组件（逗号分隔，可重复）；"
                              "默认 k7sfunc，all=全部可读工作区的组件，none=全走 lock")
@@ -170,8 +226,15 @@ def cmd_dev(rest: list[str]) -> int:
     if passthrough:
         say("[x] 无法识别的参数: " + " ".join(passthrough))
         say("    可用参数: --pack NAME --no-mpv --no-local-dlls --no-interop "
-            "--keep-stage --player DIR --no-player --version VER --local ID[,ID]|all|none")
+            "--interop --mpv-source official|fork|cache --vsfg-source local|official|cache "
+            "--stage-dir DIR --keep-stage --player DIR --no-player --version VER "
+            "--local ID[,ID]|all|none")
         return 2
+
+    if known.interop and known.no_interop:
+        say("[x] --interop 和 --no-interop 只能选一个")
+        return 2
+    interactive = not rest  # 从菜单进入（或 `bat d` 无参数）才逐项交互提问
 
     # argparse 只解析第一个位置参数组，`dev a b` 会把 b 丢进 passthrough；
     # 所以在 rest 里手工按「已知档位包名」补回位置参数。
@@ -185,27 +248,64 @@ def cmd_dev(rest: list[str]) -> int:
             return 1
         names = chosen.split()
 
+    # 运行路径：CPU 驻留（lock mpv + vsfg）还是本地互操作整套（vk-interop）
+    if known.interop:
+        path = "interop"
+    elif known.no_interop:
+        path = "cpu"
+    elif interactive:
+        path = pick_path()
+    else:
+        path = "interop"
+
+    mpv_source = known.mpv_source
+    vsfg_source = known.vsfg_source
+    if path == "cpu" and interactive:
+        mpv_source, vsfg_source = pick_sources()
+
+    stage_dir = known.stage_dir
+    if interactive and known.player is None and not known.no_player and stage_dir is None:
+        if pick_output() == "stage":
+            stage_dir = str(REPO / "dist" / "stage")
+
     if not (REPO / "build_dev.py").is_file():
         say(f"[x] 找不到 {REPO / 'build_dev.py'}")
         return 1
-    target = "不覆盖播放器（--no-player）" if known.no_player \
-        else (known.player or str(PLAYER_DIR))
+    if known.no_player:
+        target = "不覆盖播放器（--no-player）"
+    elif known.player:
+        target = known.player
+    elif stage_dir:
+        target = stage_dir
+    else:
+        target = str(PLAYER_DIR)
     title(f"本地测试构建 -> {target}")
     say("  档位包: " + ", ".join(names))
+    say("  路径: " + ("互操作（本地 vk-interop 整套）" if path == "interop" else "CPU 驻留"))
     cmd = [sys.executable, str(REPO / "build_dev.py"), *names]
     if known.no_mpv:
         cmd.append("--no-mpv")
     if known.no_local_dlls:
         cmd.append("--no-local-dlls")
-    if not known.no_interop:
-        # d 动作默认走本地互操作整套（vk-interop：ninja 并行重编全部组件）
+    if path == "interop":
+        # 本地互操作整套（vk-interop：ninja 并行重编全部组件）
         cmd.append("--interop")
+    else:
+        if mpv_source:
+            cmd += ["--mpv-source", mpv_source]
+        if vsfg_source:
+            cmd += ["--vsfg-source", vsfg_source]
     if known.keep_stage:
         cmd.append("--keep-stage")
     if known.player:
         cmd += ["--player", known.player]
     if known.no_player:
         cmd.append("--no-player")
+    if stage_dir:
+        cmd += ["--stage-dir", stage_dir]
+        # 只指定 stage 输出根且没指定播放器时，默认不覆盖 dev\mpv
+        if not known.player and not known.no_player:
+            cmd.append("--no-player")
     for cid in known.local:
         cmd += ["--local", cid]
     if known.version:
@@ -236,7 +336,7 @@ def cmd_cl(rest: list[str]) -> int:
 MENU = """\
   mpv-playkit 构建助手
   ------------------------------------------------------------
-   [d] 本地互操作构建        本地整套 ninja 并行重编（mpv/FFmpeg/VS/引擎）+ 覆盖 dev\\mpv
+   [d] 本地测试构建          交互选档位包 / CPU 或互操作 / 来源 / 输出目录
    [x] cl 重编插件          只重编 vs-fg / vsaji 的本地 DLL，不装配
    [h] 帮助
    [q] 退出
