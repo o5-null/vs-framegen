@@ -96,8 +96,11 @@ class Upsampler {
                                                   size_t(y) * sink.rowPitch);
       for (uint32_t x = 0; x < mw; ++x) {
         const size_t k = size_t(x) * 2;
-        const int32_t vx = rowTop_[k + 0] * (65536 - wy) + bottom[k + 0] * wy;
-        const int32_t vy = rowTop_[k + 1] * (65536 - wy) + bottom[k + 1] * wy;
+        // 列插值的结果已经是 65536 倍量级，再乘 16 位行权重会到 2^40 上下，必须用 int64 防溢出。
+        const int64_t vx =
+            int64_t(rowTop_[k + 0]) * (65536 - wy) + int64_t(bottom[k + 0]) * wy;
+        const int64_t vy =
+            int64_t(rowTop_[k + 1]) * (65536 - wy) + int64_t(bottom[k + 1]) * wy;
         dst[2 * x + 0] = floatToHalf(float(vx) * kFlowToPixel);
         dst[2 * x + 1] = floatToHalf(float(vy) * kFlowToPixel);
       }

@@ -654,7 +654,6 @@ struct AnrSession::Impl : fg::HostSession {
   // 零场连续出现的组数；超过阈值后强制重试一次测流（首帧、跳组之后的恢复）。
   uint32_t nvofFails = 0;
   bool nvofArmed = false;
-  // [diag] 记录 estimateMotion 成功播种时的 stream 编号（临时）。
 
   uint32_t width = 0;
   uint32_t height = 0;
@@ -932,8 +931,6 @@ void AnrSession::Impl::shutdown() {
 }
 
 bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool* fresh) {
-  FGLOG_I("vanr", "diag_estimate_enter ready=%d", (int)nvofReady());
-  std::fflush(stderr);
   if (!nvofReady()) return true;
   // manualField：这一帧的运动来自宿主，估算器只负责亮度历史，不覆盖 motion 缓冲。
   const bool manual = manualField;
@@ -948,21 +945,12 @@ bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool
   if (!gpu->endAndWait(error)) return false;
 
   // 2. 有上一帧才测流；流的方向是 current -> previous，正好是引擎对“这一帧”的约定。
-  FGLOG_I("vanr", "diag: session about to call nvof->execute (prevValid=%d)",
-               (int)nvofPrevValid);
-  std::fflush(stderr);
   bool measured = false;
-  FGLOG_I("vanr", "diag_if_test prev=%d manual=%d", (int)nvofPrevValid, (int)manual);
-  std::fflush(stderr);
   if (nvofPrevValid && !manual) {
     std::string nvError;
-    FGLOG_I("vanr", "diag_reached_branch");
-    std::fflush(stderr);
     if (nvof->execute(*gpu, nvError)) {
       measured = true;
     } else {
-      FGLOG_E("vanr", "diag: nvof->execute failed: %s", nvError.c_str());
-      std::fflush(stderr);
       // 驱动不可用不该让整条播放线失败：退回零场（等价于改动前的交叉淡化），并记住这个会话别再试。
       logLine("NVOF disabled after a failed estimate: %s", nvError.c_str());
       nvofDisabled = true;
@@ -973,25 +961,18 @@ bool AnrSession::Impl::estimateMotion(std::string& error, bool manualField, bool
     if (!vdlssg::fgZeroMotion(*gpu, error)) return false;
   }
   if (fresh != nullptr) *fresh = measured;
-  if (!measured) {
-    // 失败：历史被打断，下一组从零场重新播种，而不是拿一段不连续的亮度继续差。
+
+  if (nvofDisabled || manual) {
+    // 测流失败（本会话不再试）或宿主自带运动场：历史被打断，清空状态等下次重新播种。
     nvofPrevValid = false;
     nvofLumaPending = false;
     return true;
   }
-
-  // luma(1) 现在就是这一帧，下一次会通过上面的 roll 交给 reference 槽。
-  FGLOG_I("vanr", "diag_before_seed prev=%d", (int)nvofPrevValid);
-  std::fflush(stderr);
-  nvofPrevValid = true;  // resetHistory 之外唯一的置真点
-  FGLOG_I("vanr", "diag_seed_member at %p", (void*)&nvofPrevValid);
-  FGLOG_I("vanr", "diag_seed_value=%d", (int)nvofPrevValid);
-  std::fflush(stderr);
-  FGLOG_I("vanr", "diag_wrote_prev");
-  std::fflush(stderr);
+  // luma(1) 现在就是这一帧：测流成功时下一帧开头的 roll 会把它交给 reference 槽；首帧/跳组
+  // 没有 reference（measured=false，本次写零场）时，同样靠下一帧的 roll 把这一帧送进
+  // reference 槽并执行第一次 execute——不能在这里清掉，否则永远播种不上。
+  nvofPrevValid = true;
   nvofLumaPending = true;
-  FGLOG_I("vanr", "diag_seeded_prevValid_1");
-  std::fflush(stderr);
   return true;
 }
 
@@ -1192,8 +1173,8 @@ bool AnrSession::Impl::preparePairFrame(const fg::HostRequest& req, std::string&
     }
     nvofMotion = !zeroMotion;
     if (std::getenv("VDLSSG_NVOF_TRACE") != nullptr) {
-      FGLOG_I("vanr", "NVOF frame=%llu estimate=%.2f ms zero=%d", pushFrameId, nowMs() - t0,
-                   (int)zeroMotion);
+      FGLOG_I("vanr", "NVOF frame=%llu estimate=%.2f ms fresh=%d zero=%d", pushFrameId,
+                   nowMs() - t0, (int)fresh, (int)zeroMotion);
     }
   } else {
     zeroMotion = true;
@@ -1434,8 +1415,6 @@ uint64_t AnrSession::newStream() {
 }
 
 void AnrSession::resetHistory() {
-  FGLOG_I("vanr", "diag: resetHistory called");
-  std::fflush(stderr);
   std::lock_guard<std::mutex> guard(g_lock);
   impl_->scheduler.reset(*impl_);
   impl_->pushedFrames = 0;
@@ -1483,8 +1462,6 @@ bool AnrSession::generate(const PlaneView& prev, const PlaneView& cur, const Pla
 
   if (streamId != impl.cacheStreamId) {
     impl.cacheStreamId = streamId;
-    FGLOG_I("vanr", "diag: stream change -> %llu", (unsigned long long)streamId);
-    std::fflush(stderr);
     impl.scheduler.reset(impl);
     impl.pushedFrames = 0;
     impl.nvofPrevValid = false;

@@ -205,7 +205,9 @@ bool NvOfMotion::init(ID3D12Device* device, uint32_t width, uint32_t height, uin
   init.enableOutputCost = NV_OF_FALSE;
   init.enableRoi = NV_OF_FALSE;
   init.predDirection = NV_OF_PRED_DIRECTION_FORWARD;
-  init.enableGlobalFlow = NV_OF_TRUE;
+  // 只读 outputBuffer 里的 dense flow；enableGlobalFlow 打开时必须再注册一份 global flow
+  // 缓冲并在 execute 里给出，否则 nvOFExecuteD3D12 返回 INVALID_PTR。这里用不到全局流。
+  init.enableGlobalFlow = NV_OF_FALSE;
   init.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
   status = api_.nvOFInit(of_, &init);
   if (status != NV_OF_SUCCESS) {
@@ -297,9 +299,11 @@ bool NvOfMotion::executeRawFenced(Gpu& gpu, ID3D12Fence* inputFence, uint64_t in
 
   NV_OF_STATUS status = api_.nvOFExecuteD3D12(of_, &in, &out);
   if (status != NV_OF_SUCCESS) {
+    FGLOG_E("vdlssg", "nvOFExecuteD3D12 failed: %s", statusName(status));
     return false;
   }
   if (!waitFence(outputValue)) {
+    FGLOG_E("vdlssg", "nvOFExecuteD3D12: output fence wait failed");
     return false;
   }
 
