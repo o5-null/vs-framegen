@@ -541,8 +541,15 @@ struct FlyHighSession::Impl : fg::HostSession {
     if (engine) {
       api.engine_destroy(engine);
       engine = nullptr;
+      // Do not FreeLibrary here: wgpu-hal's GL/WGL backend owns a "wgpu-hal WGL Instance Thread"
+      // inside flyhigh.dll that outlives fh_engine_destroy(). That thread waits for the drop signal,
+      // then destroys its hidden window (DestroyWindow -> wnd_proc -> DefWindowProcA) from module
+      // code. Unloading the module first leaves the callback pointing at unmapped code and faults
+      // with an execute access violation (0xc0000005 / 0xc000041d at flyhigh!wnd_proc, RVA
+      // 0x380b60). Like the ANR Vulkan pack, keep the module loaded for the process lifetime; the
+      // OS reclaims it on exit. Api::load() still unloads on an entry-point failure before any
+      // engine (and its WGL thread) exists.
     }
-    api.unload();
     rgbaPrev.clear();
     rgbaCur.clear();
     for (int i = 0; i < fg::kHostSlots; ++i) rgbaOut[i].clear();
