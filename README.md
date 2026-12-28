@@ -1,8 +1,8 @@
 # vs-framegen — 用游戏帧生成给视频插帧
 
-把 NVIDIA DLSS-G、Intel XeSS-FG、NVIDIA VFG、AMD FSR4 与 ANR 做成 **VapourSynth 补帧插件**，
+把 NVIDIA DLSS-G、Intel XeSS-FG、NVIDIA VFG、AMD FSR4、ANR、FlyHigh 与 LSFG 做成 **VapourSynth 补帧插件**，
 在 RTX 3080（Ampere sm_86，官方不支持帧生成）上通过 `dlssg_for_sm86` / IAT 代理跑通；
-同一份宿主源码编译出六个 DLL（五个引擎，ANR 有 D3D12/Vulkan 两个后端）。仓库里还有一套**八引擎横向基准**（含 RIFE 四个变体）。
+同一份宿主源码编译出八个 DLL（七个引擎，ANR 有 D3D12/Vulkan 两个后端）。仓库里还有一套**八引擎横向基准**（含 RIFE 四个变体）。
 
 ```
 src (vs-fg\src) ──┬── vdlssg.dll   DLSS-G       D3D12 + NGX（引擎跑在进程内）
@@ -10,7 +10,9 @@ src (vs-fg\src) ──┬── vdlssg.dll   DLSS-G       D3D12 + NGX（引擎�
                      ├── vvfg.dll     VFG          CUDA（每中间帧一条 context）
                      ├── vfsr4.dll    FSR4         Vulkan 导入桥共享纹理
                      ├── vanr.dll     ANR          D3D12（OptiScaler 提供者）
-                     └── vanrvk.dll   ANR          Vulkan（同一份 anr\ 引擎包）
+                     ├── vanrvk.dll   ANR          Vulkan（同一份 anr\ 引擎包）
+                     ├── vflyhigh.dll FlyHigh      wgpu（纯 CPU 路径）
+                     └── vlsfg.dll    LSFG         Vulkan（lsfg-vk 管线）
 ```
 
 ## 快速开始
@@ -72,8 +74,8 @@ warning 一次。
 
 | 目录 | 内容 | 进 git |
 |---|---|---|
-| `vs-fg\src\` | **插件源码**：`frame_gen.cpp`（滤镜 + 切镜检测）、`d3d12_ctx.cpp`、每引擎一个 `*_session.cpp`，`profiles.h` 决定一个 DLL 用哪套；`build.bat` 一次编六个 DLL | ✓ |
-| `vs-fg\` | 成品包布局：`bin\` 放六个 DLL 和五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），另有 `mpv\` 脚本、`test\`、`docs\` | 源码 ✓，`bin`/`obj` ✗（第三方运行时，见 `THIRD_PARTY_NOTICES.md`） |
+| `vs-fg\src\` | **插件源码**：`frame_gen.cpp`（滤镜 + 切镜检测）、`d3d12_ctx.cpp`、每引擎一个 `*_session.cpp`，`profiles.h` 决定一个 DLL 用哪套；`build.bat` 一次编九个目标（八个发布 DLL + `sront` 对照） | ✓ |
+| `vs-fg\` | 成品包布局：`bin\` 放八个 DLL 和七个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr` / `flyhigh` / `lsfg`），另有 `mpv\` 脚本、`test\`、`docs\` | 源码 ✓，`bin`/`obj` ✗（第三方运行时，见 `THIRD_PARTY_NOTICES.md`） |
 | `bench\` | 八引擎基准：`src\` 脚本、`results\` 报告与图表快照、`docs\method.md` | ✓ |
 | `docs\` | 20 篇实测与设计记录（sm86 解锁、吞吐优化、画质对比、mpv 集成），图表在 `docs\benchmark\` | ✓ |
 | `spike\` | 不依赖 VapourSynth 的验证程序（NGX 调用序列、多帧、运动估计） | ✓ |

@@ -1,10 +1,9 @@
 # 安装与使用（vs-framegen）
 
 本文件是**所有 release 共用的安装说明**，release 正文只写这一版改了什么。目录结构按
-vs-framegen 0.3.0 起写（六个 DLL、五个引擎包）；更早的 mpv-playkit 预览包只有四个引擎，
-换用新构建的包后才有 ANR。0.5.0 起源码另有 FlyHigh 与 LSFG 两个引擎（`vflyhigh.dll` /
-`vlsfg.dll` 与 `flyhigh` / `lsfg` 引擎包），插件 DLL 需本地构建、引擎包由用户自备，不随
-release 附件分发（见第 6 节）。装法只有两种：
+vs-framegen 0.3.0 起写（0.6.0 起为八个 DLL、七个引擎包）；更早的 mpv-playkit 预览包只有四个引擎，
+换用新构建的包后才有 ANR。0.6.0 起附件加入 FlyHigh 与 LSFG 两个引擎（`vflyhigh.dll` /
+`vlsfg.dll` 与 `flyhigh\` / `lsfg\` 引擎包），随 release 附件提供（见第 6 节）。装法只有两种：
 
 | 场景 | 用哪个 |
 |---|---|
@@ -63,7 +62,7 @@ y  vf toggle vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy"
 
 K7 包指 K7sfunc 的 `mpv\portable_config` 覆盖层（`vs\` 下的 `MEMC_*.vpy`、`scripts\` 下的
 `k7f_*.lua`、`script-opts\`）。把它覆盖到自己 mpv 的 `portable_config`，再从本仓库 release 的
-`vs-framegen-<版本>.zip` 取 `vs-plugins\`（六个 DLL + 五个引擎包）。
+`vs-framegen-<版本>.zip` 取 `vs-plugins\`（八个 DLL + 七个引擎包）。
 
 不建议自己从零拼 `vpy`：参数解析、`proxy_dir` 查找、OSD 调参、算力不足降级都在 K7sfunc 的
 `MEMC_DLSSG_NV.vpy` / `k7f_vpypar.lua` / `k7f_memc_guard.lua` 里，直接改那三个文件比复刻省事。
@@ -92,12 +91,16 @@ K7 的 `MEMC_*.vpy` 为了兼容会先试 `vs-plugins\bin\<引擎>` 再试同级
 
 | 文件 | 内容 |
 |---|---|
-| `vs-framegen-<版本>.zip` | 六个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk`）+ 三个 CUDA cubin（`dlssg_kernels.cubin` / `vsgpu_kernels.cubin` / `cuda_flow_kernels.cubin`）+ 五个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr`），都在 `vs-plugins\` 下、与 DLL 同级；`xessfg\` 内带 `RTXMFG-XeSS\`（xemfg provider 运行库） |
+| `vs-framegen-<版本>.zip` | 八个插件 DLL（`vdlssg` / `vxessfg` / `vvfg` / `vfsr4` / `vanr` / `vanrvk` / `vflyhigh` / `vlsfg`）+ 三个 CUDA cubin（`dlssg_kernels.cubin` / `vsgpu_kernels.cubin` / `cuda_flow_kernels.cubin`）+ 七个引擎包（`dlss45` / `xessfg` / `vfg` / `fsr4` / `anr` / `flyhigh` / `lsfg`），都在 `vs-plugins\` 下、与 DLL 同级；`xessfg\` 内带 `RTXMFG-XeSS\`（xemfg provider 运行库） |
 
 每个 release 正文里附 sha256。覆盖安装会保留你自己的 `portable_config`，只动 `vs-plugins\`。
 三个 cubin 必须与 DLL 放在同一目录：`dlssg_kernels.cubin` 供 `vdlssg` / `vxessfg` 的 GPU 驻留路径加载，
 `vsgpu_kernels.cubin` 供 `vvfg` / `vlsfg` 的 GPU 驻留路径加载，`cuda_flow_kernels.cubin` 供 `vanr` 的
 `anr_flow="cuda"` 原生光流加载。
+
+`flyhigh\` 含 `flyhigh.dll` / `dxcompiler.dll` / `dxil.dll` / `models\`（模型权重 CC BY-NC 4.0，
+仅非商用）；`lsfg\` 含 Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`（4.0 的 MAKO 回退
+还需 `libvkd3d-shader-1.dll`，按需自备或用 `lsfg_vkd3d` 指定）。
 
 `vvfg` / `vfsr4` 的引擎包是 NVIDIA Video Effects 与 AMD FidelityFX 的原厂二进制（体积大，`vfg` 约
 200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。`anr` 包来自游戏
@@ -174,11 +177,11 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | `core.vfsr4.FrameGen` | FSR4（AMD FidelityFX Frame Generation） | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库源码分发） |
 | `core.vanr.FrameGen` | ANR（Apex Neural Rendering，D3D12） | 2-6× | 引擎包 `anr\` 随 release 附件提供；上游无 LICENSE/NOTICE，再分发自行确认授权 |
 | `core.vanrvk.FrameGen` | ANR（Apex Neural Rendering，Vulkan） | 2-6× | 同上，两个后端共用一个 `anr\` 包 |
-| `core.vflyhigh.FrameGen` | FlyHigh（FlyHigh Engine，wgpu） | 2-8× | `vflyhigh.dll` 与 `flyhigh\` 引擎包不随 release 附件分发：DLL 本地构建，引擎包自备（模型权重 CC BY-NC 4.0 仅非商用）；纯 CPU 路径，无 GPU 驻留 |
-| `core.vlsfg.FrameGen` | LSFG（Lossless Scaling） | 2-8× | `vlsfg.dll` 与 `lsfg\` 引擎包不随 release 附件分发：DLL 本地构建，引擎包自备（Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`） |
+| `core.vflyhigh.FrameGen` | FlyHigh（FlyHigh Engine，wgpu） | 2-8× | 引擎包 `flyhigh\` 随 release 附件提供（模型权重 CC BY-NC 4.0 仅非商用）；纯 CPU 路径，无 GPU 驻留 |
+| `core.vlsfg.FrameGen` | LSFG（Lossless Scaling） | 2-8× | 引擎包 `lsfg\` 随 release 附件提供（Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`） |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
-0.6.0 起源码七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 两个后端；FlyHigh / LSFG 只本地构建，不进附件），`build.bat` 一次编九个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
+0.6.0 起源码七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 两个后端；FlyHigh / LSFG 随附件分发），`build.bat` 一次编九个（`sront.dll` 是 SR 对照构建，不随 release 分发）。
 
 ## 7. 排错
 

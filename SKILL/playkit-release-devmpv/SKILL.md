@@ -38,7 +38,7 @@ description: 在 E:\code\dlssg-vfi 工作区发布 mpv-playkit / k7sfunc / vs-fr
      自动生成的只当核对清单，正文要手写（`--notes-file` 或用 `gh release edit --notes-file` 补写）。
    - 对比链接可以保留，但不能替代正文内容。
 4. **附件改名**：产物改成 `<项目>-<版本>-windows-x64-<包>.7z`（vs-framegen 的附件是
-   `vs-framegen-<版本>.zip`，含六个插件与五个引擎包，引擎包与 DLL 同级），重算体积与 sha256 回填正文；
+   `vs-framegen-<版本>.zip`，含八个插件与七个引擎包，引擎包与 DLL 同级），重算体积与 sha256 回填正文；
    不要上传带 `localmpv2` / `dev` / 日期戳的构建名。
 5. **提交和标签先落地**：要发的仓库先 push，tag 指向已推送提交；正文不保留"本地提交/尚未推送"。
    `vs-framegen` 的 tag 与附件必须同一版本。

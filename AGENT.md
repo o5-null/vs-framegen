@@ -98,7 +98,7 @@ git grep -n -E "预设 (补帧|超分|时序|叠加)"
   自行搭建建议用 **K7 包**（K7sfunc 的 mpv 覆盖层）+ 本仓库 release 的 `vs-plugins` 附件。
 - 正文里不要再列"引擎插件组"表、不要写版本主线总结、不要写 OSD 参数桥细节（后者归 K7sfunc）。
 - 构建产物（DLL、引擎包）不入库，只作为 release 附件分发。
-- 附件只有一个：`vs-framegen-<版本>.zip`，含六个插件与五个引擎包；不加 `-mpv-lazy` 之类后缀，
+- 附件只有一个：`vs-framegen-<版本>.zip`，含八个插件与七个引擎包；不加 `-mpv-lazy` 之类后缀，
   也不再拆引擎单包。
 - 附件布局：引擎包与 DLL **同级**（`vs-plugins\dlss45\`、`vs-plugins\xessfg\`）；插件默认就按
   `<DLL 目录>\<引擎>` 找，这是设计意图。0.1.0 资产里的 `vs-plugins\bin\<引擎>` 是多套的一层，
