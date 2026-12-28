@@ -116,7 +116,7 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 | `proxy_dir` | 见下 | 引擎包目录名，相对 DLL 所在目录（`vdlssg`→`dlss45`、`vxessfg`→`xessfg`、`vvfg`→`vfg`、`vfsr4`→`fsr4`、`vanr`/`vanrvk`→`anr`、`vflyhigh`→`flyhigh`、`vlsfg`→`lsfg`） |
 | `mode` | 1 | 仅 `vvfg`：模型档 `0` low / `1` medium / `2` high；`VFG_MODE` 环境变量可覆盖 |
 | `lanes` | 1 | 仅 `vvfg`：多 lane CPU 路径的 lane 数，钳到 `min(lanes, 7, multi-1)`；每条 lane 独立 CUDA context、显存每 lane 约 +0.6 GB；只在 CPU 路径生效，默认保持 1 |
-| `provider` | 无（`sm86`） | 仅 `vdlssg`：`sm86` 历史代理；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2-6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；环境变量 `VDLSSG_PROVIDER` |
+| `provider` | 无（`sm86`） | 仅 `vdlssg` / `vxessfg`：`sm86` = 历史 dlssg_for_sm86 代理（默认）；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2-6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；`xemfg` = MFGUnlocker.dll XeSS-FG provider（默认 Vulkan，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2-6×，需 `proxy_dir\RTXMFG-XeSS`）；环境变量 `VDLSSG_PROVIDER` / `VXESSFG_PROVIDER` |
 | `lsfg_model` | 3.1 | 仅 `vlsfg`：`3.1`（`lsfg-vk.dll` 的 SPIR-V，可走 GPU 驻留）/ `4.0`（`Lossless.dll` 经 `libvkd3d-shader` 转 SPIR-V 并缓存；首版仅 CPU 路径、仅 SDR sRGB，无 perf/fp16 变体） |
 | `lsfg_perf` / `lsfg_fp16` | 0 | 仅 `vlsfg`：性能模式 / fp16 加速（需 Vulkan 1.2 + `shaderFloat16`）；4.0 不支持 |
 | `lsfg_flow` | 1.0 | 仅 `vlsfg`：光流强度，钳到 `0.25..1.0` |

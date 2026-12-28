@@ -35,7 +35,7 @@ VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 con
 | `scene_threshold` | 0.12 | 只在源没有 `_SceneChange*` 属性时用：两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离超阈值判切镜、整对 hold。判据不含亮度，闪光/曝光跳变不误判；有效梯度覆盖 <5% 的帧（黑场/渐隐）直接判非切镜 |
 | `duplicate_threshold` | 0.005 | 重复帧判定：32px 块内亮度最大差低于它即复制前一帧、跳过引擎（`_DLSSGFallback=4`）。luma 归一化 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
 | `proxy_dir` | `<DLL 目录>\<引擎包目录>` | 引擎包目录 |
-| `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×，Vulkan 暂仅 CPU RGBS 帧），见 `docs\vdlssg-mfg-provider.md` |
+| `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`，缺省 `sm86`），XeSS 专有（`xemfg`，缺省为 sm86 代理），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×；两条通道均支持 CPU 帧与 GPU 驻留 `Resident=2`），`xemfg` = MFGUnlocker.dll XeSS-FG provider（同类 Vulkan/D3D12 两通道、2–6×），见 `docs\vdlssg-mfg-provider.md` |
 | `gpu` | 0 | 适配器序号 |
 | `camera` | 0 | DLSS 专有（相机类型），其它引擎忽略 |
 | `preset` | 无（沿用引擎包） | DLSS 专有（`a`/`c`），其它引擎传了会报错；见 `docs\vdlssg-plugin.md` |
@@ -63,7 +63,7 @@ UseHudless=Auto
 - XeSS 只收 8/10-bit backbuffer，插件因此把颜色纹理切成 `R10G10B10A2_UNORM`（`d3d12_ctx` 的 `colorFormat` 参数）：RGBA16F 会被判 `backbuffer_format_<n>` 并 `xefg_feature_refused`。
 - 深度与运动矢量是硬要求（XeSS 用 Warp 做遮挡）。插件沿用 DLSS 的做法：深度填常量 0.5、没给 `mv` 时填零场。XeSS 比 DLSS-G 慢，但在 1080p 上仍是 1–3 ms/张量级。
 - 日志证据（`xessfg\dlssg_sm86\logs\dlssg_sm86.log`）：`"engine":"XeSS-FG model 15 ..."`、`"colour_format":"R10G10B10A2_UNORM"`、`"event":"xefg_reset" ... "graph":"2x"`、`"cuda_image":"cubin_sm86"`。
-- 实测：1080p 四倍帧 `Output 96 frames in 1.09 seconds (87.87 fps)`（24 源帧，`test\xess4.vpy`）。
+- 实测：1080p 四倍帧 `Output 96 frames in 1.09 seconds (87.87 fps)`（24 源帧，`test\VSFG_XESSFG.vpy`）。
 
 ## NVIDIA VFG
 
@@ -83,7 +83,7 @@ UseHudless=Auto
 - 代价一：显存。1080p 下每条 lane 约 1.4 GB（模型 + 三张 4 字节/像素的面），6× 的 5 条 lane 共约 5.6 GB；10 GB 卡上 1080p 6× 还剩约 3.2 GiB，4K 不可行。
 - 代价二：建 lane。每条 lane 要 `NvVFX_Load` 一次模型，1080p 约 0.5–0.7 s（320x180 约 0.55 s，与面积关系不大，主要是权重上传），所以 multi=N 的首 N−1 个中间帧会出现秒级尖峰，之后稳定。
 - 像素格式固定 RGBA / RGB10A2（BGRA 会红蓝互换），插件走 `R10G10B10A2` + `P32`；`pitch = width*4`。`VFG_EIGHT_BIT=1` 环境变量可切到 RGBA8/U8（供排查，语义与 10-bit 完全同构）。
-- 实测（`test\vfg4.vpy`，1080p，Trim 90..113 = 24 源帧；vspipe 口径，时间含引擎装载与 lane 建造，所以比开头那张表低）：
+- 实测（`test\VSFG_VFG.vpy`，1080p，Trim 90..113 = 24 源帧；vspipe 口径，时间含引擎装载与 lane 建造，所以比开头那张表低）：
   - `multi=4`：`Output 96 frames in 3.78 seconds (25.41 fps)`，lane 0/1/2 建造 691/508/491 ms，显存余量 8885 → 7479 → 6073 MiB。
   - `multi=6`：`Output 144 frames in 6.81 seconds (21.14 fps)`，5 条 lane 596/579/552/539/571 ms，余量 8885 → 7479 → 6073 → 4667 → 3261 MiB。
   - 稳态每个中间帧约 25–40 ms（RTX 3080，10-bit；比 DLSS-G 的 1.4 ms 重一个数量级，这是 VFG 模型本身的成本）。
@@ -168,7 +168,7 @@ DLL 的公开参数里 `Mode (uint32)` 是三档：0 low、1 medium、2 high，�
 
 ### 默认值改为 medium（2026-11-25 夜）
 
-`fg_types.h` 的 `Config::quality` 默认 `1`，`test\vfg4.vpy` 用 `VFG_MODE` 默认 1 传 `mode=`，与引擎
+`fg_types.h` 的 `Config::quality` 默认 `1`，`test\VSFG_VFG.vpy` 用 `VFG_MODE` 默认 1 传 `mode=`，与引擎
 自己的默认档一致。依据（1080p sintel，multi=6，含其它进程 ~1.4 GB 基线显存，`nvidia-smi` 200 ms 采样）：
 
 | 档 | ms/输出帧 | SM util | VRAM used | 功耗 |
@@ -365,7 +365,7 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
 - 颜色优先 RGBA16F（fmt 1），`fsrfg_create_i` 失败时退回 RGBA8（fmt 0，纯线性 0..1↔0..255），日志会写明。深度不需要：桥内部自己填常量 0.5。运动矢量是像素单位、current→previous；没给 `mv` 时填零场，半尺寸 `mv` 按最近邻放大。
 - `camera` 只做平移近似：把该帧运动矢量的均值（clamp 到 ±width/4、±height/4）传给 `fsrfg_set_camera_i`，让 FSR 有一个大致正确的相机步进；旋转/缩放相机无法表达。
 - **回读必须用 HOST_CACHED 的主机内存。** 第一版选了第一个 `HOST_VISIBLE|HOST_COHERENT` 内存类型（写合并），GPU 写进去很快但 CPU 读出来只有约 180 MB/s：1080p 一帧要 90 ms。改成优先 `HOST_VISIBLE|HOST_COHERENT|HOST_CACHED` 后回读降到 3–4 ms，这是整条链路唯一真正花的钱。
-- 实测（RTX 3080，`test\fsr4.vpy` 与 `test\fsr4_720.vpy`，`Trim 90..95` = 6 源帧 → 12 帧；vspipe 口径，含装载）：
+- 实测（RTX 3080，`test\VSFG_FSR4.vpy` 与 `test\VSFG_FSR4_720.vpy`，`Trim 90..95` = 6 源帧 → 12 帧；vspipe 口径，含装载）：
   - 1080p：`Output 12 frames in 0.15 seconds (78.85 fps)`，首帧 24.4 ms（建上下文），之后 11.5–12.0 ms/帧。
   - 1280x720：`Output 12 frames in 0.11 seconds (107.63 fps)`，首帧 16.3 ms，之后 6.0–6.6 ms/帧。
   - 每帧分解（`VFSR4_DEBUG=1`，1080p）：打包 2–3 ms、上传 1.3 ms、`fsrfg_frame_i` 调用 0.6 ms、等桥 3–4 ms（FSR4 本体 GPU 时间）、回读 3–4 ms。

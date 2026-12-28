@@ -19,8 +19,8 @@ VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带�
 | `bin\vfg\` | NVIDIA Video Effects SDK 四文件（VFG，进程内 IAT 解锁 sm_89 内核） |
 | `bin\fsr4\` | FSR 4 桥：`smv_fsrfg_bridge.dll` + AMD 签名 DLL + vkd3d-proton |
 | `bin\flyhigh\` | FlyHigh Engine 运行库（`flyhigh.dll`、`dxcompiler.dll`、`dxil.dll`）+ `models\flyhighfg2\`（模型权重为 CC BY-NC 4.0，非商用） |
-| `test\` | `mf6.vpy`（DLSS 6×）、`xess4.vpy`、`vfg4.vpy`、`fsr4.vpy`、`all_engines.py`（各引擎起子进程跑一遍）、`smoke.py` |
-| `mpv\MEMC_DLSSG_NV.vpy` | mpv-lazy 用的一键补帧脚本 |
+| `test\` | `VSFG_DLSSG.vpy`（DLSS 6×）、`VSFG_XESSFG.vpy`、`VSFG_VFG.vpy`、`VSFG_FSR4.vpy`、`VSFG_FLYHIGH.vpy`、`VSFG_LSFG.vpy`、`VSFG_ANR.vpy`、`all_engines.py`（各引擎起子进程跑一遍）、`smoke.py` |
+| `mpv\VSFG_*.vpy` | mpv 直连 VapourSynth 插件（不经过 k7）的补帧模板，每个引擎一个 |
 | `docs\` | 架构（`architecture.md`）、日志规范（`logging.md`）、引擎对比（`engines.md`）、mpv 接入、插件参数、多帧语义、4K 实测 |
 
 
@@ -35,7 +35,7 @@ VapourSynth 的补帧插件组：默认是 DLSS-G（`vdlssg.FrameGen`），带�
 
 插件默认优先加载 `<DLL 所在目录>\dlss45\version.dll`，找不到才回落到 DLL 目录本身（那就只有原版 4× 上限）。`dlss45\dlssg_sm86\logs\` 必须存在。
 
-**mpv-lazy**：`vs-plugins\vdlssg.dll` + `vs-plugins\dlss45\`，再把 `mpv\MEMC_DLSSG_NV.vpy` 放到 `portable_config\vs\`，菜单里执行 `vf set vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy"`。详见 `docs\mpv-dlssg.md`。
+**mpv-lazy**：`vs-plugins\vdlssg.dll` + `vs-plugins\dlss45\`，再把 `mpv\VSFG_DLSSG.vpy` 放到 `portable_config\vs\`，菜单里执行 `vf set vapoursynth="~~/vs/VSFG_DLSSG.vpy"`。详见 `docs\mpv-dlssg.md`。
 
 ## 构建
 
@@ -86,7 +86,7 @@ YUV 的颜色编码不做成参数，而是每对从源帧属性里取（mpv 的
 | `scene_threshold` | 0.12 | **只在源帧完全没有 `_SceneChangePrev`/`_SceneChangeNext` 时才用**（会 warning 一次）：用梯度方向直方图（HOG）判切镜，不用亮度。按 4 像素步长采样两帧亮度，求 9 个 bin 的无符号方向直方图（幅值加权），`hog = 0.5 * Σ|histA - histB|`，超过阈值就判切镜、该对直接 hold。HOG 只看结构方向，整帧变亮、闪光、曝光渐变都不改变方向分布（实测爆闪 0.035–0.069、摇镜/速度线 0.000–0.050，真切镜 0.17 以上），所以不再需要"减均值"。有效梯度像素（Sobel 幅值 >0.02）占比不足 5% 的帧（黑场、纯色、大面积渐隐）直接判非切镜，把渐隐过渡交给混合。快节奏素材可以调高；上游带切镜属性时（K7sfunc `SCENE_DETECT`、`std.SCDetect`）本参数完全不起作用 |
 | `duplicate_threshold` | 0.005 | 重复帧判定：把两帧按 32×32 像素分块（块间不重叠，步长 4 采样），任一块内亮度最大绝对差都小于它就判"重复帧"——直接复制前一帧、不走引擎（省 GPU）。luma 归一化到 [0,1]，10bit limited 下 1 个码值 = 1/876，所以 0.005 ≈ 4.4 个码值。实测真重复 0、±1 码值的近重复 0.0011、最静的正常运动边界 0.027 以上，分离 20 倍以上。0 关闭 |
 | `proxy_dir` | `<DLL 目录>\dlss45` | 引擎包目录，必须含 `version.dll` 与 `dlssg_sm86\` |
-| `provider` | 无（`sm86`） | **仅 vdlssg**：`sm86` = 历史 dlssg_for_sm86 代理（默认）；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2–6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）。也可用环境变量 `VDLSSG_PROVIDER` 指定。详见 `docs\vdlssg-mfg-provider.md` |
+| `provider` | 无（`sm86`） | **仅 vdlssg / vxessfg**：`sm86` = 历史 dlssg_for_sm86 代理（默认）；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2–6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；`xemfg` = MFGUnlocker.dll XeSS-FG provider（默认 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×，需 `proxy_dir\RTXMFG-XeSS`）。也可用环境变量 `VDLSSG_PROVIDER` / `VXESSFG_PROVIDER` 指定。详见 `docs\vdlssg-mfg-provider.md` |
 | `preset` | 无（沿用引擎包；出厂为 A） | **仅 vdlssg**：`a` = 历史模型，`c` = FG Lite。装载代理前改写 `<proxy_dir>\dlssg_sm86.ini` 的 `[DLSSG] Preset`，进程内固定（同一进程换值会报错，换预设要另起进程）。静态画面与 `a` 逐像素相同；运动段 PSNR 45.6–48.0 dB，1080p 每生成帧 p50 GPU 时间 −13%、整体 wall −4.5%。`b` 直接报错：它要 HUD-less 画面 + UI 颜色/遮罩，本插件给不出，运行库也只会按 `a` 跑 |
 | `gpu` | 无（自动） | DXGI 适配器序号。不写时跟随 sm86 代理：载入代理后读它 install 记录里的 `selected_luid`，选同一张卡；没有记录就取接显示器的 NVIDIA 卡。多显卡机器上旧的 `gpu=0` 可能正是代理没覆写的那张，会报 `0xbad00002` |
 | `camera` | 0 | 相机类型（0 默认 / 1 第一人称 / 2 第三人称 / 3 工具） |

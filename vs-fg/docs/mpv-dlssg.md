@@ -1,7 +1,7 @@
 # 把 vdlssg 装进 mpv-lazy（实时补帧）
 
 目标：在 `测试环境\mpv-lazy` 里像 `MEMC_RIFE_NV.vpy` 一样，用 `vf set vapoursynth=…` 一键把片源补成 2×–6×。
-实测可行：1080p 源、`Multi=2` 时 mpv 显示 `29.97 → 59.94 fps`，滤镜链为 `vapoursynth [file=~~/vs/MEMC_DLSSG_NV.vpy]`。
+实测可行：1080p 源、`Multi=2` 时 mpv 显示 `29.97 → 59.94 fps`，滤镜链为 `vapoursynth [file=~~/vs/VSFG_DLSSG.vpy]`。
 
 ## 1. 部署清单
 
@@ -9,8 +9,8 @@
 |---|---|
 | `mpv-lazy\vs-plugins\vdlssg.dll` | `vs-fg\bin\vdlssg.dll`（118,784 B） |
 | `mpv-lazy\vs-plugins\dlss45\` | `vs-fg\bin\dlss45` 整棵（`version.dll` + `dlssg_sm86\{backend,kernels,runtime,xefg,logs}`） |
-| `mpv-lazy\portable_config\vs\MEMC_DLSSG_NV.vpy` | 本文配套脚本 |
-| `portable_config\menu.conf` / `input_uosc.conf` | 各加一行，绑到 `vf set vapoursynth="~~/vs/MEMC_DLSSG_NV.vpy"` |
+| `mpv-lazy\portable_config\vs\VSFG_DLSSG.vpy` | 本文配套脚本（直连 VS 插件，不经过 k7） |
+| `portable_config\menu.conf` / `input_uosc.conf` | 各加一行，绑到 `vf set vapoursynth="~~/vs/VSFG_DLSSG.vpy"` |
 
 `dlss45` 必须与 `vdlssg.dll` **同目录**：插件默认优先加载 `<DLL 所在目录>\dlss45\version.dll`，找不到才回落到 DLL 目录本身（那就只有原版 4× 上限）。`dlss45\dlssg_sm86\logs\` 必须存在，代理自己不建。
 

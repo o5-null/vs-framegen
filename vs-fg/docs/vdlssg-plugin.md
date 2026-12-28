@@ -97,7 +97,7 @@ INI 的这一行改写成 `A` 或 `C`，并用命名互斥 `Local\vs-fg-preset-i
 **改写发生在引擎包文件里**：跑过一次 `preset="c"` 之后，包里的 INI 就停在 `C`，下次不写 `preset`
 的脚本也会跑 C；恢复默认用 `preset="a"` 跑一次即可。
 
-本机验证（2026-11-23，`test\mf6.vpy` 用环境变量 `VDLSSG_PRESET` 选档，缺省 `a`）：`preset="c"` 跑完
+本机验证（2026-11-23，`test\VSFG_DLSSG.vpy` 用环境变量 `VDLSSG_PRESET` 选档，缺省 `a`）：`preset="c"` 跑完
 288 帧 1920x1080（6.61 ms/输出帧），stderr 有 `[vdlssg] DLSS-G preset c (written to the engine pack's
 dlssg_sm86.ini)`，代理日志对应进程 `preset_id:3, lite_effective:1`；`b` 与非法值都以
 `vapoursynth.Error` 退出，INI 不动；再跑一次 `a` 后 INI 回到 `Preset=A`。
