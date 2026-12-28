@@ -419,3 +419,14 @@ cmd /c "cd /d E:\code\dlssg-vfi\vs-fg\src && build.bat vlsfg"
 # 真实窗口 mpv
 .venv\Scripts\python.exe _scratch\lsfg-perf-20261227\run_mpv_lsfg.py --label la-3.1-q --model 3.1 --outdir _scratch\lsfg-perf-20261227\mpv-la
 ```
+
+
+### 6.5 预设脚本
+
+按实测最优配置提供了两个 mpv 直连模板（`vs-fg\mpv\`，已同步到 `dev\mpv\portable_config\vs\`）：
+
+- `VSFG_LSFG_3.1.vpy`：`LsfgModel="3.1"` + `LsfgPerf=1` + `LsfgFp16=1`（各分辨率/倍率最快）。
+- `VSFG_LSFG_4.0.vpy`：`LsfgModel="4.0"` + `LsfgFp16=1`；4.0 只有一套 quality 着色器，`lsfg_perf` 无效保持 `None`。
+
+两者其余选项与 `VSFG_LSFG.vpy` 相同（`Multi=2`、`Resident=0`、GPU YUV 转换与 look-ahead 由 DLL 默认开启）。
+真实窗口 48 fps 实测（`run_mpv_lsfg.py --vpy ~~/vs/VSFG_LSFG_3.1.vpy` / `_4.0.vpy`）：均 `filter_failed=false`、48.0 fps、丢帧 0。
