@@ -1,20 +1,6 @@
 @echo off
-rem ===========================================================================
-rem  mpv-playkit 构建助手（薄壳）
-rem
-rem  真正的逻辑在 mpv_playkit_build.py，这里只负责：
-rem    * 切到 UTF-8 控制台（脚本里也有，但先切一下保证 uv 自己的输出不乱码）
-rem    * 找到 uv（PATH -> %USERPROFILE%\.local\bin -> %LOCALAPPDATA%\uv）
-rem    * uv run --no-project --with pyyaml mpv_playkit_build.py %*
-rem
-rem  用法: mpv-playkit-build.bat [动作] [附加参数...]
-rem    1/local  2/release  3/pack  4/smoke  5/regress  a/all
-rem    c/config  d/dev  x/cl  p/pin  6/status  8/clean  s/shell
-rem    x/cl 只重编本地插件 DLL（vs-fg + vsaji，MSVC cl），不装配/不打包
-rem    不带动作 = 交互菜单
-rem ===========================================================================
 chcp 65001 >nul
-setlocal EnableExtensions
+
 
 set "HERE=%~dp0"
 set "HERE=%HERE:~0,-1%"

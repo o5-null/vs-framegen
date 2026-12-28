@@ -13,7 +13,7 @@ description: 在 E:\code\dlssg-vfi 工作区发布 mpv-playkit / k7sfunc / vs-fr
 
 | 包 | 路径 | 形态 | 更新方式 |
 |---|---|---|---|
-| playkit-pre 主线 / **CPU 驻留** | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`）；官方 shinchiro mpv 构建；`Resident=0` 默认 | `mpv-playkit-build.bat d vsdlssg --no-archive`，随后 `dev\sync.cmd`（见 §2） |
+| playkit-pre 主线 / **CPU 驻留** | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`）；官方 shinchiro mpv 构建；`Resident=0` 默认 | `mpv-playkit-build.bat d vsdlssg`，随后 `dev\sync.cmd`（见 §2） |
 | 实验性 VK 互操作 / **GPU 驻留** | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident` | interop mpv（Vulkan/D3D11 互操作分支）+ 带 GPU 驻留补丁的 VS R82 + 自建 FFmpeg PR #24316；`PACK_INFO.json name=mpv-playkit-resident`；只 `MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy`，默认 `Resident=2` | `cd vk-interop; .\build.ps1`（默认 mpv）/ `-Target all`；**不打 zip**，`vk-interop\dist\` 保持空 |
 
 不要把 `dev\mpv` 当成互操作包；改 GPU 驻留代码/模板走 `vk-interop`，不要往 `dev\mpv` 覆盖。
@@ -72,8 +72,8 @@ release + tag，`--notes` 走 `--generate-notes`；因此触发后必须按第 2
 3. **换 mpv / VS 插件 / 引擎包 / 整个包重装配**：只能重新装配：
    ```
    cd E:\code\dlssg-vfi
-   mpv-playkit-build.bat d vsdlssg --no-archive      :: 装配结果镜像覆盖 dev\mpv
-   mpv-playkit-build.bat x                            :: 只跑 cl 重编 vs-fg + vsaji DLL，不装配
+   mpv-playkit-build.bat d vsdlssg      :: 装配结果镜像覆盖 dev\mpv（不生成压缩包）
+   mpv-playkit-build.bat x              :: 只跑 cl 重编 vs-fg + vsaji DLL，不装配
    ```
    （`d` 等价 `dev`，`x` 等价 `cl`，只重编本地插件 DLL 就退出，等价 `build_dev.py --local-dlls-only`；
    `mpv-playkit-build.bat` 是根下薄壳，真逻辑在 `mpv_playkit_build.py`，用 uv 跑。）

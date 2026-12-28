@@ -210,7 +210,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 | --- | --- | --- |
 | vs-fg 插件（vdlssg/vxessfg/vvfg/vfsr4/vanr/vflyhigh…） | `vs-fg\src\build.bat` | MSVC x64 + CMake/Ninja 并行增量构建 + NGX SDK(`ngxsdk`) + CUDA；`VS_INCLUDE`/`VS_R82_INCLUDE`/`VCVARS` 可覆盖，默认见 `vs-fg\AGENTS.md`；`build.bat <目标>` 可只编单个目标 |
 | vsaji 插件 | `vsaji\scripts\build-plugin.ps1` 或 `vsaji\src\build.bat` | 只链 `cuda.lib`；GPU 驻留需 R82 头 + nvcc + Vulkan 头（否则退回 host 帧版本） |
-| mpv-playkit 包 | `mpv-playkit-build.bat [1|2|3|4|5|a|c|d|p|...]`（根下薄壳 → `mpv_playkit_build.py`） | `1/local`、`2/release`、`3/pack`、`4/smoke`、`5/regress`、`a/all`、`c/config`、`d/dev`、`p/pin`、`6/status`、`8/clean` |
+| mpv-playkit 包 | `mpv-playkit-build.bat [d|x|h]`（根下薄壳 → `mpv_playkit_build.py`） | `d/dev` 本地互操作构建并覆盖 `dev\mpv`（不生成压缩包）、`x/cl` 只重编本地插件 DLL |
 | mpv-src（playkit 主分支） | **已舍弃**，不参与当前构建 | playkit-pre 的 mpv 改用官方 shinchiro 构建（`sources.lock.json` 的 `mpv` 组件） |
 | vk-interop 全套 | `cd vk-interop; .\build.ps1 -Target list|all|engines|mpv|vsxexport|ffmpeg|vs` | 同步进 `vk-interop\dev\mpv-playkit-resident`；先关掉正在播放的 mpv |
 | 测试套件 | `.venv\Scripts\python.exe -m pytest test\suite` | 全约 30 秒 |
@@ -298,7 +298,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 两份互不相同的测试播放器，**不要混用**；详见 `docs\dev-player.md`：
 
 - `dev\mpv\` —— playkit-pre 主线 / **CPU 驻留**（`Resident=0`、`PACK_INFO name=vsdlssg`）；更新：
-  `mpv-playkit-build.bat dev vsdlssg --no-archive` + `dev\sync.cmd`（先 config 后 sync）。
+  `mpv-playkit-build.bat dev vsdlssg` + `dev\sync.cmd`（先 config 后 sync）。
 - `vk-interop\dev\mpv-playkit-resident\` —— 实验性 VK 互操作 / **GPU 驻留**（`Resident=2` 默认，仅
   `MEMC_DLSSG_NV`/`MEMC_VFG_NV`、不打 zip）；更新：`vk-interop\build.ps1`，见 `vk-interop\AGENTS.md`。
 - 对照表与两份包各自的内容/刷新方式见 `docs\dev-player.md`（或根目录表「两份本地播放器」「CPU 驻留 vs GPU 驻留」）。

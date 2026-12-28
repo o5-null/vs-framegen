@@ -16,7 +16,7 @@
 | 插件源码（vsxexport） | `vk-interop\vs-plugin\vsxexport.c`、`vsx_ring.h` |
 | interop mpv 滤镜源码 | `vk-interop\mpv-src\video\filter\vf_vapoursynth*.c`、`vf_vsgpu*.c` |
 | 引擎源码（不在本目录） | `..\vs-fg\src\`（`build.bat`）；产物同步进 `dev\mpv-playkit-resident\vs-plugins\` |
-| 对比：playkit-pre 主线 CPU 驻留包（**不是这里的**） | `..\dev\mpv\`（`vsdlssg` 档位，`Resident=0`；由 `mpv-playkit-build.bat d vsdlssg --no-archive` + `dev\sync.cmd` 更新） |
+| 对比：playkit-pre 主线 CPU 驻留包（**不是这里的**） | `..\dev\mpv\`（`vsdlssg` 档位，`Resident=0`；由 `mpv-playkit-build.bat d vsdlssg` + `dev\sync.cmd` 更新） |
 
 不要把这里的 `dev\mpv-playkit-resident` 与 `..\dev\mpv` 混用：前者是实验性 GPU 驻留（`Resident=2` 默认），
 后者是 playkit-pre 主线 CPU 驻留（`Resident=0`）。报告结果须写明宿主、`Resident` 值、脚本名。

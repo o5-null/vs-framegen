@@ -14,7 +14,7 @@
 `dev\sync.cmd`），随时可以删掉重建：
 
 ```
-mpv-playkit-build.bat dev vsdlssg --no-archive    :: 装配结果直接镜像覆盖 dev\mpv
+mpv-playkit-build.bat dev vsdlssg    :: 装配结果直接镜像覆盖 dev\mpv（不生成压缩包）
 robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   :: 从历史归档重建
 ```
 
@@ -61,7 +61,7 @@ vpy 预设（`portable_config\vs\MEMC_DLSSG_NV.vpy`、`MEMC_VFG_NV.vpy`），默
 | | `dev\mpv\` | `vk-interop\dev\mpv-playkit-resident\` |
 | --- | --- | --- |
 | 所属仓库 | `mpv-playkit`（playkit-pre 主线） | `vk-interop`（实验互操作） |
-| 更新命令 | `mpv-playkit-build.bat d vsdlssg --no-archive` + `dev\sync.cmd` | `vk-interop\build.ps1`（默认 mpv；`-Target all` 全量） |
+| 更新命令 | `mpv-playkit-build.bat d vsdlssg` + `dev\sync.cmd` | `vk-interop\build.ps1`（默认 mpv；`-Target all` 全量） |
 | 帧路径 | CPU 驻留（`Resident=0`） | GPU 驻留（`Resident=1/2`，`Resident=2` 默认） |
 | mpv 构建 | shinchiro 官方构建（无 playkit 原生滤镜） | interop 分支自构建 |
 | VS | 官方 R82 | R82 + GPU 驻留补丁（`vs-build82`） |
