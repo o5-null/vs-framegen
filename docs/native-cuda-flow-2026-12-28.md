@@ -10,7 +10,7 @@ ANR（D3D12 引擎 `vanr`，`vs-fg\src\engines\anr\anr_session.cpp`）在没有�
 | NVOF（`8a8bf15`，`--mv none`） | 29.584 | 0.010183 | 16/16 | 15/16 |
 | 外部 DIS mv（`--mv dis`，参考上界） | 29.909 | 0.009310 | 16/16 | 15/16 |
 
-NVOF 的估流质量明显低于同为光流算法的 DIS，用户要求「nvof 光流质量差，添加原生 cuda 光流计算」。本次新增一个独立的原生 CUDA 稠密光流模块（不依赖 NVOF / OpenCV / 外部运行时），作为 ANR 无宿主 mv 时的默认运动来源。初始版本（v4，参数对应现在的 `balanced` 预设）质量 29.888 dB、耗时中位 ~52 ms；随后按用户要求做了内核/参数性能优化，默认 `fast` 预设为 **29.898 dB、RGBS 中位 ~22.6–23.4 ms/对**。
+NVOF 的估流质量明显低于同为光流算法的 DIS，用户要求「nvof 光流质量差，添加原生 cuda 光流计算」。本次新增一个独立的原生 CUDA 稠密光流模块（不依赖 NVOF / OpenCV / 外部运行时），作为 ANR 无宿主 mv 时的**可选**运动来源：默认仍为 NVOF（29.584 dB），需要原生光流时用脚本参数 `anr_flow="cuda"`（或环境变量 `VDLSSG_ANR_FLOW=cuda`）显式启用。初始版本（v4，参数对应现在的 `balanced` 预设）质量 29.888 dB、耗时中位 ~52 ms；随后按用户要求做了内核/参数性能优化，默认 `fast` 预设为 **29.898 dB、RGBS 中位 ~22.6–23.4 ms/对**。
 
 `vs-fg\src\flow\vector_field.cpp` 里原有的 2 层 SAD 块匹配光流未参与构建，且文档已明确它只是 NVOF 兜底、质量更低，本实现没有沿用其算法（仅沿用「驱动 API + cubin + 同名资源复用」这一形式）。
 
@@ -70,13 +70,20 @@ add_dependencies(vanr vanr_flow_kernels)
 
 `vs-fg\src\engines\anr\anr_session.cpp`：
 
-- 新增 `#include "flow/cuda_flow.h"`、`Impl::FlowSource { Cuda, Nvof, Off }`、`std::unique_ptr<vdlssg::CudaFlow> cudaFlow`、`bool cudaFlowDisabled`、`bool ensureNvof()`（按需初始化 NVOF 并把原先 `init` 中的 NVOF 初始化代码抽到这里；`VDLSSG_ANR_NVOF_GRID` 1/2/4 默认 4 语义不变）。
-- **环境变量**（`init()` 中）：
-  - `VDLSSG_ANR_FLOW=cuda`：默认，原生 CUDA 光流；
-  - `VDLSSG_ANR_FLOW=nvof`：旧 NVOF 路径；
+- 新增 `#include "flow/cuda_flow.h"`、`Impl::FlowSource { Nvof, Cuda, Off }`、`std::unique_ptr<vdlssg::CudaFlow> cudaFlow`、`bool cudaFlowDisabled`、`bool ensureNvof()`（按需初始化 NVOF 并把原先 `init` 中的 NVOF 初始化代码抽到这里；`VDLSSG_ANR_NVOF_GRID` 1/2/4 默认 4 语义不变）。
+- **光流引擎选择参数**（`anr_flow`，FrameGen 滤镜可选参数，仅 `vanr` 可用，其它引擎传入会报错）：
+  - `anr_flow="nvof"`：默认，驱动 NVOF 前端；
+  - `anr_flow="cuda"`：原生 CUDA 光流（`flow/cuda_flow.*`）；
+  - `anr_flow="off"`：零场；
+  - 也接受含大写（统一转小写），其它值报错 `anr_flow must be "nvof" (default), "cuda" or "off", got "..."`。
+- **环境变量**（`init()` 中，脚本未给 `anr_flow` 时生效）：
+  - `VDLSSG_ANR_FLOW=cuda`：原生 CUDA 光流；
+  - `VDLSSG_ANR_FLOW=nvof`：NVOF 路径（与默认相同）；
   - `VDLSSG_ANR_FLOW=off`：零场；
   - 未设 `VDLSSG_ANR_FLOW` 但设了 `VDLSSG_ANR_NVOF=0`：保留原语义，等价 `off`（零场）。
+  - 优先级：脚本参数 `anr_flow` > `VDLSSG_ANR_FLOW` > `VDLSSG_ANR_NVOF=0` > 默认 `nvof`；未知的 `VDLSSG_ANR_FLOW` 值会记一行日志并回退 `nvof`。
   - `VDLSSG_ANR_CUDA_DEVICE`：CUDA 设备序号（默认 0）。
+  - 会话复用：`AnrSession::acquire` 把解析出的光流来源纳入同形状判定（`requestedFlow`），同尺寸但 `anr_flow` 不同的滤镜不会误共用已初始化会话。
 - **光流参数预设**（`cuda_flow.cpp` 的 `selectFlowParams()`，`init` 时读取一次）：
   - `VDLSSG_ANR_FLOW_QUALITY=fast|balanced|high`：默认 `fast`（调优后的高速档，兼容原基准）；`balanced` 为原 v4/原型全量参数（29.888125 dB，~32 ms）；`high` 为更多迭代/扫描（~47.5 ms）。未知值按 `fast` 处理。
   - `VDLSSG_ANR_FLOW_PARAMS`：调试/调参用的逐项覆盖，分号分隔 `key=value`：`levels`、`iters`（逗号列表，不足的尾部填最后一个值）、`sweeps`、`eps`、`alpha`、`max_step`、`diffuse`、`median`（0/1）、`guided_eps`、`guided_passes`；未知键忽略，参数有夹紧（levels 1..8、sweeps≥1、guided_passes≥0）。
@@ -171,6 +178,8 @@ add_dependencies(vanr vanr_flow_kernels)
 
 ## 6. 基准结果（最终 `vanr.dll`，2026-12-28 20:14:51；cubin 20:14:50）
 
+> 注：下表的 29.898 dB 是在 CUDA 引擎启用（`VDLSSG_ANR_FLOW=cuda` 或 `anr_flow="cuda"`）下测得；不指定时默认 NVOF 为 29.584 dB。追加 `anr_flow` 参数后（见 §11）`vanr.dll` 重建为 2026-12-28 20:46:02，数值不变。
+
 复现命令：
 
 ```bat
@@ -247,17 +256,44 @@ build.bat vanr
 
 cd E:\code\dlssg-vfi
 set VDLSSG_NVOF_TRACE=1
+set VDLSSG_ANR_FLOW=cuda
 .venv\Scripts\vspipe.exe -p vs-fg\test\VSFG_ANR.vpy NUL
 .venv\Scripts\python.exe .scratch\anr-quality\quality.py anr --tag opt_final_a --mv none
 .venv\Scripts\python.exe .scratch\anr-quality\quality.py anr --tag opt_final_b --mv none
 .venv\Scripts\python.exe .scratch\anr-quality\quality.py anr --tag opt_final_dis --mv dis
 
+rem 默认（不指定 anr_flow / VDLSSG_ANR_FLOW）走 NVOF；脚本写法：
+rem   out = core.vanr.FrameGen(src, multi=4, proxy_dir=PROXY, log=1, anr_flow="cuda")
 rem 其它预设 / 调参覆盖示例
 set VDLSSG_ANR_FLOW_QUALITY=balanced
 set VDLSSG_ANR_FLOW_PARAMS=iters=9,9,9,9,9,9,9;sweeps=16
 ```
 
-- 修改文件：`vs-fg\src\flow\cuda_flow.h`（新增）、`vs-fg\src\flow\cuda_flow.cpp`（新增；含 `FlowParams`、预设与环境覆盖）、`vs-fg\src\flow\cuda_flow_kernels.cu`（新增；优化后的 14 个内核）、`vs-fg\src\CMakeLists.txt`（vanr 源 + cubin 目标）、`vs-fg\src\engines\anr\anr_session.cpp`（光流来源选择/回退/接入/trace）。
+- 修改文件：`vs-fg\src\flow\cuda_flow.h`（新增）、`vs-fg\src\flow\cuda_flow.cpp`（新增；含 `FlowParams`、预设与环境覆盖）、`vs-fg\src\flow\cuda_flow_kernels.cu`（新增；优化后的 14 个内核）、`vs-fg\src\CMakeLists.txt`（vanr 源 + cubin 目标）、`vs-fg\src\engines\anr\anr_session.cpp`（光流来源选择/回退/接入/trace）、`vs-fg\src\common\fg_types.h` + `fg_create.cpp` + `frame_gen.cpp`（`anr_flow` 参数）。
+
+## 11. 可选光流引擎参数（2026-12-28 追加）
+
+用户要求「ANR 添加可选光流引擎参数，默认仍然使用 NVOF，原生作为可选项」。改动：
+
+- `vs-fg\src\common\fg_types.h`：`Config` 新增 `int anrFlow`（0=nvof 默认，1=cuda，2=off）与 `bool anrFlowGiven`。
+- `vs-fg\src\common\frame_gen.cpp`：CPU 与 GPU-resident 两条注册参数串都加入 `anr_flow:data:opt;`。
+- `vs-fg\src\common\fg_create.cpp`：新增 `readAnrOptions()`，仅接受 `"nvof"|"cuda"|"off"`（大小写不敏感）；非 vanr 引擎传入报错，非法值报错并列出可选值；在 `readLsfgOptions` 前调用。
+- `vs-fg\src\engines\anr\anr_session.cpp`：`Impl::FlowSource` 默认改为 `Nvof`；新增 `Impl::resolveFlowSource(config)`（脚本参数 > `VDLSSG_ANR_FLOW` > `VDLSSG_ANR_NVOF=0` > 默认 nvof）与 `requestedFlow`（会话复用比较）；CUDA 失败仍回退 NVOF/零场，NVOF 失败回退零场。
+
+验证（`vs-fg\bin\vanr.dll` 2026-12-28 20:46:02，343552 B；cubin 未变）：
+
+| 项 | 条件 | 结果 |
+| --- | --- | --- |
+| 编译 | `cd vs-fg\src && build.bat vanr` | 退出码 0 |
+| 默认冒烟 | `vspipe -p vs-fg\test\VSFG_ANR.vpy NUL`，清空 `VDLSSG_ANR_FLOW`/`VDLSSG_ANR_NVOF` | 退出码 0，`NVOF enabled (grid 4)`，所有 `FLOW source=nvof` |
+| 环境变量 `cuda` | `VDLSSG_ANR_FLOW=cuda` 冒烟 | 退出码 0，`CUDA optical flow enabled (1920x1080)`，`source=cuda` |
+| 脚本参数 `anr_flow="cuda"` | 无环境变量，临时 vpy 加 `anr_flow="cuda"` | 退出码 0，`source=cuda` |
+| 脚本参数压过环境变量 | 临时 vpy `anr_flow="nvof"` + `VDLSSG_ANR_FLOW=cuda` | 退出码 0，`source=nvof` |
+| 脚本参数 `anr_flow="off"` | 无环境变量 | 退出码 0，`optical flow disabled: zero motion field`，`source=zero` |
+| 非法参数 | 临时 vpy `anr_flow="bogus"` | 退出码 1，`vanr: anr_flow must be "nvof" (default), "cuda" or "off", got "bogus"` |
+| 质量基准（默认） | `quality.py anr --tag flowparam_default --mv none`（无环境变量） | 退出码 0，PSNR 29.58 dB，MAE 0.010183，16/16 胜 blend（NVOF） |
+| 质量基准（CUDA） | `VDLSSG_ANR_FLOW=cuda`，`quality.py anr --tag flowparam_cuda --mv none` | 退出码 0，PSNR 29.90 dB，MAE 0.009862，16/16 胜 blend |
+| 质量基准（DIS mv） | `quality.py anr --tag flowparam_dis --mv dis` | 退出码 0，PSNR 29.91 dB，MAE 0.009310，16/16 胜 blend |
 - 产物（不入库）：`vs-fg\bin\vanr.dll`、`vs-fg\bin\cuda_flow_kernels.cubin`。
 - 基准与调参记录（均不提交）：`.scratch\anr-quality\metrics_opt_final_a.json`、`metrics_opt_final_b.json`、`metrics_opt_final_dis.json`、`metrics_opt_balanced_v1.json`、`metrics_tune1_*`..`metrics_tune4_*`、`tune_round1.txt`..`tune_round4.txt`、`opt_final_verify.txt`、`_time.py`（短测 `REPS` 重复计时）、`_prof.py`/`_prof2.py`（内核计时）、`_tune1.py`..`_tune4.py`、`_verify_final.py`；原型/消融与早期记录见 `torch_flow.py`、`tf_try.py`、`_kcheck*.py`、`metrics_tf_*.json`、`metrics_cuda_v*.json`、`metrics_final_*.json`。临时 vpy 在 `%TEMP%\opencode\`（`anr_short_rgbs.vpy`、`anr_yuv10.vpy`、`anr_yuv8.vpy`）。
 - 既有未跟踪文档 `docs\vsfg-quality-anr-flow-check-2026-12-28.md`、`docs\vsfg-flyhigh-lsfg-test-anr-flow-2026-12-28.md`、`docs\vsfg-lsfg-resident-reimport-fix-2026-12-28.md` 未改动；其它并行工作区改动（`mpv_playkit_build.py`、`vs-fg\src\engines\lsfg\*`）未触碰。

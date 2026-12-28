@@ -644,6 +644,36 @@ bool readXemfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine,
   return true;
 }
 
+// ANR optical flow engine selection:
+//   anr_flow -> "nvof" (default: the driver NVOF front end) | "cuda" (native CUDA pyramidal CLG
+//               flow, flow/cuda_flow.*) | "off" (zero motion field). Only vanr has this switch, so
+//               naming it on another engine is an error. An unset value stays unresolved here: the
+//               session falls back to VDLSSG_ANR_FLOW, then the legacy VDLSSG_ANR_NVOF=0, then nvof.
+bool readAnrOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config& config,
+                    std::string& error) {
+  int err = 0;
+  const char* flow = vsapi->mapGetData(in, "anr_flow", 0, &err);
+  if (err != 0 || flow == nullptr || !*flow) return true;
+  if (engine != Engine::Anr) {
+    error = std::string("anr_flow only applies to vanr (ANR); this plugin is ") + engineName(engine);
+    return false;
+  }
+  const std::string text = lowerText(flow);
+  if (text == "nvof") {
+    config.anrFlow = 0;
+  } else if (text == "cuda") {
+    config.anrFlow = 1;
+  } else if (text == "off") {
+    config.anrFlow = 2;
+  } else {
+    error = std::string("anr_flow must be \"nvof\" (default), \"cuda\" or \"off\", got \"") + flow +
+            "\"";
+    return false;
+  }
+  config.anrFlowGiven = true;
+  return true;
+}
+
 // LSFG (vlsfg) knobs, mirroring lsfg-vk's global/profile configuration:
 //   lsfg_perf         -> performance_mode: the +24 shader set with fewer intermediate layers
 //   lsfg_fp16         -> allow_fp16: the +48 half-precision shader set (Vulkan 1.2 shaderFloat16)
@@ -1039,6 +1069,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
         !readLanes(vsapi, in, engine, multi, config, error) ||
         !readSharpness(vsapi, in, engine, config, error) ||
         !readSrPreset(vsapi, in, engine, config, error) ||
+        !readAnrOptions(vsapi, in, engine, config, error) ||
         !readLsfgOptions(vsapi, in, engine, config, error) ||
         !readXemfgOptions(vsapi, in, engine, provider, config, error) ||
         !readSuperResolution(vsapi, in, engine, vi->width, vi->height, multi, config, error)) {

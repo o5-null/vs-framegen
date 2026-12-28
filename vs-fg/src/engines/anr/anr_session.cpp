@@ -646,9 +646,9 @@ struct AnrSession::Impl : fg::HostSession {
   AnrProvider provider;
   std::unique_ptr<AnrParameter> params;
   NVSDK_NGX_Handle* feature = nullptr;
-  // 光流前端（见 estimateMotion）。宿主不传 mv 时，ANR 没有任何运动输入，插出来的中点就是两帧的
-  // 交叉淡化；这份驱动端的 dense flow 是唯一能让 pack 做运动补偿、而不用拖进一个 RIFE 级网络的
-  // 办法。声明在 gpu 之后，析构先于它，NVOF 注册的资源不会活过设备。
+  // 光流前端（见 estimateMotion）。宿主不传 mv 时，ANR 没有运动输入，插出来的中点就是两帧的
+  // 交叉淡化；驱动端 NVOF 或原生 CUDA dense flow 让 pack 能做运动补偿。NVOF 声明在 gpu 之后，
+  // 析构先于它，注册的资源不会活过设备。
   std::unique_ptr<vdlssg::NvOfMotion> nvof;
   bool nvofPrevValid = false;   // nvof->luma(0) holds the previously pushed frame
   bool nvofLumaPending = false; // nvof->luma(1) holds a frame not yet rolled into luma(0)
@@ -657,11 +657,29 @@ struct AnrSession::Impl : fg::HostSession {
   uint32_t nvofFails = 0;
   bool nvofArmed = false;
 
-  // 原生 CUDA 光流（flow/cuda_flow.h）：无宿主 mv 时的默认运动来源，不依赖 NVOF。
-  // VDLSSG_ANR_FLOW 选来源：cuda（默认）/ nvof / off；未设时旧的 VDLSSG_ANR_NVOF=0 等价 off。
-  // CUDA 初始化或计算失败会记日志并回退到 NVOF（可用时）或零场，不中断播放。
-  enum class FlowSource { Cuda, Nvof, Off };
-  FlowSource flowSource = FlowSource::Cuda;
+  // 光流来源：nvof（默认，驱动 NVOF，grid 4）/ cuda（原生 CUDA 多尺度 CLG，flow/cuda_flow.h，
+  // 可选）/ off（零场）。脚本参数 anr_flow 优先，其次 VDLSSG_ANR_FLOW，再次旧的
+  // VDLSSG_ANR_NVOF=0（等价 off）。CUDA 初始化或计算失败会记日志并回退到 NVOF（可用时）或零场，
+  // 不中断播放；NVOF 失败则零场。
+  enum class FlowSource { Nvof, Cuda, Off };
+  FlowSource flowSource = FlowSource::Nvof;  // 当前实际使用的来源（失败回退后会改写）
+  FlowSource requestedFlow = FlowSource::Nvof;  // 解析出的初始请求，用于会话复用比较
+  static FlowSource resolveFlowSource(const Config& config) {
+    if (config.anrFlowGiven) {
+      if (config.anrFlow == 1) return FlowSource::Cuda;
+      if (config.anrFlow == 2) return FlowSource::Off;
+      return FlowSource::Nvof;
+    }
+    if (const char* flowEnv = std::getenv("VDLSSG_ANR_FLOW")) {
+      if (std::strcmp(flowEnv, "cuda") == 0) return FlowSource::Cuda;
+      if (std::strcmp(flowEnv, "nvof") == 0) return FlowSource::Nvof;
+      if (std::strcmp(flowEnv, "off") == 0) return FlowSource::Off;
+    }
+    if (const char* nvofEnv = std::getenv("VDLSSG_ANR_NVOF")) {
+      if (std::string(nvofEnv) == "0") return FlowSource::Off;
+    }
+    return FlowSource::Nvof;
+  }
   std::unique_ptr<vdlssg::CudaFlow> cudaFlow;
   bool cudaFlowDisabled = false;
   // 按需初始化 NVOF 前端（FLOW=nvof，或 CUDA 不可用时的回退）。失败会置 nvofDisabled。
@@ -853,19 +871,19 @@ bool AnrSession::Impl::init(const Config& config, std::string& error) {
   }
   gpu->setProfiling(true);
 
-  // 光流前端：宿主不传 mv 时 ANR 唯一的运动来源。默认走原生 CUDA 光流（flow/cuda_flow.h，
-  // 多尺度 LK/CLG，纯 CUDA 内核），VDLSSG_ANR_FLOW 可选 cuda（默认）/ nvof（旧 NVOF，grid 见
-  // ensureNvof）/ off（零场）；未设 FLOW 时旧的 VDLSSG_ANR_NVOF=0 仍表示关闭。CUDA 初始化失败
-  // 会记日志并回退到 NVOF，再不行就零场（等价两帧交叉淡化），不中断播放。
-  flowSource = FlowSource::Cuda;
+  // 光流前端：宿主不传 mv 时 ANR 唯一的运动来源。默认 NVOF（驱动端，grid 见 ensureNvof）；
+  // 原生 CUDA 光流（flow/cuda_flow.h，多尺度 LK/CLG，纯 CUDA 内核）作为可选项：
+  //   anr_flow="nvof"|"cuda"|"off" 脚本参数 > VDLSSG_ANR_FLOW 环境变量 > 旧的
+  //   VDLSSG_ANR_NVOF=0（等价 off）> 默认 nvof。CUDA 初始化失败会记日志并回退到 NVOF，再不行
+  //   就零场（等价两帧交叉淡化），不中断播放。
+  requestedFlow = resolveFlowSource(config);
+  flowSource = requestedFlow;
   if (const char* flowEnv = std::getenv("VDLSSG_ANR_FLOW")) {
-    if (std::strcmp(flowEnv, "nvof") == 0) {
-      flowSource = FlowSource::Nvof;
-    } else if (std::strcmp(flowEnv, "off") == 0) {
-      flowSource = FlowSource::Off;
+    const bool known = std::strcmp(flowEnv, "cuda") == 0 || std::strcmp(flowEnv, "nvof") == 0 ||
+                       std::strcmp(flowEnv, "off") == 0;
+    if (!known && !config.anrFlowGiven) {
+      logLine("VDLSSG_ANR_FLOW=%s is not cuda/nvof/off; using nvof", flowEnv);
     }
-  } else if (const char* nvofEnv = std::getenv("VDLSSG_ANR_NVOF")) {
-    if (std::string(nvofEnv) == "0") flowSource = FlowSource::Off;
   }
   if (flowSource == FlowSource::Cuda) {
     std::string cuError;
@@ -1235,7 +1253,7 @@ bool AnrSession::Impl::preparePairFrame(const fg::HostRequest& req, std::string&
         }
       }
     }
-    // 2) NVOF 估流（VDLSSG_ANR_FLOW=nvof，或 CUDA 光流不可用时的回退）。
+    // 2) NVOF 估流（默认，或 CUDA 光流不可用时的回退）。
     if (!cudaMotion && flowSource == FlowSource::Nvof && nvofReady()) {
       if (nvofPrevValid && lastPairValid && req.pairIndex != lastPairIndex + 1) {
         nvofPrevValid = false;
@@ -1456,12 +1474,14 @@ AnrSession::~AnrSession() = default;
 AnrSession* AnrSession::acquire(const Config& config, std::string& error) {
   std::lock_guard<std::mutex> guard(g_lock);
   if (g_session != nullptr) {
+    const auto wantedFlow = Impl::resolveFlowSource(config);
     const bool same = g_session->width() == config.width && g_session->height() == config.height &&
                       g_session->impl_->motionWidth ==
                           (config.motionWidth != 0 ? config.motionWidth : config.width) &&
                       g_session->impl_->motionHeight ==
                           (config.motionHeight != 0 ? config.motionHeight : config.height) &&
-                      g_session->impl_->format.sameLayout(config.format);
+                      g_session->impl_->format.sameLayout(config.format) &&
+                      g_session->impl_->requestedFlow == wantedFlow;
     if (same) {
       g_session->impl_->camera = config.camera;
       ++g_refCount;
@@ -1469,8 +1489,8 @@ AnrSession* AnrSession::acquire(const Config& config, std::string& error) {
     }
     if (g_refCount > 0) {
       error =
-          "vanr: only one frame size, pixel layout and engine per process is supported (restart "
-          "with a single size)";
+          "vanr: only one frame size, pixel layout, flow engine and engine per process is "
+          "supported (restart with a single configuration)";
       return nullptr;
     }
     delete g_session;

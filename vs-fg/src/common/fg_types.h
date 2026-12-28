@@ -198,6 +198,14 @@ struct Config {
   // `provider=` script argument or VDLSSG_PROVIDER; empty means the default Sm86 provider, which is
   // the historical dlssg_for_sm86 version.dll proxy path. Only Engine::Dlss consults this.
   std::string provider;
+  // ANR optical flow source, from the `anr_flow` script argument (or VDLSSG_ANR_FLOW when the
+  // script does not name it):
+  //   0 = nvof (default): the driver NVOF front end (grid 4)
+  //   1 = cuda: native CUDA pyramidal CLG flow (flow/cuda_flow.*), no NVOF dependency
+  //   2 = off: zero motion field
+  // anrFlowGiven keeps an explicit script value ahead of the environment and the default.
+  int anrFlow = 0;
+  bool anrFlowGiven = false;
   // XeSS-FG xemfg provider options: OptiScaler.ini [XeFG] key/value overrides for the fork's
   // MFGUnlocker.dll provider ABI SetOption, applied before D3D12Init. Parsed from the xemfg_*
   // script arguments in fg_create.cpp (xemfg_model, xemfg_tensor_cores, ...).
