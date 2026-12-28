@@ -12,6 +12,10 @@
 
 namespace lsfg {
 
+namespace gpu {
+struct BufferImport;  // lsfg_gpu.cpp: the session-owned CUDA import of the exported buffers
+}
+
 // The session's shared RGBA8 buffers, exported as Win32 handles for the CUDA stage to import.
 // upload holds cur at offset 0 and prev at frameBytes; readback holds the generated frame.
 struct GpuBufferHandles {
@@ -40,6 +44,13 @@ class LsfgSession {
   bool gpuResident() const;
   const uint8_t* deviceUuid() const;
   bool exportGpuBuffers(GpuBufferHandles& out, std::string& error);
+
+  // GPU-resident mode: the session-owned CUDA import of the exported buffers (created on first use
+  // by lsfg_gpu.cpp, released when the session shuts down). Null until a GPU-resident stage asks
+  // for it. Kept on the session because the same Vulkan allocation cannot be imported a second
+  // time after its earlier import was destroyed.
+  gpu::BufferImport* bufferImport() const;
+  void setBufferImport(gpu::BufferImport* import);
 
   // Interpolates one in-between frame at phase multiFrameIndex / (multiFrameCount + 1).
   bool generate(const fg::PlaneView& prev, const fg::PlaneView& cur, const fg::PlaneView* prevMv,

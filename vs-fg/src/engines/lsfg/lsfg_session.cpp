@@ -33,6 +33,12 @@
 #include <vector>
 
 namespace lsfg {
+
+namespace gpu {
+// lsfg_gpu.cpp: releases the session-owned CUDA import (see BufferImport in lsfg_gpu_stage.h).
+void destroyBufferImport(BufferImport* import);
+}  // namespace gpu
+
 namespace {
 
 double nowMs() {
@@ -786,6 +792,9 @@ struct LsfgSession::Impl : fg::HostSession {
   std::string adapterKey;
   bool gpuMode = false;
   uint8_t uuid[16] = {};
+  // GPU-resident mode: CUDA import of the exported buffers, shared by every stage the session
+  // serves (see BufferImport). Created by lsfg_gpu.cpp on first use; released in shutdown().
+  gpu::BufferImport* bufferImport = nullptr;
 
   bool init(const fg::Config& config, std::string& error) {
     width = config.width;
@@ -915,6 +924,12 @@ struct LsfgSession::Impl : fg::HostSession {
   }
 
   void shutdown() {
+    // The CUDA import must go before the Vulkan buffers it maps are freed (pipeline.shutdown /
+    // ctx.destroy below), and its primary context reference belongs to the import.
+    if (bufferImport) {
+      gpu::destroyBufferImport(bufferImport);
+      bufferImport = nullptr;
+    }
     if (ready) {
       scheduler.reset(*this);
       pipeline.shutdown();
@@ -945,6 +960,8 @@ uint32_t LsfgSession::width() const { return impl_->width; }
 uint32_t LsfgSession::height() const { return impl_->height; }
 bool LsfgSession::gpuResident() const { return impl_->gpuMode; }
 const uint8_t* LsfgSession::deviceUuid() const { return impl_->uuid; }
+gpu::BufferImport* LsfgSession::bufferImport() const { return impl_->bufferImport; }
+void LsfgSession::setBufferImport(gpu::BufferImport* import) { impl_->bufferImport = import; }
 
 bool LsfgSession::exportGpuBuffers(GpuBufferHandles& out, std::string& error) {
   out = GpuBufferHandles{};

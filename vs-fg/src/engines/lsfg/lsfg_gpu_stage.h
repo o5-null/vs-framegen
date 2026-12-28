@@ -36,20 +36,39 @@ using fg::gpu::publishOutput;
 using fg::gpu::StageBase;
 using fg::gpu::sync;
 
+// One CUDA import of the session's exported RGBA8 buffers. It belongs to the LsfgSession, not to
+// a Stage: mpv destroys and recreates the filter on every seek while the session survives, and
+// the driver refuses a second cuImportExternalMemory of the same Vulkan allocation once the
+// previous import was destroyed (CUDA_ERROR_OPERATING_SYSTEM). The session keeps the primary
+// context and the import alive until the session itself is destroyed; every GPU-resident stage
+// borrows the mapped pointers and the context.
+struct BufferImport {
+  vsgpu::Cu cu;
+  CUcontext ctx = nullptr;
+  int cuDevice = -1;
+  CUdeviceptr uploadPtr = 0;    // cur source frame (offset 0 of the upload allocation)
+  CUdeviceptr readbackPtr = 0;  // generated RGBA8 frame the Vulkan pipeline writes
+  CUexternalMemory uploadExt = nullptr;
+  CUexternalMemory readbackExt = nullptr;
+  VkDeviceSize frameBytes = 0;
+};
+
+// Unmaps the imported buffers, destroys the external memory objects and releases the primary
+// context the import retained. Called from LsfgSession's shutdown, before the Vulkan device and
+// the session's buffers go away.
+void destroyBufferImport(BufferImport* import);
+
 struct Stage : StageBase {
   LsfgSession* session = nullptr;
-  int cuDevice = -1;
 
   vsgpu::Kernels kernels;
 
-  // The session's RGBA8 buffers, imported as linear CUDA memory:
+  // The session's RGBA8 buffers, borrowed from the session's BufferImport (see above):
   //   uploadPtr     = cur source frame (offset 0 of the upload allocation)
   //   uploadPrevPtr = prev source frame (offset frameBytes)
   //   readbackPtr   = the generated frame the Vulkan pipeline writes
-  CUexternalMemory uploadExt = nullptr;
   CUdeviceptr uploadPtr = 0;
   CUdeviceptr uploadPrevPtr = 0;
-  CUexternalMemory readbackExt = nullptr;
   CUdeviceptr readbackPtr = 0;
   VkDeviceSize frameBytes = 0;
 
