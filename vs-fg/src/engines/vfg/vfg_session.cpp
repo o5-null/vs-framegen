@@ -1420,13 +1420,17 @@ struct VfgSession::Impl : fg::HostSession {
     fg::YuvRowWriter writer;
     writer.bind(out, plain, int(w), int(h));
 #if defined(_M_AVX2) || defined(__AVX2__)
-    // 8-bit 4:2:0 SDR: fused AVX2 straight from the packed rows (no float RGB scratch), still
+    // 8/10-bit 4:2:0 SDR: fused AVX2 straight from the packed rows (no float RGB scratch), still
     // split by chroma row bands across threads. Other layouts keep the generic writer path.
-    if (w >= 8 && (h & 1u) == 0 && plain.bits == 8 && plain.subW == 2 && plain.subH == 2) {
+    if (w >= 8 && (h & 1u) == 0 && (plain.bits == 8 || plain.bits == 10) && plain.subW == 2 &&
+        plain.subH == 2) {
       parallelRows(uint32_t(writer.chromaRows()), [&](uint32_t c0, uint32_t c1) {
         for (uint32_t cy = c0; cy < c1; cy++) {
           const unsigned* row0 = host + static_cast<size_t>(cy) * 2 * w;
-          writer.writeBlock8Bit420PackedAvx2(int(cy), row0, row0 + w, eightBit);
+          if (plain.bits == 8)
+            writer.writeBlock8Bit420PackedAvx2(int(cy), row0, row0 + w, eightBit);
+          else
+            writer.writeBlock10Bit420PackedAvx2(int(cy), row0, row0 + w, eightBit);
         }
       });
       return true;

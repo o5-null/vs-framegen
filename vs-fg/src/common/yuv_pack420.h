@@ -479,6 +479,153 @@ class YuvRowWriter {
                          0.5f);
     }
   }
+
+  // 10-bit 4:2:0 variant for packed R10G10B10A2 input and 16-bit planar YUV output. Same lane
+  // arithmetic order as unpackRow + writeBlockScalar (left-associative luma, row-partial chroma
+  // averaged with 1/4 exact and division by 2*(1-k)), so the samples are bit-identical to the
+  // generic unpack -> float rows -> writeBlock path. Caller guarantees a complete two-row pair,
+  // width_ >= 8 and bytes_ == 2; only SDR 10-bit 4:2:0 uses it.
+  void writeBlock10Bit420PackedAvx2(int chromaRow, const unsigned* row0, const unsigned* row1,
+                                    bool eightBit) {
+    const int y0 = chromaRow * 2;
+    const int y1 = y0 + 1;
+    uint8_t* yRow0 = dst_.data[0] + std::ptrdiff_t(y0) * dst_.stride[0];
+    uint8_t* yRow1 = dst_.data[0] + std::ptrdiff_t(y1) * dst_.stride[0];
+    uint8_t* uRow = dst_.data[1] + std::ptrdiff_t(chromaRow) * dst_.stride[1];
+    uint8_t* vRow = dst_.data[2] + std::ptrdiff_t(chromaRow) * dst_.stride[2];
+    const unsigned mask = eightBit ? 255u : 1023u;
+    const unsigned shift = eightBit ? 8u : 10u;
+    const __m256i vPackedMask = _mm256_set1_epi32(int(mask));
+    const __m256 vPackedScale = _mm256_set1_ps(1.0f / static_cast<float>(mask));
+    const __m256 vKr = _mm256_set1_ps(co_.kr);
+    const __m256 vKg = _mm256_set1_ps(co_.kg);
+    const __m256 vKb = _mm256_set1_ps(co_.kb);
+    const __m256 vLumaScale = _mm256_set1_ps(quant_.lumaOutScale);
+    const __m256 vLumaOffset = _mm256_set1_ps(quant_.lumaOutOffset);
+    const __m256 vZero = _mm256_setzero_ps();
+    const __m256 vMax = _mm256_set1_ps(float(quant_.maxValue));
+    const __m256 vHalf = _mm256_set1_ps(0.5f);
+    const __m128 vQuarter128 = _mm_set1_ps(0.25f);
+    const __m128 vKr128 = _mm_set1_ps(co_.kr);
+    const __m128 vKg128 = _mm_set1_ps(co_.kg);
+    const __m128 vKb128 = _mm_set1_ps(co_.kb);
+    const __m128 vChromaScale = _mm_set1_ps(quant_.chromaOutScale);
+    const __m128 vChromaOffset = _mm_set1_ps(quant_.chromaOutOffset);
+    const __m128 vCbDen = _mm_set1_ps(2.0f * (1.0f - co_.kb));
+    const __m128 vCrDen = _mm_set1_ps(2.0f * (1.0f - co_.kr));
+    const __m128 vZero128 = _mm_setzero_ps();
+    const __m128 vMax128 = _mm_set1_ps(float(quant_.maxValue));
+    const __m128 vHalf128 = _mm_set1_ps(0.5f);
+    // Eight floats -> eight 16-bit samples: clamp to [0,max], +0.5, truncate.
+    const auto store8 = [&](uint8_t* dst, __m256 v) {
+      v = _mm256_max_ps(v, vZero);
+      v = _mm256_min_ps(v, vMax);
+      const __m256i q = _mm256_cvttps_epi32(_mm256_add_ps(v, vHalf));
+      const __m128i w = _mm_packus_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), w);
+    };
+    const auto store4 = [&](uint8_t* dst, __m128 v) {
+      v = _mm_max_ps(v, vZero128);
+      v = _mm_min_ps(v, vMax128);
+      const __m128i q = _mm_cvttps_epi32(_mm_add_ps(v, vHalf128));
+      const __m128i w = _mm_packus_epi32(q, q);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), w);
+    };
+    const auto unpack8 = [&](const unsigned* in, __m256& r, __m256& g, __m256& b) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in));
+      const __m256i cr = _mm256_and_si256(v, vPackedMask);
+      const __m256i cg = _mm256_and_si256(_mm256_srli_epi32(v, int(shift)), vPackedMask);
+      const __m256i cb = _mm256_and_si256(_mm256_srli_epi32(v, int(2 * shift)), vPackedMask);
+      r = _mm256_mul_ps(_mm256_cvtepi32_ps(cr), vPackedScale);
+      g = _mm256_mul_ps(_mm256_cvtepi32_ps(cg), vPackedScale);
+      b = _mm256_mul_ps(_mm256_cvtepi32_ps(cb), vPackedScale);
+    };
+    const auto luma8 = [&](__m256 r, __m256 g, __m256 b) {
+      const __m256 Y = _mm256_add_ps(
+          _mm256_add_ps(_mm256_mul_ps(vKr, r), _mm256_mul_ps(vKg, g)),
+          _mm256_mul_ps(vKb, b));
+      return _mm256_add_ps(_mm256_mul_ps(Y, vLumaScale), vLumaOffset);
+    };
+    const auto pairSum = [&](__m256 v) {
+      const __m256 ev = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(2, 0, 2, 0));
+      const __m256 od = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 3, 1));
+      const __m256 p = _mm256_add_ps(ev, od);
+      const __m128 lo = _mm256_castps256_ps128(p);
+      const __m128 hi = _mm256_extractf128_ps(p, 1);
+      return _mm_shuffle_ps(lo, hi, _MM_SHUFFLE(1, 0, 1, 0));
+    };
+    const int width = width_;
+    int x = 0;
+    for (; x + 8 <= width; x += 8) {
+      __m256 r0, g0, b0, r1, g1, b1;
+      unpack8(row0 + x, r0, g0, b0);
+      unpack8(row1 + x, r1, g1, b1);
+      store8(yRow0 + x * 2, luma8(r0, g0, b0));
+      store8(yRow1 + x * 2, luma8(r1, g1, b1));
+      const __m128 R = _mm_mul_ps(_mm_add_ps(pairSum(r0), pairSum(r1)), vQuarter128);
+      const __m128 G = _mm_mul_ps(_mm_add_ps(pairSum(g0), pairSum(g1)), vQuarter128);
+      const __m128 B = _mm_mul_ps(_mm_add_ps(pairSum(b0), pairSum(b1)), vQuarter128);
+      const __m128 Y = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vKr128, R), _mm_mul_ps(vKg128, G)),
+                                  _mm_mul_ps(vKb128, B));
+      const __m128 cb = _mm_div_ps(_mm_sub_ps(B, Y), vCbDen);
+      const __m128 cr = _mm_div_ps(_mm_sub_ps(R, Y), vCrDen);
+      store4(uRow + (x >> 1) * 2, _mm_add_ps(vChromaOffset, _mm_mul_ps(cb, vChromaScale)));
+      store4(vRow + (x >> 1) * 2, _mm_add_ps(vChromaOffset, _mm_mul_ps(cr, vChromaScale)));
+    }
+    const float invPacked = 1.0f / static_cast<float>(mask);
+    const auto unpack1 = [&](const unsigned* in, int px, float& r, float& g, float& b) {
+      const unsigned v = in[px];
+      r = static_cast<float>(v & mask) * invPacked;
+      g = static_cast<float>((v >> shift) & mask) * invPacked;
+      b = static_cast<float>((v >> (2 * shift)) & mask) * invPacked;
+    };
+    // Tail pixels and the chroma sample that may straddle the vector edge stay scalar; the
+    // stored sample goes through yuvStoreSample so rounding matches writeBlockScalar exactly.
+    for (; x < width; ++x) {
+      float r, g, b;
+      unpack1(row0, x, r, g, b);
+      const float Y0 = co_.kr * r + co_.kg * g + co_.kb * b;
+      yuvStoreSample(dst_.data[0], dst_.stride[0], x, y0, 2,
+                     yuvWriteClamp(quant_.lumaOutOffset + Y0 * quant_.lumaOutScale,
+                                   quant_.maxValue));
+      unpack1(row1, x, r, g, b);
+      const float Y1 = co_.kr * r + co_.kg * g + co_.kb * b;
+      yuvStoreSample(dst_.data[0], dst_.stride[0], x, y1, 2,
+                     yuvWriteClamp(quant_.lumaOutOffset + Y1 * quant_.lumaOutScale,
+                                   quant_.maxValue));
+    }
+    for (int cx = ((width & ~7) >> 1); cx < chromaWidth_; ++cx) {
+      const int xa = cx * 2;
+      float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+      int count = 0;
+      for (int dy = 0; dy < 2; ++dy) {
+        const unsigned* in = dy ? row1 : row0;
+        float rowSr = 0.0f, rowSg = 0.0f, rowSb = 0.0f;
+        for (int dx = 0; dx < 2 && xa + dx < width; ++dx) {
+          float r, g, b;
+          unpack1(in, xa + dx, r, g, b);
+          rowSr += r;
+          rowSg += g;
+          rowSb += b;
+          ++count;
+        }
+        sr += rowSr;
+        sg += rowSg;
+        sb += rowSb;
+      }
+      const float inv = 1.0f / float(count);
+      const float R = sr * inv, G = sg * inv, B = sb * inv;
+      const float Y = co_.kr * R + co_.kg * G + co_.kb * B;
+      const float cb = (B - Y) / (2.0f * (1.0f - co_.kb));
+      const float cr = (R - Y) / (2.0f * (1.0f - co_.kr));
+      yuvStoreSample(dst_.data[1], dst_.stride[1], cx, chromaRow, 2,
+                     yuvWriteClamp(quant_.chromaOutOffset + cb * quant_.chromaOutScale,
+                                   quant_.maxValue));
+      yuvStoreSample(dst_.data[2], dst_.stride[2], cx, chromaRow, 2,
+                     yuvWriteClamp(quant_.chromaOutOffset + cr * quant_.chromaOutScale,
+                                   quant_.maxValue));
+    }
+  }
 #endif
 
   // y0/y1 must be row ranges aligned to subH; callers iterate chroma rows and expand.

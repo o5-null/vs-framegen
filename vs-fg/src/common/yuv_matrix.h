@@ -390,13 +390,15 @@ inline void yuvRowToRgb8Bit420Avx2(const PlaneView& src, int width, int height, 
   }
 }
 
-// 4:2:0 8/10-bit HDR row (PQ/HLG): same arithmetic and operation order as yuvRowToRgbScalar
-// (horizontal chroma blend with separate mul/add, then the vertical blend, then the matrix with
-// true division by kg), and fg::simd::toLinear8 matches toLinear bit for bit, so the whole row is
-// bit-identical to the scalar path. Prologue/tail pixels use the scalar per-pixel formula.
-inline void yuvRowToRgbHdr420Avx2(const PlaneView& src, const ColorFormat& format, int width,
-                                  int height, int y, const YuvQuant& quant,
-                                  const YuvCoefficients& co, float* r, float* g, float* b) {
+// 4:2:0 8/10-bit row (PQ/HLG when ApplyCurve, SDR otherwise): same arithmetic and operation order
+// as yuvRowToRgbScalar (horizontal chroma blend with separate mul/add, then the vertical blend,
+// then the matrix with true division by kg), and fg::simd::toLinear8 matches toLinear bit for bit
+// when ApplyCurve, so the whole row is bit-identical to the scalar path. Prologue/tail pixels use
+// the scalar per-pixel formula.
+template <bool ApplyCurve>
+inline void yuvRowToRgb420Avx2(const PlaneView& src, const ColorFormat& format, int width,
+                               int height, int y, const YuvQuant& quant,
+                               const YuvCoefficients& co, float* r, float* g, float* b) {
   assert(format.chromaLocation >= 0 && format.chromaLocation <= 3 &&
          "unsupported chromaLocation (only left/center/top-left/top are implemented)");
   const int bytes = format.bytesPerSample();
@@ -443,9 +445,15 @@ inline void yuvRowToRgbHdr420Avx2(const PlaneView& src, const ColorFormat& forma
     const float bv = Y + cbK * U;
     const float rv = Y + crK * V;
     const float gv = (Y - co.kr * rv - co.kb * bv) / co.kg;
-    r[x] = toLinear(format.transfer, rv);
-    g[x] = toLinear(format.transfer, gv);
-    b[x] = toLinear(format.transfer, bv);
+    if constexpr (ApplyCurve) {
+      r[x] = toLinear(format.transfer, rv);
+      g[x] = toLinear(format.transfer, gv);
+      b[x] = toLinear(format.transfer, bv);
+    } else {
+      r[x] = rv;
+      g[x] = gv;
+      b[x] = bv;
+    }
   };
   // Four consecutive chroma samples converted to float.
   const auto load4 = [&](const uint8_t* row, int k) -> __m128 {
@@ -534,9 +542,15 @@ inline void yuvRowToRgbHdr420Avx2(const PlaneView& src, const ColorFormat& forma
     const __m256 rv = _mm256_add_ps(Y, _mm256_mul_ps(vCrK, Vq));
     const __m256 gv = _mm256_div_ps(
         _mm256_sub_ps(_mm256_sub_ps(Y, _mm256_mul_ps(vKr, rv)), _mm256_mul_ps(vKb, bv)), vKg);
-    _mm256_storeu_ps(r + x, fg::simd::toLinear8(rv, format.transfer));
-    _mm256_storeu_ps(g + x, fg::simd::toLinear8(gv, format.transfer));
-    _mm256_storeu_ps(b + x, fg::simd::toLinear8(bv, format.transfer));
+    if constexpr (ApplyCurve) {
+      _mm256_storeu_ps(r + x, fg::simd::toLinear8(rv, format.transfer));
+      _mm256_storeu_ps(g + x, fg::simd::toLinear8(gv, format.transfer));
+      _mm256_storeu_ps(b + x, fg::simd::toLinear8(bv, format.transfer));
+    } else {
+      _mm256_storeu_ps(r + x, rv);
+      _mm256_storeu_ps(g + x, gv);
+      _mm256_storeu_ps(b + x, bv);
+    }
   }
   for (; x < width; ++x) scalarPixel(x);
 }
@@ -565,7 +579,13 @@ inline void yuvRowToRgb(const PlaneView& src, const ColorFormat& format, int wid
     // PQ/HLG 4:2:0 rows: the curve is the bottleneck here, so the whole blend + matrix + curve is
     // vectorised. The kernel covers every chroma location, so this works for left and centre
     // sited chroma alike.
-    yuvRowToRgbHdr420Avx2(src, format, width, height, y, quant, co, r, g, b);
+    yuvRowToRgb420Avx2<true>(src, format, width, height, y, quant, co, r, g, b);
+    return;
+  }
+  if (bytes == 2 && subW == 2 && subH == 2 && width >= 8) {
+    // SDR 10/12/16-bit 4:2:0 serial YUV rows: vectorised blend + matrix without a transfer curve
+    // (the same kernel, curve disabled), matching the scalar path bit for bit.
+    yuvRowToRgb420Avx2<false>(src, format, width, height, y, quant, co, r, g, b);
     return;
   }
 #endif

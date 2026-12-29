@@ -138,3 +138,58 @@ high 0.42–0.68 s，需懒建。`ensureLane` 已有显存守卫（`vfg_session.
    收益直接），同时修并发线的乱序请求排序/过期预取问题（方案 B）。
 2. 之后视需求做 `fmParallel` + 双 lane 按 pair 亲和的并发原型（方案 A，限定 medium/low）。
 3. GPU 驻留线先完成 10-bit 像素差复核、4K 与零拷贝宿主确认，再决定是否把主线推到 `Resident=2`。
+
+---
+
+## 4. 实现记录：YUV420P10 融合转换（2026-12-29）
+
+已落地 CPU 路径的 10-bit 全量转换优化，改动均在 `vs-fg` 子仓库（未 push）：
+
+- `vs-fg/src/common/yuv_pack420.h`：新增 `writeBlock10Bit420PackedAvx2(chromaRow, row0, row1,
+  eightBit)`，直接从 packed `R10G10B10A2` 两行生成 `uint16_t` 平面 YUV420P10（luma/chroma 运算顺序与
+  `writeBlockScalar` 完全一致：左结合矩阵、按行预累加再求和、除以 `2*(1-k)`、clamp→+0.5→trunc），
+  chroma 尾部条带按标量处理并用 `yuvStoreSample(..., 2, ...)` 保持舍入一致。
+- `vs-fg/src/engines/vfg/vfg_session.cpp`：`unpack()` 的 AVX2 融合分支从 8-bit 扩到 8/10-bit 4:2:0
+  SDR（`plain.bits == 10` 时调用 `writeBlock10Bit420PackedAvx2`），8-bit 路径不变。
+- `vs-fg/src/common/yuv_matrix.h`：把现有 4:2:0 AVX2 行转换重构为 `template <bool ApplyCurve>
+  yuvRowToRgb420Avx2`；PQ/HLG 仍走 `<true>`，新增 SDR `bytes == 2` 入口走 `<false>`，使
+  `packShared()` 的 YUV420P10→RGB 行转换由逐像素标量变为 AVX2，再用 `packRow` 打包。
+
+### 4.1 逐位一致验证
+
+- 测试脚本 `work/vfg-re/yuv10_exact_test.py`：322×182 非常规对齐 YUV420P10（4×3 色块 + Bicubic 缩放，
+  含空间/逐帧变化色度与 AVX 尾部），multi=2、6 源帧 → 12 输出帧，逐帧全部平面 blake2b。
+  - 默认 limited BT.709：基线 `HASHES 1a4ef56b50879ae43d6748b0a4f2a5f3`，新 DLL `reuse=0` 与
+    `reuse=1` 均完全一致。
+  - `_Matrix=6, _ColorRange=1`（full-range BT.601）：基线/新 DLL 均
+    `HASHES 54ea0acea5fafebcb71039d16a71744f`。
+  - `_Transfer=16, _Primaries=9`（HDR 属性）：基线/新 DLL 哈希一致（CPU 路径 pack/unpack 用
+    `plain.transfer=2` 不套曲线，HDR 模板路径另由 d3d12 `fg_io.cpp` 使用并保持原语义）。
+- 全量 `build.bat` 8 个目标全部编译成功。
+
+### 4.2 性能实测（R82，合成源，medium multi=6，VFG_TIMING 热稳态）
+
+| 格式/分辨率 | 指标 | 优化前 | 优化后 | 变化 |
+| --- | --- | --- | --- | --- |
+| YUV420P10 1080p | `host prepare`（每 pair，含打包+上传） | 2.55 ms | 0.58 ms | -77% |
+| YUV420P10 1080p | `host unpack`（每帧） | 1.75 ms | 0.56 ms | -68% |
+| YUV420P10 1080p | stdout 墙钟 pass1 均值/中位 | 2.83 / 2.275 ms | 1.63 / 1.107 ms | -42% |
+| YUV420P10 4K | `host prepare` | 9.3–9.6 ms | 2.47–2.68 ms | -72% |
+| YUV420P10 4K | `host unpack` | 5.8–6.1 ms | 2.32–2.83 ms | -60% |
+| YUV420P10 4K | stdout 墙钟 pass1 均值/中位 | 7.19 / 6.798 ms | 4.16 / 3.671 ms | -42% |
+
+（`xfer_cpu_bench.py` 增加可选 `VFG_DLL` 环境变量以直接跑基线/新 DLL 对比。）
+
+### 4.3 否决的实验
+
+- 在 `writeBlock10Bit420PackedAvx2` 中用非临时写（`_mm_stream_si128/_mm_stream_si64` + 每线程
+  `_mm_sfence()`，16 字节对齐时启用）试图省 RFO 读：4K 墙钟均值反升到 4.69 ms（中位 4.53 ms），
+  多线程流式写相互干扰，已撤销。
+
+### 4.4 现状与剩余项
+
+- 打包与解包均已接近主机内存带宽下限：4K 每帧读写约 58 MB（打包 33 MB + 回读/解包 25 MB），
+  ~2.4 ms ≈ 24 GB/s。再压 CPU 路径收益有限，下阶段应转向 GPU 驻留零拷贝（`Resident=2`）或
+  更小的回读格式。
+- 并发线（`fmParallel` + 多 lane/pair 亲和、`EffectReuse` pair key、乱序请求/过期预取整理）尚未实现；
+  跨对预取还需补「下一对第二个源帧」的取帧路径。当前默认仍为单 lane 串行（fmUnordered）。
