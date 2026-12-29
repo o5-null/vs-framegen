@@ -1,0 +1,190 @@
+# vfi-bench — 性能/吞吐/质量/准确度/基准/分析统一框架
+
+`bench/vfi.py` 把仓库里原本散落在 `work/`、`test/suite`、`vk-interop/test` 和 `bench/src`
+的测量与基准工具收进同一套命令行和结果格式，后续做性能测试、质量对照和瓶颈分析都从这里进。
+
+- 入口：`python bench\vfi.py <子命令> [选项]`
+- 底层优先复用已有脚本，不重写已验证的探针；新写的是统一调度、结果归档、对比与补齐缺失组件。
+- 每个子命令把结果写入 `bench/out/<时间>_<套件>_<tag>/`：`result.json`（机器可读）、
+  `summary.md`（中文摘要表）、`logs/`（命令行与输出）、`tmp/`、`artifacts/`、`raw/`。
+  退出码：`0` = 无 error（可有 warn），`1` = 有 error。
+- 运行环境：框架本体是标准库 Python（默认 `C:\software\Python312` 的 `python` 即可）。
+  涉及 VapourSynth 的组件自动调用 `.venv\Scripts\python.exe`（R82）；涉及 numpy/cv2 的
+  评测自动调用 `E:\code\VFI\.venv\Scripts\python.exe`。可用 `VFI_PY_VS` / `VFI_PY_BENCH` 覆盖。
+
+> 定位边界：`test\suite` 仍是正确性门禁（pytest）；`vfi-bench` 负责性能、吞吐、质量、
+> 准确度、基准汇总和运行期分析，不替代 suite。
+
+## 组件地图
+
+| 能力 | 子命令 | 底层组件 / 来源 |
+|---|---|---|
+| 盘点现有工具与环境 | `inventory` | 检查 work/、test/suite、vk-interop/test、bench/src、benchmark 等 25 项 |
+| 吞吐 · 理论性能（VS 插件） | `throughput --mode theory` | `vk-interop/test/perf_ab.py`（每对统计、耗时拆解、hash）、`gpu_xfer_4k.py`（原始传输） |
+| 吞吐 · mpv 实际性能 | `throughput --mode mpv` | 内置墙钟探针（`--method wall`）与 `installer/mpv_filter_bench.lua`（`--method lua`） |
+| 吞吐 · 两者同时 | `throughput --mode both` | 同上，写入同一结果文件 |
+| 插帧质量 · 合成真值 | `quality --mode synth` | 新写：平移合成 GT + 线性混合基线，worker 跑 vvfg/vdlssg |
+| 插帧质量 · 八引擎基准 | `quality --mode bench8` | 复用 `bench/src/metrics.py` 的数据口径（VMAF/PSNR/SSIM/MAE/锐度） |
+| 插帧质量 · 任意序列 | `quality --mode dirs --dist … --ref …` | 同上评测器 |
+| 准确度 · 比特/容差比对 | `accuracy --mode rawdiff` | 新写 numpy/array 回退，支持 yuv420p8/yuv420p10le/rgb24 |
+| 准确度 · 哈希比对 | `accuracy --mode hash` | 复用 perf_ab `--json` 输出格式 |
+| 准确度 · 确定性 | `accuracy --mode determinism` | 同一引擎+路径跑两次 `perf_ab --hash 1` 比对哈希集合 |
+| 准确度 · 色彩格式矩阵 | `accuracy --mode format` | `vk-interop/test/perf_fmt.py`（SDR/PQ/HLG/full/DV，帧数与哈希） |
+| 八引擎旧基准 | `benchmark` | `bench/src/run_throughput.py`、`run_quality.py`、`metrics.py`、`make_charts.py`、`make_compare.py`、`make_pv_compare.py` |
+| 性能分析 · GPU 采样 | `analysis --action gpu-sample -- <cmd>` | `nvidia-smi -lms` 轮询采样（利用率/显存/功耗/时钟/温度） |
+| 性能分析 · nsys | `analysis --action nsys -- <cmd>` | `nsys profile --trace=cuda` + `nsys stats`（需安装 nsys） |
+| 性能分析 · 线程/帧时间线 | `analysis --action threadwatch -- <cmd>` | `tools/mpv_threadwatch/watch.py`（png/json/html） |
+| 结果对比 | `analysis --action compare --a <dir> --b <dir>` | 按用例名匹配指标，输出 Δ 与 Δ% |
+
+### 吞吐：理论性能 vs mpv 实际性能
+
+两条口径不要混用：
+
+- **理论性能**（`--mode theory`）：直接驱动引擎/插件，不经过播放器。
+  - `--path gpu`（默认）：`perf_ab.py` 测 `core.vvfg.FrameGen` 的插件端到端，含 `eval/up/rb/gpu/wall`
+    拆解；指标 `ms_per_gen_mean/median`、`ms_per_pair`、`out_fps`、`src_fps`、`first_ms`、`x_src_24fps`。
+  - `--path cpu`：插件 CPU 路径（上传→生成→回读）。
+  - `--backend transfer`：`gpu_xfer_4k.py` 的原始下载/上传/模糊测试，附派生
+    `upload_only_ms/download_only_ms/blur_only_ms` 与 `upload_gbps`。短跑（几帧）下派生值为负
+    是噪声，属正常，分析时看均值并加大 `--transfer-frames`。
+  - `--log-split` 会解析插件日志的 `eval/up/rb/gpu/cp/wall ms/帧`（名称含 `log`/`debug` 的 vpy 才输出）。
+  - 引擎名：`vdlssg`（或 `dlssg`）、`vvfg`（或 `vfg`）、`vxessfg`（或 `xessfg`）、`vfsr4`（或 `fsr4`）、`vanr`。
+- **mpv 实际性能**（`--mode mpv`）：统计播放链路实际产出的帧率，含宿主、脚本、VO/显示链路的开销。
+  - `--method wall`（默认）：两段 `--frames` 墙钟差消掉启动/模型加载；失败日志（VS Error、滤镜被禁用、
+    视频链初始化失败等）直接判 error，不产假数据；窗口过短（<0.05 s）判 error，提示加大 `--meas-frames`。
+  - `--method lua`：使用 `--script`（默认 `installer/mpv_filter_bench.lua`）自报 `out fps / src fps`，
+    需对应包内存在该脚本与 `mpv-FilterBench.conf`。
+  - `--packages dev|resident` 自动识别包类型（`mpv.conf` 的 `gpu-api=vulkan` 或 README-resident →
+    resident profile；否则 d3d11 profile）。两份包绝不混用：dev 是 CPU 驻留主线，resident 是实验性
+    VK 互操作/GPU 驻留。
+  - `--lanes vs|playkit`：`vs` 走 `--vf=vapoursynth=<vpy>`（所有包）；`playkit` 走原生 `playkit=`
+    滤镜（仅 resident 支持；dev 的 mpv 没有该滤镜会明确报错）。
+  - `--mpv-engines` 控制 VPY 模板：vdlssg→`MEMC_DLSSG_NV.vpy`、vvfg→`MEMC_VFG_NV.vpy`、
+    vxessfg→`MEMC_XESSFG_NV.vpy`、vfsr4→`MEMC_FSR4.vpy`、vanr→`MEMC_ANR.vpy`。
+  - `--res` 支持 `720p/1080p/2k/4k/original`（逗号分隔多档）；resident 不做 `d3d11vpp` 缩放，
+    改用 `测试数据` 中同分辨率原生片；分辨率档位与 `--multi` 会写进用例名。
+  - 指标：`out_fps`、`src_fps`、`ms_per_out`、`ms_per_pair`、`warm_s`、`window_s`；`--vpy-log`
+    追加解析插件日志拆解。
+  - 安全：mpv 一律 `--geometry=4000:3000 --no-border --focus-on=never` 离屏不抢焦点；
+    收尾只终止本次启动的进程，严禁全局 kill mpv。resident 当前 GPU 驻留路径实测约 10 out fps
+    （multi=2），属现状性能而非框架问题，日志已确认。
+
+### 质量与准确度
+
+- `quality --mode synth`：默认 1280x720 窗口，以 `测试数据/1080p/0001.png` 平移生成 GT，输出
+  `psnr_y_mean/min`、`mae_y_mean`、`exact_ratio_mean`、`blend_psnr_y_mean/mae`（线性混合基线）与
+  `psnr_gain_db`，直接看超分辨率/插帧一致性与是否退化。
+- `quality --mode bench8`（默认）：从 `测试数据/engines/quality/frames/<engine>` 取 19 帧，与
+  `测试数据/1080p` 真值帧比对，输出 `vmaf/psnr_y/ssim/mae/sharpness_vs_gt/frames`，与旧的
+  `bench/results/quality.json` 口径一致（`vfg` 复现实测 vmaf≈61.43、psnr≈32.12）。
+- `accuracy --mode determinism`：同一引擎两次运行哈希必须完全一致（默认 vvfg+cpu，可 `--engine/--path`）。
+- `accuracy --mode format`：一次遍历 6 档（yuv420p8/10 SDR、PQ、HLG、full、DoVi PQ），报告 `frames_ok`
+  是否等于 `frames*multi - 2*multi`（perf_fmt 的 n≥2*multi 才记录 hash 的口径）与各档哈希一致性。
+- `accuracy --mode rawdiff --a x.yuv --b y.yuv --width W --height H --raw-format yuv420p10le --tolerance 0`：
+  给 `samples_over_tol`、`max/mean_abs_diff`、`identical_after_tol`、`psnr_db`、`md5/sha256_equal`。
+
+### 性能分析与对比
+
+```powershell
+# GPU 采样包裹任意命令（采样间隔毫秒，命令写在 -- 之后）
+python bench\vfi.py analysis --action gpu-sample --interval 100 -- python your_cmd.py
+# 时间线（注意最外层用 -- 包围，例如包 mpv 时里面自己的 -- 不会被误收）
+python bench\vfi.py analysis --action threadwatch --seconds 10 --warmup 2 --title "vfg-cpu" -- mpv.exe ...
+# 两次运行结果对比（目录或 result.json 均可）
+python bench\vfi.py analysis --action compare --a bench\out\A --b bench\out\B --tag cmp
+```
+
+- 网络/GPU 采样在后台线程读 `nvidia-smi`，结束后输出均值/最大/p95 和 `gpu_samples.csv`。
+- `nsys` 未安装时 inventory 会 warn，nsys 分析会明确报 error。
+- `compare` 按用例名匹配（同名多条加 `#idx`），数值指标输出 `<k>_delta` 与 `<k>_pct`；不匹配的
+  用例在 `compare.md` 的 only A/B 列出。
+
+### 旧八引擎基准（benchmark）
+
+`benchmark --what status`（默认）只读现成 `bench/results/*.json` 汇总（不重跑，秒级）；
+`--what throughput|quality|metrics|charts|compare|pv_compare|all` 调 `bench/src/` 旧脚本，
+产物在 `bench/results/` 与 `bench/results/charts|compare/`（大帧序列在 `测试数据/engines/quality/frames`）。
+旧脚本的完整说明仍见 `bench/README.md` 与 `bench/docs/method.md`。
+
+## 常用示例
+
+```powershell
+# 0) 先看工具与依赖盘点（25 项，nsys 缺失只 warn）
+python bench\vfi.py inventory
+
+# 1) 理论吞吐：vvfg CPU/GPU 路径，各 30 帧，带插件日志拆解
+python bench\vfi.py throughput --mode theory --engines vvfg --paths cpu,gpu --frames 30 --log-split --tag vvfg-baseline
+
+# 2) mpv 实际吞吐：dev 包 vs 通道，1080p，multi=2，预热 30 帧测 600 帧
+python bench\vfi.py throughput --mode mpv --packages dev --mpv-lanes vs --mpv-engines vvfg --res 1080p --warm-frames 30 --meas-frames 600 --tag dev-vvfg
+
+# 3) 一次跑理论 + mpv（同一 result，便于后续对比）
+python bench\vfi.py throughput --mode both --engines vvfg --paths gpu --mpv-lanes vs --mpv-engines vvfg --tag combo
+
+# 4) 质量：合成真值与八引擎数据
+python bench\vfi.py quality --mode synth --engines vvfg --frames 6 --tag synth
+python bench\vfi.py quality --mode bench8 --engines vfg --tag bench8
+
+# 5) 准确度：确定性 + 格式矩阵
+python bench\vfi.py accuracy --mode determinism --engine vvfg --path cpu --tag det
+python bench\vfi.py accuracy --mode format --engines vdlssg --frames 4 --multi 2 --tag fmt
+
+# 6) 结果对比
+python bench\vfi.py analysis --action compare --a <旧结果目录> --b <新结果目录> --tag ab
+```
+
+## 结果格式与对比约定
+
+- 每个 case：`name`（不含 tag，便于跨运行匹配）、`status`（ok/warn/error）、`metrics`（数值字典）、
+  `details`、`error`、`log`、`artifacts`、`extra`。`result.json` 顶层含 `schema=vfi-bench/1`、
+  `suite`、`tag`、`params`、`host`（平台/CPU/GPU/git commit）、`cases`、`notes`、`duration_s`。
+- 同一运行内同名多实例自动追加 `#2` 后缀；`compare` 按同名同序配对。
+- tag 只影响输出目录名，不进入 case 名，因此不同 tag 的结果可直接对比。
+- `bench/out/` 已 gitignore，结果按需保留或清理。
+
+## 依赖与环境变量
+
+| 项 | 默认 | 覆盖 |
+|---|---|---|
+| 框架 Python | PATH 中 `python`（3.12，带 numpy 2.2.5；框架核心只用标准库） | — |
+| VS 环境 Python | `<repo>\.venv\Scripts\python.exe`（R82，vapoursynth 82） | `VFI_PY_VS` |
+| 评测 Python | `E:\code\VFI\.venv\Scripts\python.exe`（numpy/opencv/matplotlib） | `VFI_PY_BENCH` |
+| ffmpeg（含 libvmaf） | `C:\software\ffmpeg-2024-08-04-git-eb3cc508d8-full_build\bin\ffmpeg.EXE` | `VFI_FFMPEG` |
+| 插件目录 | `<repo>\vs-fg\bin` | `VFI_PLUGINS_DIR` |
+| 输出目录 | `<repo>\bench\out` | `VFI_OUT_DIR` |
+| Nsight Systems | 自动搜索 PATH | `VFI_NSYS` |
+| 测试数据 | `测试数据/`（1080p 源帧、`engines/quality/frames/<engine>`、阿哈角色PV、`test.mp4` 等） | `VFI_TEST_DATA` / `VFI_CLIPS_DIR` 等见 `config.py` |
+
+插件必须显式 `LoadPlugin`（worker 会清掉 `VAPOURSYNTH_EXTRA_PLUGIN_PATH` 与 `VDLSSG_ALLOW_AUTOLOAD`，
+避免 autoload 把代理 hook 打进错误模块）。
+
+## 目录结构
+
+```
+bench/
+├─ vfi.py                 统一入口（python bench\vfi.py ...）
+├─ vfi_bench/
+│  ├─ cli.py              子命令解析与 dispatch
+│  ├─ config.py           路径/样片/环境探测与覆盖
+│  ├─ result.py           Run 结果目录、result.json、summary.md
+│  ├─ proc.py             子进程封装（日志、超时、环境清理）
+│  ├─ inventory.py        工具与依赖盘点
+│  ├─ throughput_theory.py  理论吞吐（perf_ab / gpu_xfer_4k）
+│  ├─ throughput_mpv.py   mpv 实际吞吐（wall / lua 探针）
+│  ├─ quality.py          质量（synth / bench8 / dirs）
+│  ├─ accuracy.py         准确度（rawdiff / hash / determinism / format）
+│  ├─ analysis.py         分析（gpu-sample / nsys / threadwatch / compare）
+│  ├─ benchmark.py        旧八引擎基准封装与汇总
+│  └─ workers/            独立进程 worker：vs_engine_run.py（引擎出帧）、image_eval.py（指标评测）
+├─ src/                   旧八引擎基准脚本（仍可直接用）
+├─ results/               旧基准结果快照
+├─ docs/method.md         旧基准测量口径（见 README）
+└─ out/                   本框架运行结果（gitignore）
+```
+
+## 扩展约定
+
+新增组件时：在 `vfi_bench/` 新建模块，导出 `execute(args, run_obj)`；在 `cli.py` 注册子命令并统一
+`--tag/--out-dir`；在 `inventory.py` 登记来源与状态检查；依赖非框架 Python 的代码放进 `workers/`
+以子进程隔离；结果只通过 `run_obj.add_case(..., metrics=..., details=..., artifacts=...)` 落盘，
+保证 `compare` 与 `summary.md` 自动可用。

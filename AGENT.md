@@ -312,6 +312,8 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   历史 `test\*.py` 只读留档；默认样片 `测试数据\test.mp4`（`VFI_VIDEO` 可覆盖）。
 - 环境速记：`.venv`（vapoursynth==82，R82 核；R74 环境已删除）；跑法
   `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
+- 性能/吞吐/质量/准确度/基准/分析统一框架：`python bench\vfi.py`（`inventory|throughput|quality|accuracy|analysis|benchmark`，
+  用法与口径见 `bench\VFI_BENCH.md`）；`test\suite` 仍是正确性门禁，不替代它。
 
 ## Python 环境与包管理（uv）
 

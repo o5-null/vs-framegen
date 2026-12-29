@@ -6,6 +6,9 @@ __pycache__/
 # 生成帧序列（303.9 MB，留在数据目录）
 results/quality/
 
+# vfi-bench 统一框架每次运行的输出（result.json / logs / artifacts）
+out/
+
 # 原始流 / 日志 / TRT engine
 *.raw
 *.out

@@ -1,5 +1,9 @@
 # bench — 八引擎视频插帧基准
 
+> **统一测试框架 `vfi-bench`**：性能、吞吐（理论 + mpv 实际）、插帧质量、准确度、旧八引擎基准和
+> 性能分析现已收进 `bench\vfi.py`（`python bench\vfi.py inventory|throughput|quality|accuracy|analysis|benchmark`），
+> 说明见 [`VFI_BENCH.md`](VFI_BENCH.md)。下文是旧八引擎基准的原说明与 2026-11-19 结果快照，旧脚本仍保留可用。
+
 `vs-framegen` 仓库的一部分：插件源码在 `../vs-fg/src`，这里只放基准。
 
 在同一台机器、同一段素材、同一套计时口径下，横向比较 8 个 2 倍速帧生成引擎的
