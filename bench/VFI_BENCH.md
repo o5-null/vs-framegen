@@ -106,6 +106,21 @@ python bench\vfi.py analysis --action compare --a bench\out\A --b bench\out\B --
 产物在 `bench/results/` 与 `bench/results/charts|compare/`（大帧序列在 `测试数据/engines/quality/frames`）。
 旧脚本的完整说明仍见 `bench/README.md` 与 `bench/docs/method.md`。
 
+## 预热与冷启动口径（性能对比必读）
+
+性能对比只认热稳态，不同组件预热方式不同，跨结果比较前先核对口径：
+
+| 组件 | 预热/剔除方式 | 备注 |
+|---|---|---|
+| `throughput --mode theory`（`perf_ab.py`） | 首帧 `get_frame(0)` 初始化并单列 `first_ms`；预热 `2*multi` 个输出帧（2 对）后从 `n=2*multi` 计时 | 覆盖 vvfg 约 2 s 懒加载模型；`--frames`（源帧）建议明显大于 2 |
+| `throughput --backend transfer`（`gpu_xfer_4k.py`） | 先 `get_frame(0)`，再 `warm=2`（i=1 一帧）预热，从 i=2 计时 | 纯传输/模糊无模型加载，预热很轻 |
+| `throughput --mode mpv --method wall`（默认） | 先跑 `--frames warm_frames` 的进程，再跑 `--frames warm_frames+meas_frames`，两进程墙钟差为测量耗时 | 默认 `--warm-frames 30`；`warm_s` 是第一遍进程总耗时（含启动），`--warm-frames 0` 关闭预热 |
+| `throughput --mode mpv --method lua` | 探针自适应判定稳定：≥1 s，连续两个 1 s 窗口帧率差 ≤8%，最长等 12 s（标 `warm-timeout`），起表后测 ≥3 s 且 ≥60 输出帧 | `elapsed_s` 含预热，`out_fps` 为热稳态；自动早停 |
+| `accuracy --mode format`（`perf_fmt.py`） | 跳过前 `2*multi` 帧哈希；`frames_ok` 按该口径 | 只验格式正确性与哈希，不看吞吐 |
+| `quality` / `accuracy --mode determinism` | 每进程会加载模型但不看冷启动耗时；`determinism` 的 ms 来自已预热的 `perf_ab` | 质量指标与预热无关 |
+| `analysis --action gpu-sample` | **不自动跳过启动段**，采样被包裹命令全程 | 要测稳态请让被包裹命令自行预热 |
+| `analysis --action threadwatch` | `--warmup` 默认 2 s | 轨迹只看预热后区间 |
+
 ## 常用示例
 
 ```powershell

@@ -314,6 +314,14 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
 - 性能/吞吐/质量/准确度/基准/分析统一框架：`python bench\vfi.py`（`inventory|throughput|quality|accuracy|analysis|benchmark`，
   用法与口径见 `bench\VFI_BENCH.md`）；`test\suite` 仍是正确性门禁，不替代它。
+- **性能对比一律去冷启动，只取热稳态**：对比两组结果前先核对预热口径一致，报告写明预热参数。
+  `perf_ab` 先初始化首帧并单列 `first_ms`，再预热 `2*multi` 个输出帧（2 对）才计时；
+  `gpu_xfer_4k` 先 `get_frame(0)` 加 `warm` 帧预热（当前仅 1 帧）；
+  `bench\vfi.py throughput --method lua` 为自适应稳定窗口（≥1 s、连续两个 1 s 窗口帧率差 ≤8%、
+  最长等 12 s，起表后至少 3 s 且 ≥60 输出帧）；`--method wall`（默认）用「只跑 warm 帧」与
+  「跑 warm+meas 帧」两进程墙钟差，默认 `--warm-frames 30`，`--warm-frames 0` 等于关闭预热。
+  `quality` / `accuracy` 只比画质或哈希，不断言吞吐；`analysis gpu-sample` 不自动跳启动段，
+  包装短命令时须由被包裹命令自行预热（`threadwatch` 有 `--warmup`，默认 2 s）。
 
 ## Python 环境与包管理（uv）
 

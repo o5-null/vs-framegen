@@ -10,7 +10,10 @@
   throughput/45-engine、licensing、vdlssg-adapter、vdlssg-vs-rife422-flow 等）。
   要跑基准请用 `..\bench`，要跑回归请用 `suite\`。
 - **性能/瓶颈测试与 nsys 分析**：子代理执行前先读 `perf-testing-agent.md`（`perf_ab.py` 4K5x 命令、按对统计与
-  哈希比对、GPU 采样、nsys 采集/导出/判读与回报格式）。
+  哈希比对、GPU 采样、nsys 采集/导出/判读与回报格式）；统一入口是 `..\bench\vfi.py`（见 `..\bench\VFI_BENCH.md`）。
+  性能数字必须基于热稳态：`perf_ab` 预热 2 对（首帧 `first_ms` 单列）、`perf_fmt` 跳过前 `2*multi` 帧哈希、
+  mpv 用 `throughput --method lua`（自适应稳定）或默认 `wall`（两进程帧差、默认预热 30 帧）；
+  `analysis gpu-sample` 不会自动跳过启动段，需包裹已预热的命令。
 
 ## suite\ 要点
 
