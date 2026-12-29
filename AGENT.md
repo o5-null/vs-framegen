@@ -314,12 +314,15 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
 - 性能/吞吐/质量/准确度/基准/分析统一框架：`python bench\vfi.py`（`inventory|throughput|quality|accuracy|analysis|benchmark`，
   用法与口径见 `bench\VFI_BENCH.md`）；`test\suite` 仍是正确性门禁，不替代它。
-- **性能对比一律去冷启动，只取热稳态**：对比两组结果前先核对预热口径一致，报告写明预热参数。
-  `perf_ab` 先初始化首帧并单列 `first_ms`，再预热 `2*multi` 个输出帧（2 对）才计时；
+- **性能对比：100ms 采样记录全过程（预热 + 稳态）**：理论吞吐与 mpv 实际吞吐都每 100ms 记录一次累计输出帧数，
+  完整采样落 `raw/*_samples.{csv,tsv}`，再统一按「相邻 1s 窗帧率差 ≤8%」判稳态起点，同时报告
+  `warmup_s/warmup_frames/steady_out_fps/steady_src_fps/overall_out_fps`；对比前核对采样时长/预热口径。
+  `throughput --mode theory` 默认 `--steady-seconds 20`（vvfg 走 `steady_bench.py` 长跑；`0` 走 `perf_ab.py` 固定 `--frames` 短跑，
+  两条路径都带 100ms 采样；`perf_ab` 自身仍单列 `first_ms` 并预热 `2*multi` 帧后计 `out_fps`）；
   `gpu_xfer_4k` 先 `get_frame(0)` 加 `warm` 帧预热（当前仅 1 帧）；
-  `bench\vfi.py throughput --method lua` 为自适应稳定窗口（≥1 s、连续两个 1 s 窗口帧率差 ≤8%、
-  最长等 12 s，起表后至少 3 s 且 ≥60 输出帧）；`--method wall`（默认）用「只跑 warm 帧」与
-  「跑 warm+meas 帧」两进程墙钟差，默认 `--warm-frames 30`，`--warm-frames 0` 等于关闭预热。
+  `throughput --mode mpv` 默认 `--method lua`（探针每 100ms 采样，默认跑 `--mpv-seconds 20` 秒，自适应稳定窗口
+  ≥1 s、连续两个 1 s 窗口帧率差 ≤8%、最长等 12 s）；`--method wall` 用「只跑 warm 帧」与
+  「跑 warm+meas 帧」两进程墙钟差（不产 100ms 采样，兼容保留）。
   `quality` / `accuracy` 只比画质或哈希，不断言吞吐；`analysis gpu-sample` 不自动跳启动段，
   包装短命令时须由被包裹命令自行预热（`threadwatch` 有 `--warmup`，默认 2 s）。
 
@@ -334,5 +337,6 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 子代理做性能/瓶颈测试前先读专用指南：**`test\perf-testing-agent.md`**（perf_ab 端到端、4K5x 标准命令、
 按对统计与哈希比对、GPU 采样、nsys `--trace=cuda` 采集/导出/判读、回报格式全部在里面）。
 
-硬约束：端到端吞吐只用 `vk-interop\test\perf_ab.py`；帧时间/帧率以不挂 nsys 的运行为准（nsys 有插桩开销）；
+硬约束：端到端吞吐只以 `vk-interop\test\perf_ab.py`（固定帧短跑）与 `bench\vfi_bench\workers\steady_bench.py`
+（vvfg 定长采样长跑）为准，两者都按 100ms 记录累计输出帧数；帧时间/帧率以不挂 nsys 的运行为准（nsys 有插桩开销）；
 中文素材路径先做 ASCII 硬链接；**测试结束只停本次启动的进程，严禁全局 kill mpv**；不自动提交/推送/部署。

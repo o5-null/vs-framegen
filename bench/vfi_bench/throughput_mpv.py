@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .config import Settings, get_settings
 from .proc import run as run_proc
+from .sampling import analyze_samples, parse_samples_tsv
 from .throughput_theory import parse_plugin_log
 
 RES_SCALE = {"720p": 720 / 1080.0, "1080p": 1.0, "2k": 2560 / 1920.0, "4k": 2.0, "original": None}
@@ -37,6 +38,7 @@ PLAYKIT = {
 ENV_NS = {"vdlssg": "VDLSSG", "vvfg": "VVFG", "vxessfg": "VXESSFG", "vfsr4": "VFSR4", "vanr": "VANR"}
 _FATAL_RE = re.compile(r"could not init VS|Disabling filter|vapoursynth\.Error|Failed to initialize.*[Vv]apour|Could not initialize video chain", re.I)
 _BENCH_FPS_RE = re.compile(r"\[bench\].*?->\s*([\d.]+)\s*out fps\s*\|\s*([\d.]+)\s*src fps")
+PROBE_LUA = Path(__file__).with_name("mpv_filter_bench.lua")
 
 
 def resolve_clip(s: Settings, value: str | None) -> Path:
@@ -167,22 +169,25 @@ def _fatal_in(text: str) -> str | None:
     return None
 
 
-def _run_mpv(pkg: Path, exe: Path, clip: Path, profile: str, vf: str | None, frames: int,
-             log_path: Path, env_extra: dict, msg_level: str, extra: list[str], timeout: float):
-    # 两个 profile 都显式传入参数、不读包内 mpv.conf，避免配置差异（video-sync/glsl 着色器/脚本）污染吞吐
-    cmd = [str(exe), str(clip), "--config=no", "--load-scripts=no"]
+def _profile_args(profile: str) -> list[str]:
+    """两个 profile 的公共 mpv 参数；wall 与 lua 两种方法共用，不读包内 mpv.conf。"""
     if profile == "resident":
-        cmd += ["--vo=gpu-next", "--gpu-api=vulkan", "--hwdec=vulkan", "--hwdec-codecs=all",
+        return ["--vo=gpu-next", "--gpu-api=vulkan", "--hwdec=vulkan", "--hwdec-codecs=all",
                 "--keep-open=no", "--idle=no", "--save-position-on-quit=no",
                 "--video-sync=display-desync", "--untimed=yes", "--no-audio", "--sub=no",
                 "--osc=no", "--osd-level=0", "--force-window=yes",
                 "--geometry=4000:3000", "--no-border", "--focus-on=never"]
-    else:
-        cmd += ["--vo=gpu-next", "--gpu-context=d3d11", "--hwdec=d3d11va",
-                "--hwdec-codecs=all", "--d3d11-flip=no", "--d3d11-sync-interval=0",
-                "--video-sync=display-desync", "--untimed=yes", "--no-audio", "--sub=no",
-                "--osc=no", "--osd-level=0", "--force-window=yes", "--hidpi-window-scale=no",
-                "--geometry=4000:3000", "--no-border", "--focus-on=never"]
+    return ["--vo=gpu-next", "--gpu-context=d3d11", "--hwdec=d3d11va",
+            "--hwdec-codecs=all", "--d3d11-flip=no", "--d3d11-sync-interval=0",
+            "--video-sync=display-desync", "--untimed=yes", "--no-audio", "--sub=no",
+            "--osc=no", "--osd-level=0", "--force-window=yes", "--hidpi-window-scale=no",
+            "--geometry=4000:3000", "--no-border", "--focus-on=never"]
+
+
+def _run_mpv(pkg: Path, exe: Path, clip: Path, profile: str, vf: str | None, frames: int,
+             log_path: Path, env_extra: dict, msg_level: str, extra: list[str], timeout: float):
+    # 两个 profile 都显式传入参数、不读包内 mpv.conf，避免配置差异（video-sync/glsl 着色器/脚本）污染吞吐
+    cmd = [str(exe), str(clip), "--config=no", "--load-scripts=no", *_profile_args(profile)]
     if vf:
         cmd.append(f"--vf={vf}")
     cmd += [f"--frames={frames}", f"--msg-level={msg_level}", f"--log-file={log_path}", *extra]
@@ -309,39 +314,53 @@ def run_wall_case(run_obj, s: Settings, args, pkg_label: str, pkg: Path, profile
 
 def run_lua_case(run_obj, s: Settings, args, pkg_label: str, pkg: Path, profile: str, lane: str,
                  engine: str, res_key: str, scale: float | None, clip: Path, multi: int):
+    """lua 稳态探针：忽略开头不稳定段（等待帧率收敛后才计时），支持 dev / resident 两个包。
+
+    探针脚本由框架自带（bench/vfi_bench/mpv_filter_bench.lua），不再依赖包内 installer 文件；
+    mpv 参数复用 _profile_args，与 wall 方法的运行条件一致。
+    """
     name = _case_name("lua", pkg_label, lane, engine, res_key, multi, args.tag)
     fields = {"suite_kind": "throughput", "method": "lua", "pkg": pkg_label, "lane": lane,
               "engine": engine if lane != "plain" else "plain", "res": res_key, "multi": multi}
-    conf = pkg / "installer" / "mpv-FilterBench.conf"
-    lua = pkg / "installer" / "mpv_filter_bench.lua"
-    if not conf.exists() or not lua.exists():
-        run_obj.add_case(name, "error", error=f"包 {pkg_label} 缺少 installer/mpv-FilterBench.conf 或 mpv_filter_bench.lua", **fields)
+    if lane in ("vs", "playkit") and has_vf(pkg, lane if lane == "vs" else "playkit") is False:
+        run_obj.add_case(name, "error", error=f"包 {pkg_label} 的 mpv 没有 {lane} 滤镜（vf=help 未列出）", **fields)
         return
-    sc = scale if scale is not None else 1.0
-    if lane == "plain":
-        vf = f"d3d11vpp=scale={sc:.6f}"
-    elif lane == "vs":
-        try:
-            v = build_vf("vs", engine, multi, sc, pkg, args.script, args.playkit_log)
-        except Exception as e:  # noqa: BLE001
-            run_obj.add_case(name, "error", error=str(e), **fields)
-            return
-        vf = v
-    else:
-        dll, proxy = PLAYKIT.get(engine, PLAYKIT["vdlssg"])
-        vf = f"d3d11vpp=scale={sc:.6f},playkit=multi={multi}:log={'yes' if args.playkit_log else 'no'}:dll=vs-plugins/{dll}:proxy_dir=vs-plugins/{proxy}"
+    if profile == "resident" and lane == "playkit" and has_vf(pkg, "playkit") is False:
+        run_obj.add_case(name, "error", error="resident 包为官方 mpv，没有 playkit 原生滤镜", **fields)
+        return
+    try:
+        vf = build_vf(lane, engine, multi, scale, pkg, args.script, args.playkit_log)
+    except Exception as e:  # noqa: BLE001
+        run_obj.add_case(name, "error", error=str(e), **fields)
+        return
+    exe = mpv_exe(pkg)
+    if not exe.exists():
+        run_obj.add_case(name, "error", error=f"找不到 mpv：{exe}", **fields)
+        return
+    if not PROBE_LUA.exists():
+        run_obj.add_case(name, "error", error=f"框架缺少 lua 探针：{PROBE_LUA}", **fields)
+        return
 
-    env_extra, _ = _env_and_meta(lane, engine, multi, args)
+    env_extra, msg = _env_and_meta(lane, engine, multi, args)
     tag = f"{pkg_label}-{lane}-{engine if lane != 'plain' else 'plain'}-{res_key}-m{multi}"
     tsv = run_obj.path("lua", f"{tag}.tsv")
+    samples_path = run_obj.path("raw", f"{tag}_samples.tsv")
+    samples_path.parent.mkdir(parents=True, exist_ok=True)
+    if samples_path.exists():
+        samples_path.unlink()
     env_extra.update({"MPV_BENCH_TAG": tag, "MPV_BENCH_MULTI": str(multi), "MPV_BENCH_OUT": str(tsv),
-                      "MPV_BENCH_REPORT": None, "MPV_BENCH_TSV": None})
+                      "MPV_BENCH_REPORT": None, "MPV_BENCH_TSV": None,
+                      "MPV_BENCH_SECONDS": str(max(1.0, float(getattr(args, "mpv_seconds", 20.0) or 20.0))),
+                      "MPV_BENCH_SAMPLES": str(samples_path)})
     lp = run_obj.log(name)
-    cmd = [str(mpv_exe(pkg)), "--config=no", "--include=installer/mpv-FilterBench.conf",
-           f"--log-file={lp}", f"--vf={vf}", "--script=installer/mpv_filter_bench.lua",
-           "--focus-on=never", "--geometry=4000:3000", "--no-border", str(clip), *args.extra]
-    pr = run_proc(cmd, cwd=pkg, env=env_extra, timeout=args.timeout, log_path=lp)
-    text = pr.out + "\n" + pr.err
+    cmd = [str(exe), str(clip), "--config=no", "--load-scripts=no", *_profile_args(profile)]
+    if vf:
+        cmd.append(f"--vf={vf}")
+    # --frames 只是安全上限（探针收敛后测约 3s 自行退出），写到 args.extra 之前以便用户覆盖
+    cmd += ["--frames=20000", f"--msg-level={msg},mpv_filter_bench=info", f"--log-file={lp}",
+            f"--script={PROBE_LUA.as_posix()}", *args.extra]
+    pr = run_proc(cmd, cwd=pkg, env=env_extra, timeout=args.timeout, log_path=None)
+    text = (pr.out or "") + "\n" + (pr.err or "")
     logtxt = lp.read_text(encoding="utf-8", errors="replace") if lp.exists() else ""
     fatal = _fatal_in(text + "\n" + logtxt)
     if fatal or pr.timed_out:
@@ -361,9 +380,19 @@ def run_lua_case(run_obj, s: Settings, args, pkg_label: str, pkg: Path, profile:
     parsed = parse_plugin_log(logtxt)
     if parsed:
         metrics.update(parsed)
+    series = parse_samples_tsv(samples_path)
+    if series:
+        an = analyze_samples(series, multi)
+        for k in ("samples_n", "duration_s", "total_out_frames", "overall_out_fps",
+                  "warmup_s", "warmup_frames", "steady_s", "steady_frames",
+                  "steady_out_fps", "steady_src_fps", "settled"):
+            if an.get(k) is not None:
+                metrics[k] = an[k]
     run_obj.add_case(name, "ok" if pr.rc in (0, 3221225477, 3221226505) else "warn", metrics=metrics,
-                     details={"rc": pr.rc, "cmd": pr.cmd}, log=lp, **fields)
-
+                     details={"rc": pr.rc, "cmd": pr.cmd,
+                              "samples": str(samples_path.relative_to(run_obj.dir))
+                              if samples_path.is_relative_to(run_obj.dir) else str(samples_path)},
+                     log=lp, **fields)
 
 def execute(args, run_obj):
     """执行 mpv 实际吞吐用例（不落盘）。"""
@@ -379,6 +408,7 @@ def execute(args, run_obj):
         "engines": args.engines, "res": args.res, "multi": args.multi_mpv, "clip": str(base_clip),
         "warm_frames": args.warm_frames, "meas_frames": args.meas_frames, "profile": args.profile,
         "vpy_log": args.vpy_log, "playkit_log": args.playkit_log,
+        "mpv_seconds": getattr(args, "mpv_seconds", 20.0),
     }}
     src_fps = probe_mpv_fps(base_clip, s)
     run_obj.add_note(f"源片 {base_clip.name}，探测源帧率 {src_fps:.3f} fps；out_fps 为实际输出帧率（multi 倍于源时约等于 multi×源帧率）。")

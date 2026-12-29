@@ -41,6 +41,11 @@
 两条口径不要混用：
 
 - **理论性能**（`--mode theory`）：直接驱动引擎/插件，不经过播放器。
+  - 所有理论路径都按 100ms 采样累计输出帧数（从首帧前开始，覆盖预热+稳态全过程），
+    `result.json` 指标追加 `samples_n/duration_s/overall_out_fps/warmup_s/warmup_frames/steady_s/steady_out_fps/steady_src_fps`，
+    完整采样落在 `raw/*_samples.csv`。
+  - 默认 `--steady-seconds 20`：vvfg 走 `workers/steady_bench.py` 定长采样跑（`--pix yuv8|yuv10`、`--repeat`、
+    `--plugins-dir` 可换 DLL 对比）；`--steady-seconds 0` 走 `perf_ab.py` 固定 `--frames` 短跑（同样带 100ms 采样）。
   - `--path gpu`（默认）：`perf_ab.py` 测 `core.vvfg.FrameGen` 的插件端到端，含 `eval/up/rb/gpu/wall`
     拆解；指标 `ms_per_gen_mean/median`、`ms_per_pair`、`out_fps`、`src_fps`、`first_ms`、`x_src_24fps`。
   - `--path cpu`：插件 CPU 路径（上传→生成→回读）。
@@ -50,10 +55,12 @@
   - `--log-split` 会解析插件日志的 `eval/up/rb/gpu/cp/wall ms/帧`（名称含 `log`/`debug` 的 vpy 才输出）。
   - 引擎名：`vdlssg`（或 `dlssg`）、`vvfg`（或 `vfg`）、`vxessfg`（或 `xessfg`）、`vfsr4`（或 `fsr4`）、`vanr`。
 - **mpv 实际性能**（`--mode mpv`）：统计播放链路实际产出的帧率，含宿主、脚本、VO/显示链路的开销。
-  - `--method wall`（默认）：两段 `--frames` 墙钟差消掉启动/模型加载；失败日志（VS Error、滤镜被禁用、
+  - `--method lua`（默认）：内置 `bench/vfi_bench/mpv_filter_bench.lua` 每 100ms 采样一次累计输出帧数
+    （从播放开始到 `--mpv-seconds` 结束，默认 20s，覆盖预热+稳态），采样 TSV 落 `raw/*_samples.tsv`；
+    框架按同一算法给出 `warmup_s/warmup_frames/steady_out_fps/steady_src_fps/overall_out_fps`；
+    探针自身仍输出 `out_fps`（稳态起点到结束的均值）。不依赖包内 installer 文件，dev/resident 均可用。
+  - `--method wall`：两段 `--frames` 墙钟差消掉启动/模型加载；失败日志（VS Error、滤镜被禁用、
     视频链初始化失败等）直接判 error，不产假数据；窗口过短（<0.05 s）判 error，提示加大 `--meas-frames`。
-  - `--method lua`：使用 `--script`（默认 `installer/mpv_filter_bench.lua`）自报 `out fps / src fps`，
-    需对应包内存在该脚本与 `mpv-FilterBench.conf`。
   - `--packages dev|resident` 自动识别包类型（`mpv.conf` 的 `gpu-api=vulkan` 或 README-resident →
     resident profile；否则 d3d11 profile）。两份包绝不混用：dev 是 CPU 驻留主线，resident 是实验性
     VK 互操作/GPU 驻留。
@@ -110,12 +117,13 @@ python bench\vfi.py analysis --action compare --a bench\out\A --b bench\out\B --
 
 性能对比只认热稳态，不同组件预热方式不同，跨结果比较前先核对口径：
 
-| 组件 | 预热/剔除方式 | 备注 |
+| 组件 | 预热/采样方式 | 备注 |
 |---|---|---|
-| `throughput --mode theory`（`perf_ab.py`） | 首帧 `get_frame(0)` 初始化并单列 `first_ms`；预热 `2*multi` 个输出帧（2 对）后从 `n=2*multi` 计时 | 覆盖 vvfg 约 2 s 懒加载模型；`--frames`（源帧）建议明显大于 2 |
-| `throughput --backend transfer`（`gpu_xfer_4k.py`） | 先 `get_frame(0)`，再 `warm=2`（i=1 一帧）预热，从 i=2 计时 | 纯传输/模糊无模型加载，预热很轻 |
-| `throughput --mode mpv --method wall`（默认） | 先跑 `--frames warm_frames` 的进程，再跑 `--frames warm_frames+meas_frames`，两进程墙钟差为测量耗时 | 默认 `--warm-frames 30`；`warm_s` 是第一遍进程总耗时（含启动），`--warm-frames 0` 关闭预热 |
-| `throughput --mode mpv --method lua` | 探针自适应判定稳定：≥1 s，连续两个 1 s 窗口帧率差 ≤8%，最长等 12 s（标 `warm-timeout`），起表后测 ≥3 s 且 ≥60 输出帧 | `elapsed_s` 含预热，`out_fps` 为热稳态；自动早停 |
+| `throughput --mode theory --steady-seconds N`（默认 N=20） | vvfg 走 `steady_bench.py`：首帧前启动 100ms 采样线程，跑满 N 秒（含预热的首帧/模型加载）；框架用两相邻 1s 窗差值≤8% 判稳态起点并统计预热/稳态 | `--steady-seconds 0` 改用 `perf_ab.py` 固定帧数短跑（同样带 100ms 采样） |
+| `throughput --mode theory`（`perf_ab.py` 短跑） | 首帧前启动 100ms 采样线程覆盖首帧/2 对预热/测量全过程；perf_ab 自身仍以 `n>=2*multi` 的帧均值报 `out_fps` | 短跑窗口可能不足以判定稳态，`settled=false` |
+| `throughput --backend transfer`（`gpu_xfer_4k.py`） | 先 `get_frame(0)`，再 `warm=2`（i=1 一帧）预热，从 i=2 计时 | 纯传输/模糊无模型延迟，预热很轻 |
+| `throughput --mode mpv --method lua`（默认） | 探针从 playback 开始每 100ms 记录累计输出帧数直到 `--mpv-seconds`（默认 20s）；写完整 TSV 采样，同时给出预热段与稳态段（1s 窗收敛口径同下） | 自适应稳定窗口：≥1s、连续两个 1s 窗口帧率差≤8%、最长等 12s；`warm-timeout` 会标注 |
+| `throughput --mode mpv --method wall` | 先跑 `--frames warm_frames` 的进程，再跑 `--frames warm_frames+meas_frames`，两进程墙钟差为测量耗时 | 仅保留作兼容，不产出 100ms 采样；需要采样用 lua |
 | `accuracy --mode format`（`perf_fmt.py`） | 跳过前 `2*multi` 帧哈希；`frames_ok` 按该口径 | 只验格式正确性与哈希，不看吞吐 |
 | `quality` / `accuracy --mode determinism` | 每进程会加载模型但不看冷启动耗时；`determinism` 的 ms 来自已预热的 `perf_ab` | 质量指标与预热无关 |
 | `analysis --action gpu-sample` | **不自动跳过启动段**，采样被包裹命令全程 | 要测稳态请让被包裹命令自行预热 |
@@ -127,11 +135,11 @@ python bench\vfi.py analysis --action compare --a bench\out\A --b bench\out\B --
 # 0) 先看工具与依赖盘点（25 项，nsys 缺失只 warn）
 python bench\vfi.py inventory
 
-# 1) 理论吞吐：vvfg CPU/GPU 路径，各 30 帧，带插件日志拆解
-python bench\vfi.py throughput --mode theory --engines vvfg --paths cpu,gpu --frames 30 --log-split --tag vvfg-baseline
+# 1) 理论吞吐：vvfg CPU/GPU 路径，各采样 20s（含预热+稳态，落 100ms samples CSV）
+python bench\vfi.py throughput --mode theory --engines vvfg --paths cpu,gpu --steady-seconds 20 --tag vvfg-baseline
 
-# 2) mpv 实际吞吐：dev 包 vs 通道，1080p，multi=2，预热 30 帧测 600 帧
-python bench\vfi.py throughput --mode mpv --packages dev --mpv-lanes vs --mpv-engines vvfg --res 1080p --warm-frames 30 --meas-frames 600 --tag dev-vvfg
+# 2) mpv 实际吞吐：dev 包 vs 通道，1080p，multi=2，lua 100ms 采样 20s
+python bench\vfi.py throughput --mode mpv --packages dev --mpv-lanes vs --mpv-engines vvfg --res 1080p --mpv-seconds 20 --tag dev-vvfg
 
 # 3) 一次跑理论 + mpv（同一 result，便于后续对比）
 python bench\vfi.py throughput --mode both --engines vvfg --paths gpu --mpv-lanes vs --mpv-engines vvfg --tag combo

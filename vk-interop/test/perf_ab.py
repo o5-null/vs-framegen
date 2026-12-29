@@ -34,6 +34,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,6 +107,43 @@ def stats(ms):
             "p95": ms[min(n - 1, int(n * 0.95))], "min": ms[0], "max": ms[-1]}
 
 
+class _Sampler:
+    """每 100ms 记录一次累计输出帧数（覆盖预热与稳态整个进程），供画曲线/分层统计。"""
+
+    def __init__(self, interval=0.1):
+        self.interval = interval
+        self.frames = 0
+        self.samples = []
+        self._t0 = None
+        self._stop = threading.Event()
+        self._thr = None
+
+    def start(self):
+        self._t0 = time.perf_counter()
+        self.samples = [[0, 0]]
+        self._stop.clear()
+        self._thr = threading.Thread(target=self._run, daemon=True)
+        self._thr.start()
+
+    def _run(self):
+        k = 1
+        while not self._stop.is_set():
+            wait = self._t0 + k * self.interval - time.perf_counter()
+            if wait > 0 and self._stop.wait(wait):
+                break
+            if self._stop.is_set():
+                break
+            self.samples.append([int(round((time.perf_counter() - self._t0) * 1000)), self.frames])
+            k += 1
+
+    def stop(self):
+        self._stop.set()
+        if self._thr is not None:
+            self._thr.join(timeout=1.0)
+        if self._t0 is not None:
+            self.samples.append([int(round((time.perf_counter() - self._t0) * 1000)), self.frames])
+
+
 def parse(argv):
     opts = {"engine": argv[1], "mode": argv[2], "frames": int(argv[3]), "dir": argv[4],
             "w": 1920, "h": 816, "clip": DEFAULT_CLIP, "start": 0.0, "multi": 2,
@@ -170,19 +208,25 @@ def main(argv):
         getattr(core.std, "GPU" + "Download")(node) if mode == "gpu" else node)
 
     total_out = frames * multi
+    # 采样线程覆盖整个进程：首帧初始化/模型懒加载/预热/稳态都在同一时间轴上，每 100ms 记一次累计输出帧数。
+    sampler = _Sampler(0.1)
+    sampler.start()
     t0 = time.perf_counter()
     sink.get_frame(0)  # session init, stage create
+    sampler.frames += 1
     t_first = (time.perf_counter() - t0) * 1000.0
     # Two pairs of warm-up: frame 0 is a pass-through, the rest cover the lazily built model
     # (vvfg's ~2 s NVVFX load lands on its second interpolation).
     for n in range(1, 2 * multi):
         sink.get_frame(n)
+        sampler.frames += 1
 
     generated, passthru, hashes = [], [], []
     for n in range(2 * multi, total_out):
         t0 = time.perf_counter()
         f = sink.get_frame(n)
         dt = (time.perf_counter() - t0) * 1000.0
+        sampler.frames += 1
         (passthru if n % multi == 0 else generated).append(dt)
         if o["hash"]:
             import hashlib
@@ -200,21 +244,26 @@ def main(argv):
         f = None
 
     st = stats(generated)
+    sampler.stop()
     result = {"engine": engine, "mode": mode, "frames": frames, "multi": multi,
               "lanes": o["lanes"], "no_download": no_download,
               "size": "%dx%d" % (width, height), "tag": o["tag"],
               "ms_per_frame": st["mean"], "fps": 1000.0 / st["mean"],
               "ms_per_generated": st["median"], "fps_median": 1000.0 / st["median"],
               "first_ms": t_first, "stats": st,
-              "passthru": stats(passthru) if passthru else None, "dll": dll}
+              "passthru": stats(passthru) if passthru else None, "dll": dll,
+              "sample_ms": 100, "samples": sampler.samples}
     if hashes:
         result["hashes"] = hashes
     if o["dump"]:
         with open(o["dump"], "w", encoding="utf-8") as handle:
             json.dump({"tag": o["tag"], "engine": engine, "multi": multi,
                        "generated": generated, "passthru": passthru,
-                       "first_ms": t_first}, handle)
-    print(json.dumps(result, ensure_ascii=False))
+                       "first_ms": t_first, "samples": sampler.samples}, handle)
+    # stdout 只打摘要（samples 可能几百行），完整 samples 在 --json 文件里
+    brief = dict(result)
+    brief.pop("samples", None)
+    print(json.dumps(brief, ensure_ascii=False))
     if o["json"]:
         with open(o["json"], "w", encoding="utf-8") as handle:
             json.dump(result, handle, ensure_ascii=False, indent=2)

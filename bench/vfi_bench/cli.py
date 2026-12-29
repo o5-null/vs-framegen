@@ -51,12 +51,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--start", type=float, default=0.0, help="理论吞吐起播秒")
     p.add_argument("--lanes", type=int, default=None, help="理论 vvfg lanes 参数")
     p.add_argument("--log-split", action="store_true", help="理论：打开插件逐帧日志并解析 eval/up/rb/gpu")
+    p.add_argument("--steady-seconds", type=float, default=20.0,
+                   help="理论吞吐采样时长（秒，默认20，从首帧起算含预热；0=perf_ab 按 --frames 短跑）")
+    p.add_argument("--plugins-dir", default=None,
+                   help="理论吞吐插件目录（默认 vs-fg/bin；可指向旧发布/其它构建对比）")
+    p.add_argument("--pix", choices=["yuv8", "yuv10"], default="yuv8",
+                   help="稳态理论吞吐输入位深（yuv8/yuv10）")
+    p.add_argument("--repeat", type=int, default=1, help="理论吞吐每用例重复轮数")
     p.add_argument("--transfer-size", default="3840x2160", help="传输测试尺寸 WxH")
     p.add_argument("--transfer-frames", type=int, default=12)
     p.add_argument("--transfer-start", type=float, default=10.0)
     p.add_argument("--transfer-clip", default=None)
     # mpv 实际吞吐
-    p.add_argument("--method", choices=["wall", "lua"], default="wall", help="mpv 测量方法：墙钟差/lua 探针")
+    p.add_argument("--method", choices=["wall", "lua"], default="lua",
+                   help="mpv 测量方法：lua 100ms 采样探针（默认）/wall 墙钟差")
+    p.add_argument("--mpv-seconds", type=float, default=20.0,
+                   help="mpv lua 观察时长（秒，从播放开始含预热段，默认20）")
     p.add_argument("--packages", default="dev", help="测试包（逗号分隔：dev,resident 或路径）")
     p.add_argument("--mpv-engines", default="vvfg", help="mpv 实际吞吐引擎（逗号分隔）")
     p.add_argument("--mpv-lanes", default="vs", help="mpv 车道（逗号分隔：plain,vs,playkit）")
