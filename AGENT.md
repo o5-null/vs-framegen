@@ -314,6 +314,8 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
 - 性能/吞吐/质量/准确度/基准/分析统一框架：`python bench\vfi.py`（`inventory|throughput|quality|accuracy|analysis|benchmark|batch`，
   用法与口径见 `bench\VFI_BENCH.md`）；`test\suite` 仍是正确性门禁，不替代它。
+- **各版本性能数据统一记在 `docs\vs-framegen-perf-history.md`**（版本总览 + 每个版本的测试条件/DLL
+  SHA-256/稳态吞吐/原始结果目录 + 下次发版更新流程）；每次发版或性能提交后必须追加，不在别处另起台账。
   批量 A/B 对比用 `python bench\vfi.py batch --plan bench\plans\<计划>.json`（内置 `vfg-release-ab.json` /
   `vfg-mpv-dev-cadence.json` / `smoke-ab.json`，支持 `--var` 覆盖、`--dry-run`，子运行在 `runs/<label>/`，
   自动生成 `artifacts/compare.md`）；单跑可用 `throughput --plugins-dir <旧DLL目录> --repeat N --env KEY=VALUE`

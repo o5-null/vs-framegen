@@ -14,6 +14,9 @@
 
 > 定位边界：`test\suite` 仍是正确性门禁（pytest）；`vfi-bench` 负责性能、吞吐、质量、
 > 准确度、基准汇总和运行期分析，不替代 suite。
+>
+> **版本性能台账**：每个 vs-framegen 发布版本的标准性能数据、DLL 指纹与原始结果目录统一记在
+> [`..\docs\vs-framegen-perf-history.md`](../docs/vs-framegen-perf-history.md)；新版本回测后必须追加。
 
 ## 组件地图
 

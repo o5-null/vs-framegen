@@ -3,7 +3,8 @@
 > **统一测试框架 `vfi-bench`**：性能、吞吐（理论 + mpv 实际）、插帧质量、准确度、旧八引擎基准和
 > 性能分析现已收进 `bench\vfi.py`（`python bench\vfi.py inventory|throughput|quality|accuracy|analysis|benchmark|batch`），
 > 批量新旧对比/多环境矩阵见 `bench\plans\*.json` 与 `vfi.py batch`，
-> 说明见 [`VFI_BENCH.md`](VFI_BENCH.md)。下文是旧八引擎基准的原说明与 2026-11-19 结果快照，旧脚本仍保留可用。
+> 说明见 [`VFI_BENCH.md`](VFI_BENCH.md)；各发布版本的性能数据台账见
+> [`..\docs\vs-framegen-perf-history.md`](../docs/vs-framegen-perf-history.md)。下文是旧八引擎基准的原说明与 2026-11-19 结果快照，旧脚本仍保留可用。
 
 `vs-framegen` 仓库的一部分：插件源码在 `../vs-fg/src`，这里只放基准。
 

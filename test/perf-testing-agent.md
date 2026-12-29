@@ -220,5 +220,8 @@ python bench\vfi.py analysis --action compare --a <旧结果目录> --b <新结�
   测试期间其他 GPU 负载、未验证项与建议下一步。
 - A/B 对比直接引用 `batch` 的 `artifacts/compare.md`（或 `analysis compare` 的 `compare.md`）中的
   `Δ` / `Δ%`，并说明 A/B 各自来源目录与 DLL 哈希。
+- **版本性能数据必须写入统一台账** `docs\vs-framegen-perf-history.md`：新版本回测/发布回测完成后，
+  按该文件「版本总览」与「下次发版更新流程」追加版本行和详情节（测试条件、DLL SHA-256、稳态
+  指标、原始结果目录、已知限制）；同步 `vs-fg\docs\release-notes-<版本>.md` 的性能段。
 - 测试临时产物放 `_scratch\<任务>\`；结论与实测数字写成 `docs\<主题>-<YYYY-MM-DD>.md`；临时文件不入库。
   复用型脚本/计划必须放进 `bench\vfi_bench\` / `bench\plans\`，并同步 `bench\VFI_BENCH.md` 与本文件。
