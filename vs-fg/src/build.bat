@@ -2,7 +2,7 @@
 rem Build the vs-fg plugins with CMake + Ninja (parallel and incremental).
 rem One DLL per engine: every plugin is a single engine fixed at compile time (profiles.h),
 rem so a package never carries a model it cannot run. Needs MSVC x64, CMake, Ninja, NGX SDK,
-rem VapourSynth R74+. Override with env: NGX_SDK, VS_INCLUDE, VCVARS, VULKAN_SDK, CUDA_PATH,
+rem VapourSynth R82 headers. Override with env: NGX_SDK, VS_INCLUDE, VCVARS, VULKAN_SDK, CUDA_PATH,
 rem VS_R82_INCLUDE.
 rem
 rem Usage: build.bat [target ...]
@@ -16,7 +16,7 @@ setlocal
 set ROOT=%~dp0
 
 if "%NGX_SDK%"=="" set NGX_SDK=%ROOT%..\..\ngxsdk
-if "%VS_INCLUDE%"=="" set VS_INCLUDE=E:\code\VFI\.venv\Lib\site-packages\vapoursynth\include
+if "%VS_INCLUDE%"=="" set VS_INCLUDE=%ROOT%..\..\.venv\Lib\site-packages\vapoursynth\include
 if "%VCVARS%"=="" set VCVARS=C:\software\msvc\VC\Auxiliary\Build\vcvars64.bat
 if "%VULKAN_SDK%"=="" set VULKAN_SDK=C:\software\Vulkan-sdk
 if "%VS_R82_INCLUDE%"=="" set VS_R82_INCLUDE=C:\msys64\clang64\lib\python3.14\site-packages\vapoursynth\include

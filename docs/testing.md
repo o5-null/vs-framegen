@@ -21,13 +21,16 @@
 
 ```
 uv venv --python 3.12 .venv
-uv pip install --python .venv\Scripts\python.exe vapoursynth==74 numpy vsrepo
-.venv\Scripts\vsrepo.exe install ffms2 imwri
+uv pip install --python .venv\Scripts\python.exe vapoursynth==82 numpy pytest
 ```
 
-- vapoursynth 钉在 **74**：`测试环境\mpv-lazy\vs-plugins\akarin.dll` 是 API 3 插件，R82 起拒绝加载
-  （`uses API 3, which is no longer supported`），而 k7sfunc 的 RIFE_NV / RIFE_AJI 都依赖 akarin。
-- ffms2 / imwri 由 vsrepo 装进 `.venv\Lib\site-packages\vapoursynth\plugins\vsrepo`（VS 自动扫描该子目录）。
+- 环境统一为 **R82**（API 4.3，vapoursynth==82）：支持 `std.GPUUpload` / `std.GPUDownload` 与
+  vvfg 等插件的 GPU 驻留分支（`Resident=0/2`）；旧 R74 环境已删除。
+- `测试环境\mpv-lazy\vs-plugins\akarin.dll` 是 API 3 插件，R82 起拒绝加载
+  （`uses API 3, which is no longer supported`），依赖 akarin 的 k7sfunc RIFE_NV / RIFE_AJI 用例在
+  R82 套件中不可用；需要时另建独立环境，不要回退项目 `.venv`。
+- `.venv` 内暂无 ffms2 / imwri（uv 装的是 R82 轮子，不再走 vsrepo==74 渠道）；临时脚本可用
+  `std.BlankClip` + `std.FrameNum` + `resize.Bicubic` 合成测试帧，或按路径 `LoadPlugin`。
 - 其余插件不进 venv，按路径 LoadPlugin：akarin/vstrt（+ vsmlrt-cuda 运行时）在 `测试环境\mpv-lazy\vs-plugins`；
   aji 运行时是 `work\aji-models`（`vsaji\dist\aji` 的拷贝，用 `AJI_DIR` 指过去）。
 - 测速脚本在 `work\aji-rife-test`（不进 git）：`one.py` 一次跑一种引擎+模型，`mk_src.py` 把

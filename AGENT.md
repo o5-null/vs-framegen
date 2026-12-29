@@ -214,7 +214,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 | mpv-src（playkit 主分支） | **已舍弃**，不参与当前构建 | playkit-pre 的 mpv 改用官方 shinchiro 构建（`sources.lock.json` 的 `mpv` 组件） |
 | vk-interop 全套 | `cd vk-interop; .\build.ps1 -Target list|all|engines|mpv|vsxexport|ffmpeg|vs` | 同步进 `vk-interop\dev\mpv-playkit-resident`；先关掉正在播放的 mpv |
 | 测试套件 | `.venv\Scripts\python.exe -m pytest test\suite` | 全约 30 秒 |
-| 测试 Python 环境 | `.venv`（vapoursynth==74）、`.venv82`（R82 核，`C:\msys64\clang64\bin\python.exe` 另见记忆） | 建法与包见下「测试环境」 |
+| 测试 Python 环境 | `.venv`（vapoursynth==82，R82 核 / API 4.3） | 建法与包见下「测试环境」 |
 
 ### 两份本地播放器（避免混淆）
 
@@ -310,7 +310,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   **`test\suite` 是唯一自动化测试入口（新验证先扩现有用例，不另起套件）**；
   一次性脚本放临时目录（`work\` / `.work\` / `.scratch\`），
   历史 `test\*.py` 只读留档；默认样片 `测试数据\test.mp4`（`VFI_VIDEO` 可覆盖）。
-- 环境速记：`.venv`（vapoursynth==74）、`.venv82`（R82 核）；跑法
+- 环境速记：`.venv`（vapoursynth==82，R82 核；R74 环境已删除）；跑法
   `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
 
 ## Python 环境与包管理（uv）

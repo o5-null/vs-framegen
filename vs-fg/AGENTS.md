@@ -22,7 +22,7 @@ FlyHigh / LSFG 引擎包随附件分发）。
 ## 构建
 
 在 `vs-fg\src\` 下运行 `build.bat`（需要 MSVC x64、NGX SDK、VapourSynth 头）。默认值：
-`NGX_SDK=..\..\ngxsdk`、`VS_INCLUDE=E:\code\VFI\.venv\Lib\site-packages\vapoursynth\include`、
+`NGX_SDK=..\..\ngxsdk`、`VS_INCLUDE=..\..\.venv\Lib\site-packages\vapoursynth\include`（R82 头）、
 `VCVARS=C:\software\msvc\VC\Auxiliary\Build\vcvars64.bat`、`VULKAN_SDK=C:\software\Vulkan-sdk`、
 `CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2`；GPU 驻留分支还需要
 `VS_R82_INCLUDE=C:\msys64\clang64\lib\python3.14\site-packages\vapoursynth\include`。
@@ -63,7 +63,7 @@ build.bat
 - 测试脚本 `test\all_engines.py` 四引擎各起子进程跑一遍；`test\smoke.py` 冒烟。
 - 每个引擎都要有一个独立的 `.vpy` 测试脚本（`test\VSFG_DLSSG.vpy`、`VSFG_XESSFG.vpy`、`VSFG_VFG.vpy`、`VSFG_FSR4.vpy`、`VSFG_FLYHIGH.vpy`、`VSFG_LSFG.vpy`、`VSFG_ANR.vpy`），方便单独测试。
 - VS 环境（mpv 里也如此）的 vpy 直接通过 VapourSynth 的 `LoadPlugin` 调用本仓库插件，不经过 k7；不要走 k7 封装。命名统一用 `VSFG_<引擎>.vpy` 前缀，与 k7 的 `MEMC_*.vpy` 区分开。
-- VapourSynth R82 核 python：`C:\msys64\clang64\bin\python.exe`；R74：`.venv\Scripts\python.exe`。
+- VapourSynth R82 核 python：项目 `.venv\Scripts\python.exe`（vapoursynth==82 轮子）或 `C:\msys64\clang64\bin\python.exe`（MSYS2 Python 3.14）；R74 已停用。
 - 帧生成插件必须显式 `LoadPlugin`，禁止被 `VAPOURSYNTH_EXTRA_PLUGIN_PATH` autoload（见 `..\vk-interop\AGENTS.md`）。
 
 ## 发布
