@@ -7,7 +7,7 @@ import sys
 import traceback
 
 from . import __version__
-from . import accuracy, analysis, benchmark, inventory, quality, throughput_mpv, throughput_theory
+from . import accuracy, analysis, batch, benchmark, inventory, quality, throughput_mpv, throughput_theory
 from .result import Run
 
 
@@ -17,6 +17,21 @@ def _csv(v):
     if isinstance(v, (list, tuple)):
         return [str(x) for x in v]
     return [x.strip() for x in str(v).split(",") if x.strip()]
+
+
+def _env_item(s: str):
+    """解析 --env KEY=VALUE；KEY= 表示清除该变量。"""
+    if "=" not in s:
+        raise argparse.ArgumentTypeError("--env 需要 KEY=VALUE 格式")
+    k, v = s.split("=", 1)
+    k = k.strip()
+    if not k:
+        raise argparse.ArgumentTypeError("--env 的 KEY 不能为空")
+    return (k, None if v == "" else v)
+
+
+def _env_overrides(items):
+    return dict(items or [])
 
 
 def _add_common(p):
@@ -55,9 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="理论吞吐采样时长（秒，默认20，从首帧起算含预热；0=perf_ab 按 --frames 短跑）")
     p.add_argument("--plugins-dir", default=None,
                    help="理论吞吐插件目录（默认 vs-fg/bin；可指向旧发布/其它构建对比）")
+    p.add_argument("--env", action="append", default=[], type=_env_item, metavar="KEY=VALUE",
+                   help="子进程环境变量覆盖（可重复；如 VFG_MODE=1、VVFG_CADENCE=0；KEY= 表示清除）")
     p.add_argument("--pix", choices=["yuv8", "yuv10"], default="yuv8",
                    help="稳态理论吞吐输入位深（yuv8/yuv10）")
-    p.add_argument("--repeat", type=int, default=1, help="理论吞吐每用例重复轮数")
+    p.add_argument("--repeat", type=int, default=1, help="每用例重复轮数（短跑与稳态均生效，结果带 .rN 后缀）")
     p.add_argument("--transfer-size", default="3840x2160", help="传输测试尺寸 WxH")
     p.add_argument("--transfer-frames", type=int, default=12)
     p.add_argument("--transfer-start", type=float, default=10.0)
@@ -139,6 +156,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--b", default=None, help="compare：result.json 或结果目录 B")
     p.add_argument("wrap_cmd", nargs=argparse.REMAINDER, help="gpu-sample/nsys/threadwatch 包裹的命令（写在 -- 之后）")
 
+    # ---------------- batch
+    p = sub.add_parser("batch", help="batch：按 JSON 计划批量跑 throughput 并自动生成 A/B 对比")
+    _add_common(p)
+    p.add_argument("--plan", required=True, help="计划 JSON 路径（见 bench/plans/VFI_BENCH.md）")
+    p.add_argument("--var", action="append", default=[], type=_env_item, metavar="KEY=VALUE",
+                   help="覆盖计划 vars 中的变量（可重复，如 --var old=D:/old/vs-plugins）")
+    p.add_argument("--dry-run", action="store_true", help="只解析并打印每条子命令，不执行")
+    p.add_argument("--timeout", type=float, default=7200, help="单个子运行超时秒（默认 7200）")
+
     # ---------------- benchmark
     p = sub.add_parser("benchmark", help="benchmark：调用 bench/src 既有 8 引擎基准流程")
     _add_common(p)
@@ -182,6 +208,8 @@ def main(argv=None) -> int:
             theory_ns = argparse.Namespace(**vars(args))
             theory_ns.engines = _csv(args.engines)
             theory_ns.paths = _csv(args.paths)
+            env_over = _env_overrides(args.env)
+            theory_ns.env_overrides = env_over
             mpv_ns = argparse.Namespace(**vars(args))
             mpv_ns.engines = _csv(args.mpv_engines)
             mpv_ns.lanes = _csv(args.mpv_lanes)
@@ -189,6 +217,7 @@ def main(argv=None) -> int:
             mpv_ns.packages = _csv(args.packages)
             mpv_ns.multi_mpv = [int(x) for x in _csv(args.mpv_multi)] if args.mpv_multi else [args.multi]
             mpv_ns.extra = shlex.split(args.mpv_args or "")
+            mpv_ns.env_overrides = env_over
             if args.mode in ("theory", "both"):
                 throughput_theory.execute(theory_ns, run_obj)
             if args.mode in ("mpv", "both"):
@@ -196,6 +225,8 @@ def main(argv=None) -> int:
             if args.mode == "both":
                 run_obj.params["mode"] = "both"
             payload, outdir = run_obj.finish()
+        elif suite == "batch":
+            payload, outdir = batch.run(args, run_obj)
         elif suite == "quality":
             args.engines = _csv(args.engines)
             args.synth_engines = _csv(args.synth_engines)

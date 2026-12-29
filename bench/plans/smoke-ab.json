@@ -1,0 +1,30 @@
+{
+  "name": "smoke-ab",
+  "suite": "throughput",
+  "vars": {
+    "new": "vs-fg/bin",
+    "old": "vs-fg/bin"
+  },
+  "defaults": {
+    "args": [
+      "--mode", "theory",
+      "--backend", "vs",
+      "--engines", "vvfg",
+      "--paths", "cpu",
+      "--multi", "2",
+      "--lanes", "1",
+      "--pix", "yuv8",
+      "--frames", "8",
+      "--steady-seconds", "0",
+      "--repeat", "2",
+      "--env", "VVFG_CADENCE=0"
+    ]
+  },
+  "runs": [
+    {"label": "old-short", "args": ["--plugins-dir", "${old}"]},
+    {"label": "new-short", "args": ["--plugins-dir", "${new}"]}
+  ],
+  "compare": [
+    {"label": "short-ab", "a": "old-short", "b": "new-short"}
+  ]
+}

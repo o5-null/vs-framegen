@@ -216,16 +216,11 @@ def _numeric(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def _run_compare(args, run_obj, s):
-    if not args.a or not args.b:
-        run_obj.add_case("compare", "error", error="compare 需要 --a 和 --b（result.json 或结果目录）")
-        return
-    try:
-        ra = load_result(args.a)
-        rb = load_result(args.b)
-    except Exception as e:  # noqa: BLE001
-        run_obj.add_case("compare", "error", error=f"读取结果失败：{e}")
-        return
+def compare_results(ra: dict, rb: dict, a_label: str = "A", b_label: str = "B") -> dict:
+    """比较两份 result payload，返回 markdown、逐用例 delta 行与 matched/only 统计。
+
+    单独抽出供 `analysis --action compare` 与 `batch` 计划复用。
+    """
     ma = {}
     for c in ra.get("cases", []):
         ma.setdefault(c.get("name"), []).append(c)
@@ -235,7 +230,7 @@ def _run_compare(args, run_obj, s):
     names = [n for n in ma if n in mb]
     only_a = [n for n in ma if n not in mb]
     only_b = [n for n in mb if n not in ma]
-    md = [f"# 对比：{Path(args.a).name} (A) → {Path(args.b).name} (B)", "",
+    md = [f"# 对比：{a_label} (A) → {b_label} (B)", "",
           "| 用例 | 指标 | A | B | Δ | Δ% |", "|---|---|---|---|---|---|"]
     rows = []
     for n in names:
@@ -256,17 +251,37 @@ def _run_compare(args, run_obj, s):
                 md.append(f"| {n} | {k} | {A[k]} | {B[k]} | {delta:+} | " + (f"{pct:+.2f}%" if pct is not None else "n/a") + " |")
             if rows_n:
                 name_c = n if idx == 0 else f"{n}#{idx+1}"
-                rows.append({"name": name_c, "metrics": out_metrics})
-    run_obj.params = {"mode": "compare", "a": str(args.a), "b": str(args.b)}
-    run_obj.add_case("compare.summary", "ok",
-                     metrics={"matched_cases": len(names), "only_in_a": len(only_a), "only_in_b": len(only_b)},
-                     details={"only_in_a": only_a[:30], "only_in_b": only_b[:30]})
-    for r in rows:
-        run_obj.add_case(r["name"], "ok", metrics=r["metrics"])
+                rows.append({"name": name_c, "metrics": out_metrics, "rows": rows_n})
     if only_a or only_b:
         md.append("")
         md.append(f"仅在 A：{', '.join(only_a) or '无'}；仅在 B：{', '.join(only_b) or '无'}")
-    (run_obj.dir / "compare.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    return {
+        "markdown": "\n".join(md) + "\n",
+        "summary": {"matched_cases": len(names), "only_in_a": len(only_a), "only_in_b": len(only_b)},
+        "only_a": only_a,
+        "only_b": only_b,
+        "rows": rows,
+    }
+
+
+def _run_compare(args, run_obj, s):
+    if not args.a or not args.b:
+        run_obj.add_case("compare", "error", error="compare 需要 --a 和 --b（result.json 或结果目录）")
+        return
+    try:
+        ra = load_result(args.a)
+        rb = load_result(args.b)
+    except Exception as e:  # noqa: BLE001
+        run_obj.add_case("compare", "error", error=f"读取结果失败：{e}")
+        return
+    cmp = compare_results(ra, rb, Path(args.a).name, Path(args.b).name)
+    run_obj.params = {"mode": "compare", "a": str(args.a), "b": str(args.b)}
+    run_obj.add_case("compare.summary", "ok",
+                     metrics=cmp["summary"],
+                     details={"only_in_a": cmp["only_a"][:30], "only_in_b": cmp["only_b"][:30]})
+    for r in cmp["rows"]:
+        run_obj.add_case(r["name"], "ok", metrics=r["metrics"])
+    (run_obj.dir / "compare.md").write_text(cmp["markdown"], encoding="utf-8")
     run_obj.add_artifact("compare.md", run_obj.dir / "compare.md")
     run_obj.add_note("Δ% = (B-A)/|A|*100；对比只统计两边都存在的数值指标。")
 

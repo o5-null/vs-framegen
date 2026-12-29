@@ -1,0 +1,43 @@
+{
+  "name": "vfg-mpv-dev-cadence",
+  "suite": "throughput",
+  "vars": {
+    "mpv_seconds": "10",
+    "multi": "5"
+  },
+  "defaults": {
+    "args": [
+      "--mode", "mpv",
+      "--packages", "dev",
+      "--mpv-lanes", "vs",
+      "--mpv-engines", "vvfg",
+      "--res", "1080p",
+      "--mpv-multi", "${multi}",
+      "--method", "lua",
+      "--mpv-seconds", "${mpv_seconds}"
+    ]
+  },
+  "runs": [
+    {
+      "label": "dev-m5-default",
+      "description": "dev 模板默认参数（插件内建 scene/cadence 检测开启）",
+      "args": []
+    },
+    {
+      "label": "dev-m5-cadence0",
+      "description": "关闭插件内建 CUT/重复帧检测，定位检测开销",
+      "env": {"VVFG_CADENCE": "0"},
+      "args": []
+    },
+    {
+      "label": "dev-m5-cadence0-scene0",
+      "description": "scene 阈值置 0 再对照，确认是否还有切镜检测残余开销",
+      "env": {"VVFG_CADENCE": "0", "VVFG_SCENE": "0"},
+      "args": []
+    }
+  ],
+  "compare": [
+    {"label": "default-to-cadence0", "a": "dev-m5-default", "b": "dev-m5-cadence0"},
+    {"label": "cadence0-to-scene0", "a": "dev-m5-cadence0", "b": "dev-m5-cadence0-scene0"}
+  ]
+}

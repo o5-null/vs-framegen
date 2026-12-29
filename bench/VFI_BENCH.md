@@ -35,6 +35,7 @@
 | 性能分析 · nsys | `analysis --action nsys -- <cmd>` | `nsys profile --trace=cuda` + `nsys stats`（需安装 nsys） |
 | 性能分析 · 线程/帧时间线 | `analysis --action threadwatch -- <cmd>` | `tools/mpv_threadwatch/watch.py`（png/json/html） |
 | 结果对比 | `analysis --action compare --a <dir> --b <dir>` | 按用例名匹配指标，输出 Δ 与 Δ% |
+| 批量 A/B 对比 | `batch --plan <json>` | `bench/vfi_bench/batch.py` + `bench/plans/*.json`：批量执行 throughput 并自动生成 `compare.md` |
 
 ### 吞吐：理论性能 vs mpv 实际性能
 
@@ -46,6 +47,9 @@
     完整采样落在 `raw/*_samples.csv`。
   - 默认 `--steady-seconds 20`：vvfg 走 `workers/steady_bench.py` 定长采样跑（`--pix yuv8|yuv10`、`--repeat`、
     `--plugins-dir` 可换 DLL 对比）；`--steady-seconds 0` 走 `perf_ab.py` 固定 `--frames` 短跑（同样带 100ms 采样）。
+  - `--repeat N` 对短跑与稳态均生效，重复轮次生成 `.r1/.r2/...` 用例名（单轮无后缀）；同参数 A/B 两份结果可按同名用例直接对比。
+  - `--env KEY=VALUE` 可重复，注入子进程环境（`KEY=` 清除）；用于 `VFG_MODE=1`、`VVFG_CADENCE=0`、`VVFG_SCENE=0` 等开关，
+    覆盖值会记入结果 `params.env` 与用例 `details.env`。框架协议变量（如 `VVFG_MULTI`、`MPV_BENCH_*`）始终以框架写入为准。
   - `--path gpu`（默认）：`perf_ab.py` 测 `core.vvfg.FrameGen` 的插件端到端，含 `eval/up/rb/gpu/wall`
     拆解；指标 `ms_per_gen_mean/median`、`ms_per_pair`、`out_fps`、`src_fps`、`first_ms`、`x_src_24fps`。
   - `--path cpu`：插件 CPU 路径（上传→生成→回读）。
@@ -68,8 +72,11 @@
     滤镜（仅 resident 支持；dev 的 mpv 没有该滤镜会明确报错）。
   - `--mpv-engines` 控制 VPY 模板：vdlssg→`MEMC_DLSSG_NV.vpy`、vvfg→`MEMC_VFG_NV.vpy`、
     vxessfg→`MEMC_XESSFG_NV.vpy`、vfsr4→`MEMC_FSR4.vpy`、vanr→`MEMC_ANR.vpy`。
-  - `--res` 支持 `720p/1080p/2k/4k/original`（逗号分隔多档）；resident 不做 `d3d11vpp` 缩放，
+  - `--res` 支持 `720p/1080p/2k/4k/original`（逗号分隔多档）；dev 的 `4k` 档由 1080p 片经 `d3d11vpp=scale=2`
+    上采样（不是原生 4K 解码）；测原生 4K 请 `--clip 4k --res original`。resident 不做 `d3d11vpp` 缩放，
     改用 `测试数据` 中同分辨率原生片；分辨率档位与 `--multi` 会写进用例名。
+  - `--env KEY=VALUE` 同理论吞吐，可注入 `VVFG_CADENCE=0`、`VVFG_SCENE=0`、`VFG_MODE=1` 等；可用于隔离插件检测/模式开关
+    对 mpv 实际吞吐的影响（框架写入的 `VVFG_MULTI`/`MPV_BENCH_*` 优先）。
   - 指标：`out_fps`、`src_fps`、`ms_per_out`、`ms_per_pair`、`warm_s`、`window_s`；`--vpy-log`
     追加解析插件日志拆解。
   - 安全：mpv 一律 `--geometry=4000:3000 --no-border --focus-on=never` 离屏不抢焦点；
@@ -105,6 +112,45 @@ python bench\vfi.py analysis --action compare --a bench\out\A --b bench\out\B --
 - `nsys` 未安装时 inventory 会 warn，nsys 分析会明确报 error。
 - `compare` 按用例名匹配（同名多条加 `#idx`），数值指标输出 `<k>_delta` 与 `<k>_pct`；不匹配的
   用例在 `compare.md` 的 only A/B 列出。
+
+### 批量 A/B 对比（batch）
+
+`batch` 把一次性批量脚本收进框架：按 JSON 计划依次执行多条 `throughput` 子命令，自动把结果写成
+`runs/<label>/result.json`，并按计划里的 `compare` 配对生成 `artifacts/compare.md`（复用
+`analysis.compare_results`，Δ/Δ% 表与 `analysis compare` 同口径）。适合发布回归的“旧版 vs 新版 DLL ×
+多分辨率/位深/倍率/路径”矩阵，也支持 mpv 实际吞吐和 `--env` 开关组合。
+
+计划 JSON 字段：
+
+| 字段 | 说明 |
+|---|---|
+| `name` / `suite` | 计划名；子命令（当前用于 `throughput`） |
+| `vars` | 变量表，`${name}` 可在 args/env 中替换；内置 `root`=仓库根、`plan_dir`=计划目录；命令行 `--var name=value` 覆盖 |
+| `defaults.args` / `defaults.env` | 所有 run 共享的 throughput 参数（数组）与环境变量对象 |
+| `runs[]` | `{label, args, env?, description?}`；每个 run 一个独立子进程，输出到 `runs/<label>/` |
+| `compare[]` | `{a, b, label?}`（或 `[a, b]`）；省略时恰好 2 个 run 自动配对；a/b 为 run label |
+
+```powershell
+# 只解析/打印命令与环境变量，不执行（改计划或换旧 DLL 目录后先验证）
+python bench\vfi.py batch --plan bench\plans\vfg-release-ab.json --dry-run
+
+# 0.6.0 旧插件目录 vs vs-fg\bin 新版：理论 CPU 多行矩阵，自动生成 compare.md
+python bench\vfi.py batch --plan bench\plans\vfg-release-ab.json `
+  --var old=<旧版 vs-plugins 目录> --var new=vs-fg\bin --var repeat=1 --tag vfg-release-ab
+
+# mpv dev 包：默认 / 关闭 cadence / 关闭 cadence+scene 对比
+python bench\vfi.py batch --plan bench\plans\vfg-mpv-dev-cadence.json --var mpv_seconds=10 --tag mpv-cadence
+
+# 快速冒烟（短跑 ×2 轮）
+python bench\vfi.py batch --plan bench\plans\smoke-ab.json --tag ab-smoke
+```
+
+- 内置计划：`bench\plans\vfg-release-ab.json`（理论 CPU yuv8/yuv10 × m2/m5 + 4K m5 新旧对比）、
+  `bench\plans\vfg-mpv-dev-cadence.json`（dev mpv lua 检测开关对照）、`bench\plans\smoke-ab.json`。
+- `batch` 顶层结果 `result.json` 含 `run.<label>`（rc/耗时/用例统计）与 `compare.<label>`（matched/only 统计 + 逐指标 rows）；
+  任一行程失败会继续执行其余行程并在 `compare` 里标明缺侧，退出码为 1。
+- 子行程与 `throughput` 的 `--env`/`--repeat`/`--plugins-dir`/`--var` 组合即可覆盖 0.6.1 发布回测用到的所有命令；
+  下次只需新建或覆盖 `bench\plans\*.json`，不要再在 `_scratch` 里写一次性批量脚本。
 
 ### 旧八引擎基准（benchmark）
 
@@ -154,6 +200,10 @@ python bench\vfi.py accuracy --mode format --engines vdlssg --frames 4 --multi 2
 
 # 6) 结果对比
 python bench\vfi.py analysis --action compare --a <旧结果目录> --b <新结果目录> --tag ab
+
+# 7) 批量 A/B 计划（先 dry-run 看命令，再执行）
+python bench\vfi.py batch --plan bench\plans\vfg-release-ab.json --dry-run
+python bench\vfi.py batch --plan bench\plans\vfg-release-ab.json --var old=<旧插件目录> --tag vfg-ab
 ```
 
 ## 结果格式与对比约定
@@ -197,8 +247,10 @@ bench/
 │  ├─ quality.py          质量（synth / bench8 / dirs）
 │  ├─ accuracy.py         准确度（rawdiff / hash / determinism / format）
 │  ├─ analysis.py         分析（gpu-sample / nsys / threadwatch / compare）
+│  ├─ batch.py            批量计划执行（runs + compare.md）
 │  ├─ benchmark.py        旧八引擎基准封装与汇总
 │  └─ workers/            独立进程 worker：vs_engine_run.py（引擎出帧）、image_eval.py（指标评测）
+├─ plans/                 批量计划 JSON（vfg-release-ab / vfg-mpv-dev-cadence / smoke-ab）
 ├─ src/                   旧八引擎基准脚本（仍可直接用）
 ├─ results/               旧基准结果快照
 ├─ docs/method.md         旧基准测量口径（见 README）

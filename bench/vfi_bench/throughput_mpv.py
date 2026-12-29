@@ -249,6 +249,8 @@ def run_wall_case(run_obj, s: Settings, args, pkg_label: str, pkg: Path, profile
         run_obj.add_case(name, "error", error=str(e), **fields)
         return
     env_extra, msg = _env_and_meta(lane, engine, multi, args)
+    # 用户 --env 覆盖在前，框架必需变量（如 VVFG_MULTI）在后，避免手误把 multi 改错
+    env_extra = {**(getattr(args, "env_overrides", None) or {}), **env_extra}
     exe = mpv_exe(pkg)
     if not exe.exists():
         run_obj.add_case(name, "error", error=f"找不到 mpv：{exe}", **fields)
@@ -342,6 +344,8 @@ def run_lua_case(run_obj, s: Settings, args, pkg_label: str, pkg: Path, profile:
         return
 
     env_extra, msg = _env_and_meta(lane, engine, multi, args)
+    # 用户 --env 覆盖在前；下方 MPV_BENCH_* 协议变量为框架保留，最后写入以保一致性
+    env_extra = {**(getattr(args, "env_overrides", None) or {}), **env_extra}
     tag = f"{pkg_label}-{lane}-{engine if lane != 'plain' else 'plain'}-{res_key}-m{multi}"
     tsv = run_obj.path("lua", f"{tag}.tsv")
     samples_path = run_obj.path("raw", f"{tag}_samples.tsv")
@@ -409,6 +413,7 @@ def execute(args, run_obj):
         "warm_frames": args.warm_frames, "meas_frames": args.meas_frames, "profile": args.profile,
         "vpy_log": args.vpy_log, "playkit_log": args.playkit_log,
         "mpv_seconds": getattr(args, "mpv_seconds", 20.0),
+        "env": {k: v for k, v in (getattr(args, "env_overrides", None) or {}).items() if v is not None},
     }}
     src_fps = probe_mpv_fps(base_clip, s)
     run_obj.add_note(f"源片 {base_clip.name}，探测源帧率 {src_fps:.3f} fps；out_fps 为实际输出帧率（multi 倍于源时约等于 multi×源帧率）。")

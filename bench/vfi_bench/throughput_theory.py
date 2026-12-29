@@ -88,9 +88,10 @@ def _attach_samples(run_obj, metrics, details, stem, data, multi):
                           if csvp.is_relative_to(run_obj.dir) else str(csvp))
 
 
-def _engine_case(run_obj, s, args, engine, path, multi, log_on):
-    name = f"vs.{engine}.{path}" if multi == 2 else f"vs.{engine}.{path}.m{multi}"
-    jp = run_obj.path("raw", f"perf_ab_{engine}_{path}{'' if multi == 2 else '_m%d' % multi}.json")
+def _engine_case(run_obj, s, args, engine, path, multi, log_on, repeat_idx=0):
+    r_suf = f".r{repeat_idx}" if repeat_idx else ""
+    name = (f"vs.{engine}.{path}" if multi == 2 else f"vs.{engine}.{path}.m{multi}") + r_suf
+    jp = run_obj.path("raw", f"perf_ab_{engine}_{path}{'' if multi == 2 else '_m%d' % multi}{'_r%d' % repeat_idx if repeat_idx else ''}.json")
     cmd = [s.python_vs, str(s.root / "vk-interop" / "test" / "perf_ab.py"),
            engine, path, str(args.frames), str(s.plugins_dir),
            "--multi", str(multi), "--json", str(jp), "--log", "1" if log_on else "0"]
@@ -113,7 +114,8 @@ def _engine_case(run_obj, s, args, engine, path, multi, log_on):
     if args.tag:
         cmd += ["--tag", str(args.tag)]
     lp = run_obj.log(name)
-    res = run_proc(cmd, timeout=args.timeout, log_path=lp)
+    env_over = getattr(args, "env_overrides", None) or None
+    res = run_proc(cmd, timeout=args.timeout, log_path=lp, env=env_over)
     data = None
     if jp.exists():
         try:
@@ -135,8 +137,10 @@ def _engine_case(run_obj, s, args, engine, path, multi, log_on):
     status = "ok" if res.rc in (0,) else "warn"
     details = {"rc": res.rc, "elapsed_s": round(res.elapsed, 2), "size": data.get("size"),
                "cli": cmd[2:],
+               "env": {k: v for k, v in (env_over or {}).items() if v is not None},
                "json": str(jp.relative_to(run_obj.dir)) if jp.is_relative_to(run_obj.dir) else str(jp)}
-    _attach_samples(run_obj, metrics, details, f"{engine}_{path}" + (f"_m{multi}" if multi != 2 else ""),
+    _attach_samples(run_obj, metrics, details, f"{engine}_{path}" + (f"_m{multi}" if multi != 2 else "")
+                    + (f"_r{repeat_idx}" if repeat_idx else ""),
                     data, multi)
     run_obj.add_case(name, status=status, metrics=metrics, details=details,
                      log=lp, **{"engine": engine, "path": path, "multi": multi, "size": data.get("size")})
@@ -183,7 +187,8 @@ def _steady_case(run_obj, s, args, engine, path, multi, repeat_idx=0):
     if args.tag:
         cmd += ["--tag", str(args.tag)]
     lp = run_obj.log(name)
-    res = run_proc(cmd, timeout=args.timeout, log_path=lp)
+    env_over = getattr(args, "env_overrides", None) or None
+    res = run_proc(cmd, timeout=args.timeout, log_path=lp, env=env_over)
     data = None
     if jp.exists():
         try:
@@ -223,6 +228,7 @@ def _steady_case(run_obj, s, args, engine, path, multi, repeat_idx=0):
                "pix": data.get("pix"), "steady_seconds_target": data.get("seconds_target"),
                "segments_10s": data.get("segments_10s"),
                "cli": cmd[2:],
+               "env": {k: v for k, v in (env_over or {}).items() if v is not None},
                "json": str(jp.relative_to(run_obj.dir)) if jp.is_relative_to(run_obj.dir) else str(jp)}
     _attach_samples(run_obj, metrics, details,
                     f"steady_{engine}_{path}" + (f"_m{multi}" if multi != 2 else "")
@@ -290,26 +296,28 @@ def execute(args, run_obj):
     pd = getattr(args, "plugins_dir", None)
     if pd:
         s.plugins_dir = Path(pd).resolve()
+    env_over = getattr(args, "env_overrides", None) or {}
     run_obj.params = {
         "mode": "theory", "backend": args.backend, "engines": args.engines, "paths": args.paths,
         "frames": args.frames, "multi": args.multi, "w": args.w, "h": args.h, "lanes": args.lanes,
         "log_split": args.log_split, "transfer_size": args.transfer_size,
         "steady_seconds": steady_s, "pix": getattr(args, "pix", "yuv8"), "repeat": repeats,
         "plugins_dir": str(s.plugins_dir),
+        "env": {k: v for k, v in env_over.items() if v is not None},
     }
     if args.backend in ("vs", "all"):
         if not s.python_vs:
             run_obj.add_case("vs", "error", error="缺少带 VapourSynth 的 python（VFI_PY_VS 或 .venv）")
         else:
-            n_rep = repeats if steady_s > 0 else 1
+            n_rep = repeats
             for r_i in range(n_rep):
+                idx = (r_i + 1) if n_rep > 1 else 0
                 for engine in args.engines:
                     for path in args.paths:
                         if steady_s > 0 and engine == "vvfg":
-                            _steady_case(run_obj, s, args, engine, path, args.multi,
-                                         (r_i + 1) if n_rep > 1 else 0)
+                            _steady_case(run_obj, s, args, engine, path, args.multi, idx)
                         else:
-                            _engine_case(run_obj, s, args, engine, path, args.multi, args.log_split)
+                            _engine_case(run_obj, s, args, engine, path, args.multi, args.log_split, idx)
     if args.backend in ("transfer", "all"):
         _transfer_case(run_obj, s, args)
 

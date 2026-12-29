@@ -9,10 +9,13 @@
   `test\<script>.py` 引用它们（hsr6x-measure、vdlssg-multiframe/plugin/presets/
   throughput/45-engine、licensing、vdlssg-adapter、vdlssg-vs-rife422-flow 等）。
   要跑基准请用 `..\bench`，要跑回归请用 `suite\`。
-- **性能/瓶颈测试与 nsys 分析**：子代理执行前先读 `perf-testing-agent.md`（`perf_ab.py` 4K5x 命令、按对统计与
-  哈希比对、GPU 采样、nsys 采集/导出/判读与回报格式）；统一入口是 `..\bench\vfi.py`（见 `..\bench\VFI_BENCH.md`）。
-  性能数字必须基于热稳态：`perf_ab` 预热 2 对（首帧 `first_ms` 单列）、`perf_fmt` 跳过前 `2*multi` 帧哈希、
-  mpv 用 `throughput --method lua`（自适应稳定）或默认 `wall`（两进程帧差、默认预热 30 帧）；
+- **性能/瓶颈测试与 nsys 分析**：子代理执行前先读 `perf-testing-agent.md`（统一入口 `..\bench\vfi.py` 的
+  theory/mpv/batch/compare 用法与 100ms 采样口径、`perf_ab.py` 4K5x 命令、按对统计与哈希比对、GPU 采样、
+  nsys 采集/导出/判读与回报格式）；统一入口是 `..\bench\vfi.py`（见 `..\bench\VFI_BENCH.md`）。
+  批量新旧对比/多环境矩阵直接写 `bench\plans\*.json` 用 `vfi.py batch --plan ...`，不要另写一次性批量脚本；
+  临时命令可用 `throughput --plugins-dir/--env/--repeat`。性能数字必须基于热稳态：`perf_ab` 预热 2 对
+  （首帧 `first_ms` 单列）、`perf_fmt` 跳过前 `2*multi` 帧哈希、theory 默认 `--steady-seconds 20`（100ms 采样判稳）、
+  mpv 默认 `--method lua`（100ms 探针，自动跳过预热段；`wall` 仅兼容对照）；
   `analysis gpu-sample` 不会自动跳过启动段，需包裹已预热的命令。
 
 ## suite\ 要点

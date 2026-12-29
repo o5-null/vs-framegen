@@ -17,6 +17,7 @@ COMPONENTS = [
     ("吞吐·mpv lua 探针", "work/k7-vs-speed-test.py", "mpv_filter_bench.lua 稳定帧率探针（PLAIN/VS/playkit 三方对比）", "lua_probe"),
     ("吞吐·mpv 实际（内建）", "bench/vfi_bench/throughput_mpv.py", "统一 mpv 实际吞吐：plain/vs/playkit 三车道，多包多档位", "builtin"),
     ("吞吐·理论（内建）", "bench/vfi_bench/throughput_theory.py", "统一理论吞吐：perf_ab/transfer/engine/bench8 归纳", "builtin"),
+    ("吞吐·A/B 批量计划", "bench/vfi_bench/batch.py", "按 JSON 计划批量执行 throughput（--env/--repeat/--var）并自动生成 compare.md", "builtin"),
     # ---------------- 质量 ----------------
     ("质量·VMAF/PSNR/SSIM", "bench/src/metrics.py", "libvmaf 三项指标 + MAE + 锐度（cv2/numpy）", "bench_metrics"),
     ("质量·生成帧评估", "bench/vfi_bench/quality.py", "统一生成帧质量评估（bench8 引擎帧 / 目录对比 / 合成窗口）", "builtin"),

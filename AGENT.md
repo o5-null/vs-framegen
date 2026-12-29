@@ -312,8 +312,12 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   历史 `test\*.py` 只读留档；默认样片 `测试数据\test.mp4`（`VFI_VIDEO` 可覆盖）。
 - 环境速记：`.venv`（vapoursynth==82，R82 核；R74 环境已删除）；跑法
   `.venv\Scripts\python.exe -m pytest test\suite`（约 30 秒）。
-- 性能/吞吐/质量/准确度/基准/分析统一框架：`python bench\vfi.py`（`inventory|throughput|quality|accuracy|analysis|benchmark`，
+- 性能/吞吐/质量/准确度/基准/分析统一框架：`python bench\vfi.py`（`inventory|throughput|quality|accuracy|analysis|benchmark|batch`，
   用法与口径见 `bench\VFI_BENCH.md`）；`test\suite` 仍是正确性门禁，不替代它。
+  批量 A/B 对比用 `python bench\vfi.py batch --plan bench\plans\<计划>.json`（内置 `vfg-release-ab.json` /
+  `vfg-mpv-dev-cadence.json` / `smoke-ab.json`，支持 `--var` 覆盖、`--dry-run`，子运行在 `runs/<label>/`，
+  自动生成 `artifacts/compare.md`）；单跑可用 `throughput --plugins-dir <旧DLL目录> --repeat N --env KEY=VALUE`
+  换 DLL/注入环境变量（如 `VVFG_CADENCE=0`、`VFG_MODE=1`），不要另写一次性批量 PowerShell。
 - **性能对比：100ms 采样记录全过程（预热 + 稳态）**：理论吞吐与 mpv 实际吞吐都每 100ms 记录一次累计输出帧数，
   完整采样落 `raw/*_samples.{csv,tsv}`，再统一按「相邻 1s 窗帧率差 ≤8%」判稳态起点，同时报告
   `warmup_s/warmup_frames/steady_out_fps/steady_src_fps/overall_out_fps`；对比前核对采样时长/预热口径。
@@ -334,8 +338,8 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 ## 性能与瓶颈分析（Nsight Systems / nsys）
 
-子代理做性能/瓶颈测试前先读专用指南：**`test\perf-testing-agent.md`**（perf_ab 端到端、4K5x 标准命令、
-按对统计与哈希比对、GPU 采样、nsys `--trace=cuda` 采集/导出/判读、回报格式全部在里面）。
+子代理做性能/瓶颈测试前先读专用指南：**`test\perf-testing-agent.md`**（vfi.py 统一入口与 batch 计划、
+perf_ab 端到端、4K5x 标准命令、按对统计与哈希比对、GPU 采样、nsys `--trace=cuda` 采集/导出/判读、回报格式全部在里面）。
 
 硬约束：端到端吞吐只以 `vk-interop\test\perf_ab.py`（固定帧短跑）与 `bench\vfi_bench\workers\steady_bench.py`
 （vvfg 定长采样长跑）为准，两者都按 100ms 记录累计输出帧数；帧时间/帧率以不挂 nsys 的运行为准（nsys 有插桩开销）；

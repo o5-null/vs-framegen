@@ -1,0 +1,82 @@
+{
+  "name": "vfg-release-ab",
+  "suite": "throughput",
+  "vars": {
+    "new": "vs-fg/bin",
+    "old": "_scratch/vfg-perf-20261229/060/vs-plugins",
+    "seconds": "8",
+    "repeat": "1",
+    "clip4k": "测试数据/阿哈角色PV 4k.mkv"
+  },
+  "defaults": {
+    "args": [
+      "--mode", "theory",
+      "--backend", "vs",
+      "--engines", "vvfg",
+      "--lanes", "1",
+      "--steady-seconds", "${seconds}",
+      "--repeat", "${repeat}"
+    ]
+  },
+  "runs": [
+    {
+      "label": "old-cpu-m2-yuv8",
+      "description": "0.6.0：1080p CPU medium multi=2 yuv8",
+      "args": ["--paths", "cpu", "--multi", "2", "--pix", "yuv8", "--plugins-dir", "${old}"]
+    },
+    {
+      "label": "new-cpu-m2-yuv8",
+      "description": "0.6.1：1080p CPU medium multi=2 yuv8",
+      "args": ["--paths", "cpu", "--multi", "2", "--pix", "yuv8", "--plugins-dir", "${new}"]
+    },
+    {
+      "label": "old-cpu-m5-yuv8",
+      "description": "0.6.0：1080p CPU medium multi=5 yuv8",
+      "args": ["--paths", "cpu", "--multi", "5", "--pix", "yuv8", "--plugins-dir", "${old}"]
+    },
+    {
+      "label": "new-cpu-m5-yuv8",
+      "description": "0.6.1：1080p CPU medium multi=5 yuv8",
+      "args": ["--paths", "cpu", "--multi", "5", "--pix", "yuv8", "--plugins-dir", "${new}"]
+    },
+    {
+      "label": "old-cpu-m2-yuv10",
+      "description": "0.6.0：1080p CPU medium multi=2 yuv10",
+      "args": ["--paths", "cpu", "--multi", "2", "--pix", "yuv10", "--plugins-dir", "${old}"]
+    },
+    {
+      "label": "new-cpu-m2-yuv10",
+      "description": "0.6.1：1080p CPU medium multi=2 yuv10",
+      "args": ["--paths", "cpu", "--multi", "2", "--pix", "yuv10", "--plugins-dir", "${new}"]
+    },
+    {
+      "label": "old-cpu-m5-yuv10",
+      "description": "0.6.0：1080p CPU medium multi=5 yuv10",
+      "args": ["--paths", "cpu", "--multi", "5", "--pix", "yuv10", "--plugins-dir", "${old}"]
+    },
+    {
+      "label": "new-cpu-m5-yuv10",
+      "description": "0.6.1：1080p CPU medium multi=5 yuv10",
+      "args": ["--paths", "cpu", "--multi", "5", "--pix", "yuv10", "--plugins-dir", "${new}"]
+    },
+    {
+      "label": "old-cpu-m5-yuv8-4k",
+      "description": "0.6.0：4K 3840x1632 CPU medium multi=5 yuv8",
+      "args": ["--paths", "cpu", "--multi", "5", "--pix", "yuv8", "--w", "3840", "--h", "1632",
+               "--clip", "${clip4k}", "--plugins-dir", "${old}"]
+    },
+    {
+      "label": "new-cpu-m5-yuv8-4k",
+      "description": "0.6.1：4K 3840x1632 CPU medium multi=5 yuv8",
+      "args": ["--paths", "cpu", "--multi", "5", "--pix", "yuv8", "--w", "3840", "--h", "1632",
+               "--clip", "${clip4k}", "--plugins-dir", "${new}"]
+    }
+  ],
+  "compare": [
+    {"label": "1080p-m2-yuv8", "a": "old-cpu-m2-yuv8", "b": "new-cpu-m2-yuv8"},
+    {"label": "1080p-m5-yuv8", "a": "old-cpu-m5-yuv8", "b": "new-cpu-m5-yuv8"},
+    {"label": "1080p-m2-yuv10", "a": "old-cpu-m2-yuv10", "b": "new-cpu-m2-yuv10"},
+    {"label": "1080p-m5-yuv10", "a": "old-cpu-m5-yuv10", "b": "new-cpu-m5-yuv10"},
+    {"label": "4k-m5-yuv8", "a": "old-cpu-m5-yuv8-4k", "b": "new-cpu-m5-yuv8-4k"}
+  ]
+}
