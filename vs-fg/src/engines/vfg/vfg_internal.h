@@ -25,6 +25,20 @@ namespace vfg {
 // Retag the model DLL import slots (vfg_plugin_pin.cpp). Returns the number of rewritten slots.
 int patchIat(HMODULE module);
 
+// Prefix reuse (vfg_reuse.cpp): skip the FrameIndex-independent prefix of the network for the
+// later in-betweens of a pair. One state per effect/lane; the hooks live in the model DLL's IAT.
+struct EffectReuse;
+bool reuseOn();                                  // VFG_REUSE != 0 (default on)
+bool reuseResolve();                             // resolve real nvcuda entry points the hooks call
+void* reuseHookFor(const char* importName);      // hook to write into an import slot, or null
+EffectReuse* reuseCreate(unsigned mode, unsigned width, unsigned height);
+void reuseDestroy(EffectReuse* state);
+void reuseBeginLoad(EffectReuse* state);         // bracket NvVFX_Load: tracks the model's allocations
+void reuseEndLoad(EffectReuse* state);
+void reuseResetPair(EffectReuse* state);         // a new pair is bound: its first run must be full
+bool reuseBeginRun(EffectReuse* state, void* stream);  // bracket NvVFX_Run; false = plain run
+void reuseEndRun(EffectReuse* state, int rc);
+
 namespace detail {
 
 // Persistent band workers shared by the pack/unpack row loops. Spawning a fresh set of threads for

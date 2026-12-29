@@ -106,7 +106,8 @@ int hookLoadData(CUmodule* module, const void* image) {
 }
 }  // namespace
 
-// Rewrite the two nvcuda slots in one module's import table.
+// Rewrite the nvcuda slots of one module's import table: the sm_89 -> sm_86 unlock hooks plus the
+// prefix-reuse hooks from vfg_reuse.cpp (vfg_reuse.cpp disables itself if its symbols do not resolve).
 int patchIat(HMODULE module) {
   if (!module)
     return 0;
@@ -123,6 +124,7 @@ int patchIat(HMODULE module) {
   pinPluginImage();
   g_realGetAttr = reinterpret_cast<PfnGetAttr>(fnAttr);
   g_realLoad = reinterpret_cast<PfnModuleLoad>(fnLoad);
+  reuseResolve();
   auto* base = reinterpret_cast<unsigned char*>(module);
   auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
   if (dos->e_magic != IMAGE_DOS_SIGNATURE)
@@ -151,6 +153,8 @@ int patchIat(HMODULE module) {
         replacement = reinterpret_cast<void*>(&hookGetAttr);
       else if (strcmp(name, "cuModuleLoadData") == 0)
         replacement = reinterpret_cast<void*>(&hookLoadData);
+      else
+        replacement = reuseHookFor(name);
       if (!replacement)
         continue;
       if (*slot == replacement) {

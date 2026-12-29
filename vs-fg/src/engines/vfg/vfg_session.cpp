@@ -313,6 +313,7 @@ struct VfgSession::Impl : fg::HostSession {
     // after run i, the copy stream waits for it, copies dst[i] and records `done[i]` there.
     CUstream copyStream = nullptr;
     void* effect = nullptr;
+    EffectReuse* reuse = nullptr;  // prefix-reuse state for this effect (vfg_reuse.cpp)
     CUdeviceptr src[2] = {};    // this lane's source surfaces (device memory; see createLane)
     CUdeviceptr dst[8] = {};    // one output surface per in-between (count is at most 7)
     CUevent done[8] = {};       // one event per in-between: serve i waits for frame i, not for the whole stream
@@ -425,6 +426,12 @@ struct VfgSession::Impl : fg::HostSession {
         cuda.streamSynchronize(l.copyStream);
       if (l.effect && nvf.destroy)
         nvf.destroy(l.effect);
+      // Prefix-reuse shadow buffer: the streams are drained and the effect is gone, the lane's
+      // context is still current, so freeing it here is safe.
+      if (l.reuse) {
+        reuseDestroy(l.reuse);
+        l.reuse = nullptr;
+      }
       for (auto& ev : l.done)
         if (ev)
           cuda.eventDestroy(ev);
@@ -558,12 +565,22 @@ struct VfgSession::Impl : fg::HostSession {
     }
     lap("create");
     const unsigned w = config.width, h = config.height;
-    if (!eff.step(nvf.setStream(l.effect, "CudaStream", l.stream), "the stream", error) ||
-        !eff.step(nvf.setU32(l.effect, "InputWidth", w), "the width", error) ||
-        !eff.step(nvf.setU32(l.effect, "InputHeight", h), "the height", error) ||
-        !eff.step(nvf.setU32(l.effect, "Mode", mode), "the quality mode", error) ||
-        !eff.step(nvf.setU32(l.effect, "AutomaticShotChangeDetectionEnabled", 0), "the shot-change switch", error) ||
-        !eff.step(nvf.load(l.effect), "the model's load", error))
+    // Prefix reuse state: created before the load so the load bracket can record the model's
+    // scratch allocations (vfg_reuse.cpp).
+    l.reuse = reuseCreate(mode, w, h);
+    bool loaded = eff.step(nvf.setStream(l.effect, "CudaStream", l.stream), "the stream", error) &&
+                  eff.step(nvf.setU32(l.effect, "InputWidth", w), "the width", error) &&
+                  eff.step(nvf.setU32(l.effect, "InputHeight", h), "the height", error) &&
+                  eff.step(nvf.setU32(l.effect, "Mode", mode), "the quality mode", error) &&
+                  eff.step(nvf.setU32(l.effect, "AutomaticShotChangeDetectionEnabled", 0),
+                           "the shot-change switch", error);
+    if (loaded) {
+      reuseBeginLoad(l.reuse);
+      const int rc = nvf.load(l.effect);
+      reuseEndLoad(l.reuse);
+      loaded = eff.step(rc, "the model's load", error);
+    }
+    if (!loaded)
       return false;
     lap("model load");
     // The two source surfaces are written by GPU work only (the CPU lane uploads into them with
@@ -724,6 +741,7 @@ struct VfgSession::Impl : fg::HostSession {
     l.batchA = l.batchB = -1;
     l.queue.clear();
     l.nextIssue = 0;
+    reuseResetPair(l.reuse);
   }
 
   // Wait for everything already queued on this lane (runs, uploads and copies). Called before a new pair
@@ -740,6 +758,8 @@ struct VfgSession::Impl : fg::HostSession {
     if (ok && l.copyStream && cuda.streamSynchronize(l.copyStream) != 0)
       ok = fail(error, "the previous copies back did not finish");
     cuda.ctxPopCurrent(&prevCtx);
+    if (ok)
+      reuseResetPair(l.reuse);
     return ok;
   }
 
@@ -826,6 +846,10 @@ struct VfgSession::Impl : fg::HostSession {
         }
       }
     }
+    // FrameMultiplier/SrcImage above opened a fresh pair at the SDK: the first run computes the
+    // prefix, the remaining in-betweens of this call reuse it.
+    if (ok)
+      reuseResetPair(l.reuse);
     for (unsigned i = 0; ok && i < count; i++) {
       // 这一槽可能还被消费方（滤镜的拷贝内核）读着：让 lane 流等它读完再写，否则 run 会覆盖正在被读的
       // 输出面。没人读过（或读的事件还没记过）就没什么可等，直接提交。
@@ -844,7 +868,7 @@ struct VfgSession::Impl : fg::HostSession {
         error = "NVIDIA Video Frame Generation: FrameIndex was refused";
         break;
       }
-      if (nvf.run(l.effect, 0) != 0) {
+      if (runEffect(l) != 0) {
         ok = false;
         error = "NVIDIA Video Frame Generation: the run failed";
         break;
@@ -1022,7 +1046,7 @@ struct VfgSession::Impl : fg::HostSession {
       ok = false;
       error = "NVIDIA Video Frame Generation: FrameIndex was refused";
     }
-    if (ok && nvf.run(l.effect, 0) != 0) {
+    if (ok && runEffect(l) != 0) {
       ok = false;
       error = "NVIDIA Video Frame Generation: the run failed";
     }
@@ -1067,6 +1091,10 @@ struct VfgSession::Impl : fg::HostSession {
       ok = fail(error, "ShotChange was refused");
     l.batchA = a;
     l.batchB = b;
+    // A new pair is open at the SDK: its first run computes the prefix (and refreshes the overlap
+    // snapshot), later in-betweens of the pair reuse it.
+    if (ok)
+      reuseResetPair(l.reuse);
     cuda.ctxPopCurrent(&prevCtx);
     return ok;
   }
@@ -1211,7 +1239,7 @@ struct VfgSession::Impl : fg::HostSession {
       ok = fail(error, "DstImage0 was refused");
     if (ok && nvf.setU32(l.effect, "FrameIndex", index) != 0)
       ok = fail(error, "FrameIndex was refused");
-    if (ok && nvf.run(l.effect, 0) != 0)
+    if (ok && runEffect(l) != 0)
       ok = fail(error, "the run failed");
     const double t2 = timing ? nowMs() : 0.0;
     if (ok)
@@ -1279,7 +1307,7 @@ struct VfgSession::Impl : fg::HostSession {
       ok = fail(error, "DstImage0 was refused");
     if (ok && nvf.setU32(l.effect, "FrameIndex", mfIndex) != 0)
       ok = fail(error, "FrameIndex was refused");
-    if (ok && nvf.run(l.effect, 0) != 0)
+    if (ok && runEffect(l) != 0)
       ok = fail(error, "the run failed");
     if (ok && cuda.eventRecord(l.runDone[slot], l.stream) != 0)
       ok = fail(error, "recording a run event failed");
@@ -1344,11 +1372,22 @@ struct VfgSession::Impl : fg::HostSession {
       if (lp->copyStream)
         cuda.streamSynchronize(lp->copyStream);
       cuda.ctxPopCurrent(&prevCtx);
+      reuseResetPair(lp->reuse);
     }
     for (int i = 0; i < fg::kHostSlots; i++)
       hostSlotPending[i] = false;
     hostCount = 0;
     cpuHostTouched = false;
+  }
+
+  // Run the effect for one in-between, bracketed for prefix reuse (vfg_reuse.cpp): while the
+  // bracket is open the model's cuLaunchKernel / upload calls on this thread see the lane's state.
+  int runEffect(Lane& l) {
+    const bool tracked = reuseBeginRun(l.reuse, l.stream);
+    const int rc = nvf.run(l.effect, 0);
+    if (tracked)
+      reuseEndRun(l.reuse, rc);
+    return rc;
   }
 
   bool fail(std::string& error, const std::string& what) {
