@@ -23,6 +23,7 @@ vsaji 已切到 aji v0.35.1（commit `db68893`，API 9）。该版本把原生 C
 | Upscale（R82 python，auto，640x360→1280x720，4 帧） | 通过，1.2 ms/输出帧（首帧 175.8 ms） |
 | R82 `check-load.py` | 函数齐全，`gpu=1`，PASS |
 | 纯 CUDA 包（`-NoTensorRT`，临时目录已删） | RIFE 8 帧成功（`missing=aji_trt.dll; aji_trtrtx.dll`），Upscale auto 成功 |
+| CPU 上传/下载加速（2026-12-30） | 逐帧哈希与旧 DLL 全等；1080p RIFE 5.89→5.35 ms/输出帧，1080p→4K Upscale 8.63→7.96 ms/帧，详见 `docs/vsaji-cpu-accel-2026-12-30.md` |
 
 注：项目统一使用 R82/API 4.3（不再使用 R74/API 4.2）；构建默认头已改为 `C:\msys64\clang64\include\vapoursynth`，不再需要 `-VsInclude`。
 

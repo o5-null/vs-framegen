@@ -48,14 +48,16 @@ rife\                rife_v4.*.onnx
 - 运行时包校验要求 `trt\` 内有 cudart，只放在 `aji.dll` 旁边会拒绝启动。
 - 扁平布局是为了 k7：`Version()` 同时报插件目录与它探测到的 `aji` 目录（同级 `aji.dll` 或
   下级 `aji\`），k7 优先按这个自报路径找 conf/模型，再退回 `vs-plugins\aji`。
-- 插件在 `Version()["backends"]`/`["missing"]` 里报告**后端 DLL 的组成**（只查文件，不加载），
-  但不再自己选后端：`backend=""`（auto）按 `trt+native=1` → `TensorRT-RTX` → `trt+native=0`
-  的梯队决定，必要时写临时 conf；DirectML/Vulkan 永远不会入选——DirectML 要 `ID3D11Device` +
+- 插件在 `Version()["backends"]`/`["missing"]` 里报告**后端 DLL 的组成**（只查文件，不加载）；
+  `backend=""`（auto）按 `CUDA+native=1` → `TensorRT-RTX` → `CUDA+native=0` 的梯队决定，
+  必要时写临时 conf；DirectML/Vulkan 永远不会入选——DirectML 要 `ID3D11Device` +
   共享 D3D11 纹理（`aji_dml.cpp:2028`），Vulkan 要 `aji_create_vk` 的 `aji_vk_image` 帧
   （`aji_vk_frames.cpp:24`），本插件只有主机帧 + CUDA context。
+- k7 侧默认传 `backend="cuda"`（规范名 CUDA 原生内核，`native=on`），生成的 conf 也写
+  `backend=CUDA` + `native=on`；可覆盖为 `auto`/`conf`/`native`/`TensorRT`/`TensorRT-RTX`。
 - TensorRT-RTX 后端默认随包（`aji_trtrtx.dll` + `trtrtx\` 运行库，约 230 MB）：conf 写
   `TensorRT-RTX` 或用 `backend="TensorRT-RTX"` 时才走这条链，加载失败 dispatcher 会回落 `aji_trt`。
-  `backend=` 可强制后端、强制 CUDA 原生（`native`）或限定 `conf`。
+  `backend=` 可强制后端、强制 CUDA 原生（`native`/`cuda`）或限定 `conf`。
 
 ## 3. 插件接口
 
@@ -71,7 +73,7 @@ core.vsaji.Rife(clip, conf, rife_model_dir, factor=2, device=0,
 | `scene_prop` | 1 = 读 `_SceneChangeNext` 传 scene 0/1；0 = 交 libaji 内建检测（-1） |
 | `lib` | `aji.dll` 路径；空则用插件同目录的 `aji.dll`（不再做目录搜索，那是 libaji 的事） |
 | `fps` | 只喂 conf 的 `chain_1_max_fps` 判定（必须大于源 fps） |
-| `backend` | `""`/`auto` = 梯队 `trt+native=1` → `TensorRT-RTX` → `trt+native=0`；`conf` = 严格按 conf；`native`/`cuda` = `TensorRT` + 强制原生；也可写后端名。需要换后端时写临时 conf |
+| `backend` | `""`/`auto` = 梯队 `CUDA+native=1` → `TensorRT-RTX` → `CUDA+native=0`；`conf` = 严格按 conf；`native`/`cuda` = `CUDA` + 强制原生；也可写后端名。k7 默认传 `cuda`；需要换后端时写临时 conf |
 
 - 帧：`phase == 0` 或尾部直接 `copyFrame(a)`；`AJI_SCENE` 时同样输出 `a`。
 - 格式：4:2:0 的 8bit（NV12）或 10bit（P010）；10bit 在收发时做 LSB↔MSB 位移。
@@ -118,8 +120,9 @@ Performance 10.8 ms/帧；1080p Balanced 57.2 ms/帧），整帧模型仍需能�
 
 ```ini
 [global]
-config_version=2
-backend=TensorRT
+config_version=3
+backend=CUDA
+native=on
 logging=no
 
 [slot_1]
@@ -139,14 +142,14 @@ chain_1_rife_model=<code>
 ## 5. k7 侧
 
 - `src/k7sfunc/mod_aji.py`（原 `mod_memc.py` 的 AJI 段）`RIFE_AJI(input, model, ensemble, fps_in, fps_num,
-  fps_den, sc_mode, gpu, backend="auto")`：`_aji_runtime_dir()` 依次看 `AJI_DIR` →
+  fps_den, sc_mode, gpu, backend="cuda")`：`_aji_runtime_dir()` 依次看 `AJI_DIR` →
   `Version()["aji"]` → 插件同级/上级 `aji\` → `<包根>\vs-plugins\aji` → 生成/复用 conf →
   调 `core.vsaji.Rife` → `AssumeFPS(fps_in * factor)`；非整数倍率直接报错。
-- `UPSCALE_AJI(input, model="hd_perf", gpu, backend)`：短名（`hd_perf`/`hd_bal`/
+- `UPSCALE_AJI(input, model="hd_perf", gpu, backend="cuda")`：短名（`hd_perf`/`hd_bal`/
   `hd_perf_sharp`/`hd_bal_sharp`/`sd`）或完整 ONNX 名 → 写 `conf\upscale_<name>.conf` →
   `core.vsaji.Upscale`；模型在 `aji\models\`。
 - `TEMPORAL_FIX_AJI(input, model="s1", scene_threshold=0.150, before_upscale=False, gpu,
-  backend)`：短名 `s1`/`s2`/`s3` → `conf\tfix_<name>.conf` → `core.vsaji.TemporalFix`。
+  backend="cuda")`：短名 `s1`/`s2`/`s3` → `conf\tfix_<name>.conf` → `core.vsaji.TemporalFix`。
   1 帧进 1 帧出、尺寸/帧率不变，因此随便叠：`TEMPORAL_FIX_AJI(RIFE_NV(...))`、
   `TEMPORAL_FIX_AJI(UPSCALE_AJI(...))` 都成立。
 - `PLAYKIT_MEMC(..., temporal_fix="off")`：插帧完成后按 `s1/s2/s3` 自动叠时序修复；
