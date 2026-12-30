@@ -76,11 +76,62 @@ copy /Y E:\code\dlssg-vfi\work\animejanai-inference\build-win\aji_cuda.dll ^
   ≈ 2.6 ms，sync 为 GPU 引擎等待）。
 - 性能：见上表与 A/B 结果；ncu 全量 kernel CSV 与解析脚本在 `%TEMP%\opencode\`。
 
+## 第二轮：k_gconv_rows 与 row-phase 扩展到 F=8
+
+- `src/native/gconv.cuh`：`k_gconv_rows`（WR=2 变体）同样改为 `weight_tap` 预计算基址 +
+  9-tap 全展开 + `g_ldg_w`（evict_last）。1080p 下 Ampere 的 variant 10 从 8.41–8.52 降到
+  8.16–8.43 ms/pair，variant 4 从 9.80 降到 8.63（variant 5 输出与 variant 1 一致）。
+- `src/native/gconv_workspace.h` / `gconv.cu`：`RowPhasePlan` 增加 `kch` / `warps`；
+  `gplan_row_phases` 放宽到 `variant % kGShapes ∈ {1,2}`（4/2 warp）、`coutp` 32 与 64
+  （`coutp==32` 时允许 `kch` 32 或 64），`launch_phases` / `glaunch_row_phases` 按
+  `<N, KCH, COUTP, WARPS>` 分派。1080p RIFE 4.14 现在有 4 组 row-phase 融合（此前 0 组），
+  输出哈希与基线逐位一致 `F043FFD9585A29B59D9525610CFD0DF77DDE8C7756432AB7ABDFF43729F2554D`；
+  1080p 随机输入队列耗时 8.41–8.52 → 8.13–8.17 ms/pair。
+- 补丁 `vsaji/patches/animejanai-rife-opt.patch` 已重新生成（含 `gconv_workspace.h`，25.7 KB），
+  新版 `aji_cuda.dll`（14,638,592 B）已部署到 `vsaji/dist/aji/`，旧版备份
+  `aji_cuda.dll.bak-20261230`。
+
+### 多分辨率耗时（RTX 3080，锁 1695 MHz，壁纸挂起）
+
+随机输入（ms/pair，sync / queue）：
+
+| 分辨率 | sync | queue |
+| --- | --- | --- |
+| 640x384 | 1.42 | 1.59 |
+| 1280x704 | 3.23 | 4.00 |
+| 1920x1088 | 8.14 | 8.21 |
+| 2560x1408 | 13.76 | 14.13 |
+| 3840x2176 | 30.71 | 30.81 |
+
+真实视频帧（`测试数据\阿哈角色PV {720p,2k,4k}.mkv` 30s 处两帧，padding 到 64 倍数；queue，
+3 次）：720p 1280x576 3.15–3.33（基线 3.21–3.63）；2k 2560x1088 9.78–10.28（偶发 12.7 尖峰）；
+4k 3840x1664 22.65–25.23（基线 22.47–25.97）。同尺寸随机输入 3.39–3.41 / 10.0–10.1 / 21.7–22.1，
+**真实数据与随机输入耗时基本一致**，没有明显更快。
+
+### 真实 1080p 数据验证（`测试数据\1080p\0001..0040.png`）
+
+- 引擎 harness（4 组连续帧，queue 20×10）：基线 7.92–8.96，优化版 8.09–8.93 ms/pair（噪声内，
+  与之前干净环境 8.41→8.13 的趋势一致）；`AJI_NATIVE_PROFILE=1` 合计 7.3–7.5 ms，gather 合计
+  1.1–2.1 ms（s1 0.36–0.72 / s2 0.50–1.17 / s4 0.24–0.50 / s8 0.04），row phases 0.56–1.06。
+- ncu 真实帧：`k_gather<8,1,1,2,0,0>` 485 µs，DRAM 91.5%（随机输入 573 µs / 93.9%）；
+  `k_gconv<64,64>` 139.6 µs，tensor 58.8%，L2 70.2%，long scoreboard 51.7%。
+  真实光流只让 gather 快约 15%，仍为显存带宽受限。
+- 端到端 vsaji（`bench_vsaji_real.py`，30 张真实帧 YUV420P8，k7sfunc.RIFE_AJI 4.14）：
+  7.11 ms/输出帧（14.22 ms/pair）；合成慢变亮度输入此前为 6.53 ms/输出帧。
+
 ## 后续方向（未做）
 
-- gconv：把权重按 tap 用 `cp.async` 搬进 shared memory 再由各 warp 读，去掉权重 LDG 延迟
-  （预期 tensor 利用率 54%→65–70%，但 smem 占用上升会降 occupancy，需实测）。
-- gather：s1/s2 的显存带宽受限，可做行块 shared memory 缓存输入特征、减少重复读。
-- k_final：合并 `i00/i01` 为 half2 加载，减少指令数。
+- 编码器：3→32 NCHW s2 专用 kernel（每帧 0.13–0.34 ms）与 32→16 phase2 融合
+  （每帧 0.19 ms），合计约 0.3–0.5 ms/pair。
+- gconv：把权重按 tap 用 `cp.async` 搬进 shared memory 再由各 warp 读（4 个 warp 现在各自
+  从全局读同一份 B），或 warp specialization / K-major 权重布局（预期 tensor 利用率
+  59%→65–70%，但 smem 占用上升会降 occupancy，需实测）。
+- gather：s1/s2 仍 91.5% DRAM，可做行块 shared memory 缓存输入特征、减少重复读；
+  RGB 的标量 `__ldg` 合并为 half2/half4；s1 提高每线程像素数。
+- 低层 block（s=8/4）网格欠填充（640p 时 waves 0.3–2）、ksplit 更激进；Ampere 上 WR=2 变体
+  实测无明确收益。
+- pre/post 与首/末卷积融合、`k_final` half2、残差卷积合并（小头）。
+- 4K 生产耗时（~30.7 ms）比 ncu kernel 合计（~24 ms）多 5–6 ms，疑似 copy engine D2D /
+  主机开销，尚未定位。
 - 若要真正到 5 ms，需要重构卷积分块/权重布局（例如 NCHW 权重转 K-major 以支持 LDG.128
   连续读取），单靠现有调参空间不够。
