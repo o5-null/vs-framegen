@@ -30,3 +30,4 @@ vsaji 已切到 aji v0.35.1（commit `db68893`，API 9）。该版本把原生 C
 
 - 整帧模型（ESRGAN/FDAT/HAT/DAT）没有原生内核，在纯 CUDA 包（`-NoTensorRT`）下无法使用；需要这类模型时用默认 TensorRT 运行时包。SPAN / SPANF3 / Compact 这类降级 conv 网才有原生内核。
 - `vsaji/bin/` 已加入 `.gitignore`（构建产物）。
+- 本机常用编译/测试路径已写入 `vsaji/AGENTS.md`：4.2 头 `E:\code\VFI\.venv\Lib\site-packages\vapoursynth\include`，4.3 头 `C:\msys64\clang64\include\vapoursynth`，R82 验证解释器 `C:\msys64\clang64\bin\python.exe`，R74 测试解释器 `E:\code\VFI\.venv\Scripts\python.exe`。
