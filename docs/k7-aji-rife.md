@@ -216,21 +216,37 @@ graph 拆成多个可并行的实例（或 native 内核内部去掉全局序列
   100%；`utilization.memory` 52%；功耗平均 **265W**（最高 291W）；SM 频率 1880MHz。
   即 RIFE 期间 GPU 确实一直有 kernel 在跑、而非「跑一下歇一下」。注意 `utilization.gpu`
   只表示「至少一个 kernel 在跑」的时间占比，**不直接等于 SM 占用率**。
-- **Nsight Systems 抓不到 RIFE kernel（且与版本/权限无关）**：nsys 2025.6.3 内置 CUPTI 13.2，
-  驱动 13.4，诊断消息明确写了 `Installed CUDA driver version (13.4) is not supported … trace will be
-  collected using libraries for driver version 13.2`。升级到 **nsys 2026.6.1**、以及**以管理员身份**
-  （`NsightSystemsAdmin` 计划任务）重跑，结果完全一样。两种 `--cuda-graph-trace` 模式下
-  `CUPTI_ACTIVITY_KIND_KERNEL` 都只有 `k_fill_plane` / `k_rife_consts`，runtime API 里既没有
-  `cudaGraphLaunch` 也没有 `cuLaunchKernel`（20 对推理一个 launch 事件都不见），只有 23 次
-  `cuStreamSynchronize`（3 warmup + 20 对，时间跨度约 130ms ≈ 6.5ms/对，与墙钟吻合）。
-  → nsys 只能证明「host 在同步里等 GPU 完成」，给不了 kernel/SM 级结论。
-- **Nsight Compute 2026.4.1（已装）以管理员身份可跑，但仍抓不到 RIFE kernel**：
-  非提权时报 `ERR_NVGPUCTRPERM`；用 `NsightSystemsAdmin` 计划任务提权（该任务免 UAC）后
-  `--graph-profiling node` 和 `graph` 两种模式、`--kernel-name regex:.*` 全量抓 20 个 kernel，
-  都只有 `k_rife_consts` / `k_fill_plane`，没有 `gconv`/`warp`/`_rife_` 之类的推理 kernel。
-  → 和 nsys 同一个根因：libaji 通过 `cuGetProcAddress` 动态取函数指针绕过了 CUPTI 的 API 钩子
-  （nsys 抓到的 1281 次 `cuGetProcAddress_v2` 是旁证），**不是权限、也不是工具版本问题**。
-  SM 真实占用率因此仍拿不到（只能靠 nvidia-smi 的 `utilization.gpu` 间接看方向）。
+- **更正（2026-12-30 晚）：之前「nsys/ncu 抓不到 RIFE kernel」是测试脚本布局错误造成的误判。**
+  旧脚本 `aji_nsys_run.py` 把 NV12 chroma 平面写成 `stride = w/2`、分配 `(w/2)*(h/2)`，调用在
+  `rife staging copy failed`（返回 -4）处就失败，RIFE kernel 根本没执行，所以 nsys/ncu 只看到
+  `k_fill_plane` / `k_rife_consts`；「libaji 用 `cuGetProcAddress` 绕过 CUPTI」的推断不成立。
+  修正 chroma 布局（`stride = w`，分配 `w*(h/2)`）后，nsys 2026.6.1 / ncu 2026.4.1（管理员）都能
+  完整抓到每对 88 个 kernel（`--cuda-graph-trace=node` / `--graph-profiling node`）。
+- **ncu 实测（`aji_ncu_run.py`：3 次预热后 `cudaProfilerStart` 跑 1 对；ncu 默认锁频 1.69GHz）**：
+  88 个 kernel 合计 **7.374 ms**（与 §8 引擎侧 7.38ms、boost 6.85ms 一致）。按族：
+  `k_gconv` 79 次 **5.783 ms（78.4%）**、`k_gather` 4 次 **1.173 ms（15.9%）**、`k_final` 0.204 ms、
+  `k_pre_fused` 2 次 0.135 ms、`k_post_fused` 0.072 ms、`k_fill_f16` 0.008 ms；`k_gconv_reduce`
+  含在 gconv 时间内（每层约 0.010 ms）。按阶段：encoder 2×0.633=1.266ms，block0(s8) 0.510ms，
+  block1(s4) 0.828ms，block2(s2) 1.772ms，block3(s1) 2.568ms，final+pre+post 0.419ms。
+- **算力/带宽/占用（ncu）**：大卷积 `Compute (SM) Throughput` 45–51%（代表 96→96 conv：
+  Tensor 管线 45%，Memory 298GB/s / 40% 峰值带宽，L1 命中 81%，L2 命中 73%，issue slots 26%，
+  每 scheduler 活跃 warp 7.35、可用 0.48，**72% 周期无可发射 warp**；warp 每指令 26.3 cycle 中
+  **14.3 cycle（54.5%）在等 L1TEX 全局 load 的长记分板**——内存延迟受限，不是算力或带宽受限）；
+  encoder conv 58–61% SM；低分辨率 block0/1 只有 19–39% SM、occupancy 17–25%、grid 216–272 块
+  = 0.5–0.7 wave（欠填充）；`k_gather` s2：**Max Bandwidth 93.7%（692.7GB/s）、L2 命中 22.5%**，
+  DRAM 带宽跑满（双线性/步长采样导致分散读）；`k_final` SM 83%、occupancy 95%（高效）。
+  总有效算力：210.9 GFLOP / 7.374ms = **28.6 TFLOPS**（boost 6.85ms → 30.8），约为 3080
+  fp16 tensor 峰值（235 TFLOPS @1.69GHz）的 12%。
+- **8ms 不是理论最高性能**：RIFE 4.14 1080p 约 **210.9 GFLOP**（5.3M 参数、每 block 8 个 residual
+  conv）；理论算力下限 ~0.9ms、gather 带宽下限 ~1.1ms、理论总下限 ~2.2ms。瓶颈在 kernel 内部
+  （gconv 单缓冲 smem、每 tap `__ldg` 读权重导致长记分板延迟；低层小网格欠填充；gather 带宽），
+  不在「不能拆分利用 GPU」：kernel 网格已铺满 68 SM、GPU busy 96–99%、两路并发吞吐 1.00×，
+  RIFE 4 个 block×8 个 residual conv 是顺序链。它已比同机 TRT 11.4（16.6ms）、TRT-RTX（11.7ms）、
+  vs-mlrt（21.3ms）快 2.4–3×；同内核在 5090 上 2.6–2.9ms，与算力比一致。实际优化（双缓冲/权重
+  预取/提升低层并行/gather 合并）乐观估计 1.5–2×（4–5ms）。
+- 注：`AJI_NATIVE_PROFILE=1` 的逐层时间在 eager 模式下受 CPU launch 间隙污染（同层两次运行可差
+  5–10 倍，total 13–17ms），不可用于逐层归因；逐层数据以 ncu 为准。另外本机存在后台 GPU 占用，
+  墙钟 10–17ms/pair 波动大，固定 benchmark 需看 ncu 或核对 nvidia-smi 时钟/功耗。
 
 ## 7. mpv 侧：一个脚本、一条滤镜
 
