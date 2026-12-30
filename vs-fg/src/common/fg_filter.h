@@ -16,6 +16,7 @@
 #pragma once
 
 #include "common/fg_props.h"
+#include "common/fg_scene.h"
 #include "common/fg_types.h"
 #include "common/profiles.h"
 #include "common/fg_log.h"
@@ -83,8 +84,9 @@ struct FilterData {
   // 一拍二 / 一拍三（非驻留路径）：blockMax 低于它就判为同一组；>0 时启用组调度，
   // 同时 duplicateThreshold 不再用于整组复制。边界结果按对缓存，顺序取帧时每帧只新测一条。
   double cadenceThreshold = 0.0;
-  std::mutex cadenceLock;
-  std::map<int, bool> cadenceRepeat;
+  // 源对测量缓存：同一对会被 multi-1 个输出 slot 反复判定，cadence 窗口也会重测相邻对；
+  // 按「首帧号 + 色彩格式」保留最近几对，同一对只跑一次 measureScene。
+  fg::SceneMeasureCache sceneCache;
   bool log = false;
   int numFrames = 0;
   // Output frames per source frame: 2 = one interpolated frame per pair, up to 6 = five. Every

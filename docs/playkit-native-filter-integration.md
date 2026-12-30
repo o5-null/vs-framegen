@@ -406,11 +406,12 @@ execute(work):
 | 1080p NV12，multi=2（mpv） | — | `--untimed` 600 帧约 3.5 s（≈171 fps 输出） |
 | 纹理↔线性拷贝 | 0.03–0.08 ms/张 | 1080p，R10G10B10A2 |
 
-**切镜与去重（GPU 度量，2026-12-02）**：桥用 compute shader 复刻 VS 的 `fg_scene.cpp` 口径——
+**切镜与去重（GPU 度量，2026-12-02；2026-12-30 同步 corr/mae 回退）**：桥用 compute shader 复刻 VS 的 `fg_scene.cpp` 口径——
 4 px 采样、9 方向 HOG、`minMag=0.02`、覆盖率 5%、`hog = 0.5*Σ|histA/ΣA − histB/ΣB|`，
+另在 HOG 覆盖率门限前计算亮度 `mae/corr` 与纯白闪光标记，统一调用 `fg_scene.h::sceneCutFromMeasure()`；
 重复判定是 8×8 采样块（32×32 px）内的最大绝对差。阈值与 VS 默认一致：切镜 0.12、重复 0.005，
-由 ABI 5 的 `cut=` / `dup=` 选项传入（0 关闭），`VDLSSG_CUT` / `VDLSSG_DUP` 仍可覆盖，
-`VDLSSG_MEASURE=0` 关闭度量。整帧不上 CPU，只回读 96 字节的直方图/计数缓冲。
+由 ABI 5 的 `cut=` / `dup=` 选项传入（0 关闭，`scene_threshold>=1` 也关闭切镜），`VDLSSG_CUT` / `VDLSSG_DUP` 仍可覆盖，
+`VDLSSG_MEASURE=0` 关闭度量。整帧不上 CPU，回读 96 字节 HOG/计数缓冲与每个 16×16 线程组 6 个 float 的亮度统计。
 
 - 切镜：`frames_written = count`、`scene_cut = 1`，滤镜按既有逻辑只发源帧（`pk_ring.c:155-165`、`pk_out.c:50`）。
 - 重复：桥直接把 prev 拷进各输出（`CopyResource`），不调引擎；`frames_written` 仍等于 `count`。
@@ -420,8 +421,9 @@ execute(work):
 - DLSS-G 走同一套阈值：`ngx_session.cpp` 先算 16×16 tile 的 |luma 差|，切镜用 256 tile 的均值，
   去重用 256 tile 的**最大值**（运动画面的均值会落在 0.005 附近，用均值会误冻结）。
   同片段实测 `thr pair=59 mean=0.1862 max=0.5223` → 只 hold 第 59 对；静态片段每对 `dup=1`。
-- 口径边界：与 VS 一样，低梯度覆盖率（纯色、渐隐）的画面不算切镜；重复判定会把完全静止的
-  镜头每个间隔都记为重复并拷 prev，画面等价。
+- 口径边界：与 VS 一样，低梯度覆盖率（纯色、渐隐）的画面 HOG 不单独判切；但当亮度布局明显
+  失相关（`mae` 高且 `corr` 低）时由亮度回退判切，近纯白均匀帧则被 `whiteFlash` 排除。
+  重复判定会把完全静止的镜头每个间隔都记为重复并拷 prev，画面等价。
 
 caps 与开关：
 

@@ -17,6 +17,8 @@ namespace vsgpu {
 
 struct DetectOutcome {
   bool cut = false;
+  bool cutByFallback = false;
+  float mae = 0.0f;
   float blockMax = 0.0f;
 };
 

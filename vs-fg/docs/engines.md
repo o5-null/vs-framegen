@@ -32,7 +32,7 @@ VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 con
 |---|---|---|
 | `multi` | 2 | 每对相邻帧插 `multi-1` 张，上限见上表 |
 | `mv` | 无 | 可选光流剪辑（RGB(S)，2 或 3 平面，全尺寸或半尺寸），像素单位、第 k 帧指向 k−1 |
-| `scene_threshold` | 0.12 | 只在源没有 `_SceneChange*` 属性时用：两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离超阈值判切镜、整对 hold。判据不含亮度，闪光/曝光跳变不误判；有效梯度覆盖 <5% 的帧（黑场/渐隐）直接判非切镜 |
+| `scene_threshold` | 0.12 | 只在源没有 `_SceneChange*` 属性时用：主判据仍是两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离；另在同一采样网格上算 Pearson 相关 `corr` 与平均亮度差 `mae`，当 `hog < threshold` 且非纯白闪光、`mae >= 0.10*(threshold/0.12)` 且 `corr <= 0.75*(0.12/threshold)` 时也判切镜（补回黑场/平涂特写/同方向结构切镜）。纯白均匀帧（std<1e-3 且 mean>0.9）不触发回退，避免闪光误判；`threshold<=0` 或 `>=1` 关闭检测（1.0 是测试里的关闭约定） |
 | `duplicate_threshold` | 0.005 | 重复帧判定：32px 块内亮度最大差低于它即复制前一帧、跳过引擎（`_DLSSGFallback=4`）。luma 归一化 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
 | `proxy_dir` | `<DLL 目录>\<引擎包目录>` | 引擎包目录 |
 | `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`，缺省 `sm86`），XeSS 专有（`xemfg`，缺省为 sm86 代理），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×；两条通道均支持 CPU 帧与 GPU 驻留 `Resident=2`），`xemfg` = MFGUnlocker.dll XeSS-FG provider（同类 Vulkan/D3D12 两通道、2–6×），见 `docs\vdlssg-mfg-provider.md` |

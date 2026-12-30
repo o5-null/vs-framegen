@@ -65,12 +65,21 @@ struct SceneAcc {
   double hist[2][kBins] = {};
   int covered[2] = {};
   double blockMax = 0.0;
+  double sumA = 0.0, sumB = 0.0;
+  double sumA2 = 0.0, sumB2 = 0.0;
+  double sumAB = 0.0, sumAbsDiff = 0.0;
   void mergeInto(SceneAcc& out) const {
     for (int side = 0; side < 2; ++side) {
       for (int i = 0; i < kBins; ++i) out.hist[side][i] += hist[side][i];
       out.covered[side] += covered[side];
     }
     if (blockMax > out.blockMax) out.blockMax = blockMax;
+    out.sumA += sumA;
+    out.sumB += sumB;
+    out.sumA2 += sumA2;
+    out.sumB2 += sumB2;
+    out.sumAB += sumAB;
+    out.sumAbsDiff += sumAbsDiff;
   }
 };
 
@@ -190,9 +199,10 @@ SceneMeasure measureScene(const VSAPI* vsapi, const VSFrame* a, const VSFrame* b
     });
   }
 
-  // One pass over the bands decides both numbers. The duplicate test comes first because it is a
+  // One pass over the bands decides all numbers. The duplicate test comes first because it is a
   // plain max over blocks: a band therefore evaluates the blocks that straddle its edges as well,
-  // which recomputes a few rows without changing the answer.
+  // which recomputes a few rows without changing the answer. The luma sums are accumulated in a
+  // separate exact-row loop so overlapping block edges never double-count them.
   const double tanBin[5] = {0.0,
                             std::tan(kPi / 9.0),
                             std::tan(2.0 * kPi / 9.0),
@@ -221,6 +231,21 @@ SceneMeasure measureScene(const VSAPI* vsapi, const VSFrame* a, const VSFrame* b
           if (m > acc.blockMax) acc.blockMax = m;
         }
       }
+      // Global luma statistics over the exact band rows (the block pass above may overlap a row
+      // shared with the previous band, which is harmless for a max but would double-count sums).
+      for (uint32_t y = y0; y < y1; ++y) {
+        const std::size_t base = std::size_t(y) * std::size_t(cols);
+        for (int x = 0; x < cols; ++x) {
+          const double a = double(la[base + std::size_t(x)]);
+          const double b = double(lb[base + std::size_t(x)]);
+          acc.sumA += a;
+          acc.sumB += b;
+          acc.sumA2 += a * a;
+          acc.sumB2 += b * b;
+          acc.sumAB += a * b;
+          acc.sumAbsDiff += std::fabs(a - b);
+        }
+      }
       // Orientation histograms over forward differences between neighbouring samples, so the
       // sampling grid doubles as the gradient spacing. Row y reads row y + 1, which the sampling
       // pass above has already written for every band.
@@ -246,6 +271,22 @@ SceneMeasure measureScene(const VSAPI* vsapi, const VSFrame* a, const VSFrame* b
     });
   }
   measure.blockMax = total.blockMax;
+  // Correlation / MAE are computed before the HOG coverage gate: flat close-ups fail that gate
+  // while still being clear cuts, and the fallback needs their luma statistics.
+  const double nSamples = double(cols) * double(rows);
+  const double meanA = total.sumA / nSamples;
+  const double meanB = total.sumB / nSamples;
+  const double varA = std::max(0.0, total.sumA2 / nSamples - meanA * meanA);
+  const double varB = std::max(0.0, total.sumB2 / nSamples - meanB * meanB);
+  const double stdA = std::sqrt(varA);
+  const double stdB = std::sqrt(varB);
+  const double cov = total.sumAB / nSamples - meanA * meanB;
+  measure.mae = total.sumAbsDiff / nSamples;
+  measure.whiteFlash = isWhiteFlash(meanA, stdA) || isWhiteFlash(meanB, stdB);
+  if (stdA < 1e-6 || stdB < 1e-6)
+    measure.corr = std::fabs(meanA - meanB) < 1e-6 ? 1.0 : 0.0;
+  else
+    measure.corr = std::clamp(cov / (stdA * stdB), -1.0, 1.0);
   const int sampleCount = (cols - 1) * (rows - 1);
   // A near-black or flat frame has no directions, only noise: its histogram must not be read as
   // evidence either way. Fades therefore never cut; the runtime blends across them.
@@ -270,6 +311,33 @@ SceneMeasure measureScene(const VSAPI* vsapi, const VSFrame* a, const VSFrame* b
   }
   measure.hog = 0.5 * distance;
   return measure;
+}
+
+SceneMeasure measureSceneCached(const VSAPI* vsapi, SceneMeasureCache& cache, int first,
+                                const VSFrame* a, const VSFrame* b, int width, int height,
+                                const ColorFormat& format) {
+  {
+    std::lock_guard<std::mutex> lk(cache.lock);
+    for (const auto& e : cache.entries) {
+      if (e.valid && e.first == first && e.format.matches(format)) return e.measure;
+    }
+  }
+  const SceneMeasure m = measureScene(vsapi, a, b, width, height, format);
+  {
+    std::lock_guard<std::mutex> lk(cache.lock);
+    // Another worker may have measured the same pair while this one was running: keep the first
+    // stored value and skip the write.
+    for (const auto& e : cache.entries) {
+      if (e.valid && e.first == first && e.format.matches(format)) return e.measure;
+    }
+    SceneMeasureCache::Entry& slot = cache.entries[cache.next];
+    cache.next = (cache.next + 1) % SceneMeasureCache::kSlots;
+    slot.first = first;
+    slot.format = format;
+    slot.measure = m;
+    slot.valid = true;
+  }
+  return m;
 }
 
 }  // namespace fg

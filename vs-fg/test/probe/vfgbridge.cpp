@@ -6,7 +6,7 @@
 //   vfgbridge.exe [dll] [proxy_dir] [width] [height] [pairs]
 // Defaults: ..\..\bin\vvfg.dll, ..\..\..\dev\mpv\vs-plugins\vfg, 640x360, 20 pairs.
 
-#include "../../src/pk_abi.h"
+#include "../../src/common/pk_abi.h"
 
 #include <windows.h>
 #include <d3d11_4.h>
@@ -202,7 +202,12 @@ int wmain(int argc, wchar_t** argv) {
   const int curY = argc > 7 ? _wtoi(argv[7]) : 192;
   const int multi = argc > 8 ? _wtoi(argv[8]) : 2;
   const int pattern = argc > 9 ? _wtoi(argv[9]) : 0;
-  const bool cutPattern = pattern == 1;
+  // pattern 1: perpendicular stripes (HOG cut); 3: uniform luma change (corr/mae fallback cut);
+  // 4: uniform white flash (must not be read as a cut).
+  const bool cutPattern = pattern == 1 || pattern == 3;
+  const bool whiteFlashPattern = pattern == 4;
+  const int prevFillPattern = pattern == 1 ? 1 : 0;
+  const int curFillPattern = pattern == 1 ? 2 : 0;
 
   Api api;
   if (!api.load(dll))
@@ -301,8 +306,8 @@ int wmain(int argc, wchar_t** argv) {
   double total = 0;
   int checked = 0;
   for (int i = 0; i < pairs; i++) {
-    if (!fillNv12(dev.Get(), ctx.Get(), prev.tex.Get(), w, h, prevY, cutPattern ? 1 : 0) ||
-        !fillNv12(dev.Get(), ctx.Get(), cur.tex.Get(), w, h, curY, cutPattern ? 2 : 0)) {
+    if (!fillNv12(dev.Get(), ctx.Get(), prev.tex.Get(), w, h, prevY, prevFillPattern) ||
+        !fillNv12(dev.Get(), ctx.Get(), cur.tex.Get(), w, h, curY, curFillPattern)) {
       std::printf("fill failed\n");
       return 1;
     }
@@ -363,6 +368,15 @@ int wmain(int argc, wchar_t** argv) {
     if (res.frames_written != outs.size()) {
       std::printf("FAIL: frames_written %u, expected %zu\n", res.frames_written, outs.size());
       return 2;
+    }
+    if (whiteFlashPattern) {
+      if (res.scene_cut) {
+        std::printf("FAIL: white flash was read as a scene cut at pair %d (diff %.3f)\n", i,
+                    res.cut_diff);
+        return 2;
+      }
+      checked++;
+      continue;
     }
     if (cutPattern) {
       if (!res.scene_cut) {

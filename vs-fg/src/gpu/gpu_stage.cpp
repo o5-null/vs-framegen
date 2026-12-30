@@ -483,6 +483,20 @@ bool measurePair(StageBase& stage, CUfunction sceneMeasure, const ImportedFrame&
 
   // Same arithmetic as fg::measureScene: the kernel produced the pieces, the host decides with them.
   out.blockMax = host.blockMax;
+  const double nSamples = double(cols) * double(rows);
+  const double meanA = double(host.sumA) / nSamples;
+  const double meanB = double(host.sumB) / nSamples;
+  const double varA = (std::max)(0.0, double(host.sumA2) / nSamples - meanA * meanA);
+  const double varB = (std::max)(0.0, double(host.sumB2) / nSamples - meanB * meanB);
+  const double stdA = std::sqrt(varA);
+  const double stdB = std::sqrt(varB);
+  const double cov = double(host.sumAB) / nSamples - meanA * meanB;
+  out.mae = double(host.sumAbsDiff) / nSamples;
+  out.whiteFlash = fg::isWhiteFlash(meanA, stdA) || fg::isWhiteFlash(meanB, stdB);
+  if (stdA < 1e-6 || stdB < 1e-6)
+    out.corr = std::fabs(meanA - meanB) < 1e-6 ? 1.0 : 0.0;
+  else
+    out.corr = std::clamp(cov / (stdA * stdB), -1.0, 1.0);
   const int sampleCount = (cols - 1) * (rows - 1);
   double totalA = 0.0, totalB = 0.0;
   for (int i = 0; i < kBins; ++i) {

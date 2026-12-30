@@ -14,6 +14,7 @@
 // and test/probe/vfgvp.cpp; see docs/playkit-native-filter-integration.md.
 
 #include "common/fg_debug_log.h"
+#include "common/fg_scene.h"
 #include "engines/vfg/vfg_bridge.h"
 #include "common/fg_log.h"
 
@@ -25,6 +26,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -72,8 +74,9 @@ constexpr int kTexMax = 2 + kOutMax;
 
 // Scene measurement, ported from fg_scene.cpp so the native filter sees the same numbers as the VS
 // plugin: luma is sampled every 4 px, the duplicate test is the largest |luma difference| over that
-// grid, and the cut test is the L1/2 distance of two 9-bin orientation histograms built from forward
-// differences. A tiny 96-byte buffer comes back; no pixel data does.
+// grid, the cut test is the L1/2 distance of two 9-bin orientation histograms built from forward
+// differences, plus the luma corr/mae fallback shared with the VS plugin. The 96-byte HOG buffer
+// comes back along with one 6-float luma-sum record per 16x16 group; no pixel data does.
 const char kMeasureCs[] = R"(
 cbuffer P : register(b0) {
   uint Width; uint Height; uint Cols; uint Rows;
@@ -82,6 +85,7 @@ cbuffer P : register(b0) {
 Texture2D<float> Prev : register(t0);
 Texture2D<float> Cur : register(t1);
 RWBuffer<uint> Out : register(u0);
+RWBuffer<float> Partial : register(u1);
 
 #define BINS 9
 #define PI 3.14159265358979
@@ -91,6 +95,7 @@ groupshared uint histB[BINS];
 groupshared uint coveredA;
 groupshared uint coveredB;
 groupshared uint maxDiff;
+groupshared float gStats[6][256];
 
 float luma(Texture2D<float> t, uint gx, uint gy) {
   uint sx = min(gx * 4u, Width - 1u);
@@ -115,7 +120,7 @@ void grad(float gx, float gy, out uint bin, out uint weight) {
 }
 
 [numthreads(16, 16, 1)]
-void main(uint3 dt : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 dt : SV_DispatchThreadID, uint3 gt : SV_GroupID, uint gi : SV_GroupIndex) {
   if (gi < BINS) { histA[gi] = 0u; histB[gi] = 0u; }
   if (gi == 0u) { coveredA = 0u; coveredB = 0u; maxDiff = 0u; }
   GroupMemoryBarrierWithGroupSync();
@@ -125,6 +130,12 @@ void main(uint3 dt : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
   if (x < Cols && y < Rows) {
     const float a = luma(Prev, x, y);
     const float b = luma(Cur, x, y);
+    gStats[0][gi] = a;
+    gStats[1][gi] = b;
+    gStats[2][gi] = a * a;
+    gStats[3][gi] = b * b;
+    gStats[4][gi] = a * b;
+    gStats[5][gi] = abs(a - b);
     const float d = abs(a - b);
     if (d > 0.0) InterlockedMax(maxDiff, (uint)(d * 65535.0 + 0.5));
     if (x + 1u < Cols && y + 1u < Rows) {
@@ -138,10 +149,23 @@ void main(uint3 dt : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
       grad(bx, by, bin, w);
       if (w) { InterlockedAdd(histB[bin], w); InterlockedAdd(coveredB, 1u); }
     }
+  } else {
+    for (uint k = 0u; k < 6u; k++) gStats[k][gi] = 0.0;
   }
   GroupMemoryBarrierWithGroupSync();
 
+  // Tree-reduce the luma sums inside the group; the host combines the per-group floats in double.
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (gi < stride) {
+      for (uint k = 0u; k < 6u; k++) gStats[k][gi] += gStats[k][gi + stride];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
   if (gi == 0u) {
+    const uint groupsX = (Cols + 15u) / 16u;
+    const uint gid = gt.x + gt.y * groupsX;
+    for (uint k = 0u; k < 6u; k++) Partial[gid * 6u + k] = gStats[k][0];
     for (uint i = 0u; i < BINS; i++) {
       if (histA[i]) InterlockedAdd(Out[i], histA[i]);
       if (histB[i]) InterlockedAdd(Out[BINS + i], histB[i]);
@@ -227,13 +251,18 @@ struct Gpu {
   ComPtr<ID3D11VideoProcessorEnumerator> vpEnum;
   ComPtr<ID3D11VideoProcessor> vp;
   ComPtr<ID3D11Query> idle;
-  // Scene measurement: a compute pass reads both luma planes and writes 21 counters (96 bytes).
-  // Only those counters come back; the frames themselves never leave the GPU.
+  // Scene measurement: a compute pass reads both luma planes and writes 21 counters (96 bytes)
+  // plus one 6-float luma-sum record per 16x16 group. Only those counters come back; the frames
+  // themselves never leave the GPU.
   ComPtr<ID3D11ComputeShader> measureCs;
   ComPtr<ID3D11Buffer> measureParams;
   ComPtr<ID3D11Buffer> measureResult;
   ComPtr<ID3D11Buffer> measureStaging;
   ComPtr<ID3D11UnorderedAccessView> measureUav;
+  ComPtr<ID3D11Buffer> measurePartial;
+  ComPtr<ID3D11Buffer> measurePartialStaging;
+  ComPtr<ID3D11UnorderedAccessView> measurePartialUav;
+  uint32_t measurePartialFloats = 0;
   bool measureAvailable = false;
   double cutThreshold = 0.12;
   double dupThreshold = 0.005;  // same defaults as fg_create.cpp (VS vfg)
@@ -500,8 +529,8 @@ bool mapCopy(Gpu& g, int slot, CUdeviceptr linear, bool toLinear, std::string& e
   return rc == 0;
 }
 
-// Compiles the scene-measurement shader and its 96-byte result buffer. Failure is not fatal: the
-// bridge keeps interpolating, just without cut/duplicate handling.
+// Compiles the scene-measurement shader and its HOG result buffer plus per-group luma sums.
+// Failure is not fatal: the bridge keeps interpolating, just without cut/duplicate handling.
 bool initMeasure(Gpu& g, std::string& error) {
   ComPtr<ID3DBlob> code;
   ComPtr<ID3DBlob> log;
@@ -550,13 +579,41 @@ bool initMeasure(Gpu& g, std::string& error) {
     error = "the measure staging buffer could not be created";
     return false;
   }
+  const uint32_t cols = (static_cast<uint32_t>(g.width) + 3u) / 4u;
+  const uint32_t rows = (static_cast<uint32_t>(g.height) + 3u) / 4u;
+  const uint32_t groups = ((cols + 15u) / 16u) * ((rows + 15u) / 16u);
+  g.measurePartialFloats = groups * 6u;
+  bd = {};
+  bd.ByteWidth = g.measurePartialFloats * sizeof(float);
+  bd.Usage = D3D11_USAGE_DEFAULT;
+  bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+  if (FAILED(g.dev->CreateBuffer(&bd, nullptr, &g.measurePartial))) {
+    error = "the measure luma-sum buffer could not be created";
+    return false;
+  }
+  ud = {};
+  ud.Format = DXGI_FORMAT_R32_FLOAT;
+  ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+  ud.Buffer.NumElements = g.measurePartialFloats;
+  if (FAILED(g.dev->CreateUnorderedAccessView(g.measurePartial.Get(), &ud, &g.measurePartialUav))) {
+    error = "the measure luma-sum UAV could not be created";
+    return false;
+  }
+  bd = {};
+  bd.ByteWidth = g.measurePartialFloats * sizeof(float);
+  bd.Usage = D3D11_USAGE_STAGING;
+  bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(g.dev->CreateBuffer(&bd, nullptr, &g.measurePartialStaging))) {
+    error = "the measure luma-sum staging buffer could not be created";
+    return false;
+  }
   return true;
 }
 
-// Port of fg_scene.cpp::measureScene to a compute pass over the two luma planes. Returns hog in
-// [0,1] and blockMax as the largest |luma difference| on the 4-pixel grid.
-bool measurePair(Gpu& g, ID3D11Texture2D* prev, ID3D11Texture2D* cur, double& hog,
-                 double& blockMax, std::string& error) {
+// Port of fg_scene.cpp::measureScene to a compute pass over the two luma planes. Fills the same
+// SceneMeasure as the VS plugin: hog/blockMax plus the luma corr/mae/whiteFlash fallback.
+bool measurePair(Gpu& g, ID3D11Texture2D* prev, ID3D11Texture2D* cur, fg::SceneMeasure& out,
+                 std::string& error) {
   const bool p010 = g.in.dxgi_format == 104;
   D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
   sd.Format = p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
@@ -600,24 +657,25 @@ bool measurePair(Gpu& g, ID3D11Texture2D* prev, ID3D11Texture2D* cur, double& ho
   std::memcpy(map.pData, &p, sizeof p);
   g.ctx->Unmap(g.measureParams.Get(), 0);
 
-  const UINT zeros[24] = {};
+  const UINT zeros[4] = {};
   g.ctx->ClearUnorderedAccessViewUint(g.measureUav.Get(), zeros);
 
   ID3D11ShaderResourceView* srvs[2] = {srv[0].Get(), srv[1].Get()};
   ID3D11Buffer* cb = g.measureParams.Get();
-  ID3D11UnorderedAccessView* uav = g.measureUav.Get();
+  ID3D11UnorderedAccessView* uavs[2] = {g.measureUav.Get(), g.measurePartialUav.Get()};
   g.ctx->CSSetShader(g.measureCs.Get(), nullptr, 0);
   g.ctx->CSSetConstantBuffers(0, 1, &cb);
   g.ctx->CSSetShaderResources(0, 2, srvs);
-  g.ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+  g.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
   g.ctx->Dispatch((p.cols + 15) / 16, (p.rows + 15) / 16, 1);
-  uav = nullptr;
-  g.ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+  ID3D11UnorderedAccessView* noUavs[2] = {nullptr, nullptr};
+  g.ctx->CSSetUnorderedAccessViews(0, 2, noUavs, nullptr);
   ID3D11ShaderResourceView* noSrvs[2] = {nullptr, nullptr};
   g.ctx->CSSetShaderResources(0, 2, noSrvs);
   g.ctx->CSSetShader(nullptr, nullptr, 0);
 
   g.ctx->CopyResource(g.measureStaging.Get(), g.measureResult.Get());
+  g.ctx->CopyResource(g.measurePartialStaging.Get(), g.measurePartial.Get());
   if (FAILED(g.ctx->Map(g.measureStaging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
     error = "the measure result could not be read back";
     return false;
@@ -625,6 +683,41 @@ bool measurePair(Gpu& g, ID3D11Texture2D* prev, ID3D11Texture2D* cur, double& ho
   uint32_t r[24] = {};
   std::memcpy(r, map.pData, sizeof r);
   g.ctx->Unmap(g.measureStaging.Get(), 0);
+
+  std::vector<float> partial(g.measurePartialFloats);
+  if (FAILED(g.ctx->Map(g.measurePartialStaging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+    error = "the measure luma sums could not be read back";
+    return false;
+  }
+  std::memcpy(partial.data(), map.pData, partial.size() * sizeof(float));
+  g.ctx->Unmap(g.measurePartialStaging.Get(), 0);
+
+  double sumA = 0.0, sumB = 0.0, sumA2 = 0.0, sumB2 = 0.0, sumAB = 0.0, sumAbsDiff = 0.0;
+  for (std::size_t i = 0; i + 5 < partial.size(); i += 6) {
+    sumA += partial[i];
+    sumB += partial[i + 1];
+    sumA2 += partial[i + 2];
+    sumB2 += partial[i + 3];
+    sumAB += partial[i + 4];
+    sumAbsDiff += partial[i + 5];
+  }
+
+  fg::SceneMeasure measure;
+  const double nSamples = double(p.cols) * double(p.rows);
+  const double meanA = sumA / nSamples;
+  const double meanB = sumB / nSamples;
+  const double varA = (std::max)(0.0, sumA2 / nSamples - meanA * meanA);
+  const double varB = (std::max)(0.0, sumB2 / nSamples - meanB * meanB);
+  const double stdA = std::sqrt(varA);
+  const double stdB = std::sqrt(varB);
+  const double cov = sumAB / nSamples - meanA * meanB;
+  measure.mae = sumAbsDiff / nSamples;
+  measure.whiteFlash = fg::isWhiteFlash(meanA, stdA) || fg::isWhiteFlash(meanB, stdB);
+  if (stdA < 1e-6 || stdB < 1e-6)
+    measure.corr = std::fabs(meanA - meanB) < 1e-6 ? 1.0 : 0.0;
+  else
+    measure.corr = std::clamp(cov / (stdA * stdB), -1.0, 1.0);
+  measure.blockMax = r[20] / 65535.0;
 
   const int sampleCount = (static_cast<int>(p.cols) - 1) * (static_cast<int>(p.rows) - 1);
   double histA[9] = {};
@@ -637,15 +730,15 @@ bool measurePair(Gpu& g, ID3D11Texture2D* prev, ID3D11Texture2D* cur, double& ho
     totalA += histA[i];
     totalB += histB[i];
   }
-  blockMax = r[20] / 65535.0;
-  hog = 0.0;
+  measure.hog = 0.0;
   if (p.cols >= 3 && p.rows >= 3 && sampleCount > 0 && totalA > 1e-8 && totalB > 1e-8 &&
       r[18] >= 0.05 * sampleCount && r[19] >= 0.05 * sampleCount) {
     double distance = 0.0;
     for (int i = 0; i < 9; i++)
       distance += std::fabs(histA[i] / totalA - histB[i] / totalB);
-    hog = 0.5 * distance;
+    measure.hog = 0.5 * distance;
   }
+  out = measure;
   return true;
 }
 
@@ -869,35 +962,39 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
     return;
   }
 
-  // 2.5 Scene measurement, the same metric as the VS plugin (fg_scene.cpp). Only a 96-byte counter
-  // buffer is read back; the frames stay on the GPU. A cut holds the previous frame, a duplicate
-  // pair is served by copying it, both matching what VS vfg does before it touches the engine.
-  double hog = 0.0;
-  double blockMax = 1.0;
+  // 2.5 Scene measurement, the same metric as the VS plugin (fg_scene.cpp). Only a 96-byte HOG
+  // counter buffer and per-group luma sums are read back; the frames stay on the GPU. A cut holds
+  // the previous frame, a duplicate pair is served by copying it, both matching what VS vfg does
+  // before it touches the engine.
+  fg::SceneMeasure measure;
   if (g.measureAvailable) {
     std::string measureError;
-    if (!measurePair(g, prevTex.Get(), curTex.Get(), hog, blockMax, measureError)) {
+    if (!measurePair(g, prevTex.Get(), curTex.Get(), measure, measureError)) {
       g.measureAvailable = false;
       FGLOG_I("vvfg", "scene measurement disabled: %s", measureError.c_str());
     } else {
       if (g.debug)
-        std::fprintf(fglog::debug_stream(), "[vvfg] pair=%lld hog=%.4f blockMax=%.5f\n",
-                     static_cast<long long>(work.pair_index), hog, blockMax);
-      if (g.cutThreshold > 0.0 && hog >= g.cutThreshold) {
+        std::fprintf(fglog::debug_stream(),
+                     "[vvfg] pair=%lld hog=%.4f blockMax=%.5f mae=%.4f corr=%.4f white=%d\n",
+                     static_cast<long long>(work.pair_index), measure.hog, measure.blockMax,
+                     measure.mae, measure.corr, measure.whiteFlash ? 1 : 0);
+      if (fg::sceneCutFromMeasure(measure, g.cutThreshold)) {
         result.status = VDLSSG_OK;
         // pk_ring requires frames_written == out_expected even on a cut; it then emits the source
         // frame alone instead of copying these (untouched) outputs.
         result.frames_written = count;
         result.scene_cut = 1;
-        result.cut_diff = static_cast<float>(hog);
+        result.cut_diff = static_cast<float>(measure.hog);
         result.wall_ms = static_cast<float>(nowMs() - t0);
         result.evaluate_ms = result.wall_ms;
         if (g.debug)
-          std::fprintf(fglog::debug_stream(), "[vvfg] scene cut pair=%lld hog=%.4f %.2f ms\n",
-                       static_cast<long long>(work.pair_index), hog, result.wall_ms);
+          std::fprintf(fglog::debug_stream(),
+                       "[vvfg] scene cut pair=%lld hog=%.4f mae=%.4f corr=%.4f %.2f ms\n",
+                       static_cast<long long>(work.pair_index), measure.hog, measure.mae,
+                       measure.corr, result.wall_ms);
         return;
       }
-      if (g.dupThreshold > 0.0 && blockMax < g.dupThreshold) {
+      if (g.dupThreshold > 0.0 && measure.blockMax < g.dupThreshold) {
         for (uint32_t i = 0; i < count; i++) {
           ComPtr<ID3D11Texture2D> dst = openShared(g, work.outs[i]);
           if (!dst) {
@@ -913,12 +1010,12 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
         result.status = VDLSSG_OK;
         result.frames_written = count;
         result.scene_cut = 0;
-        result.cut_diff = static_cast<float>(hog);
+        result.cut_diff = static_cast<float>(measure.hog);
         result.wall_ms = static_cast<float>(nowMs() - t0);
         result.evaluate_ms = result.wall_ms;
         if (g.debug)
           std::fprintf(fglog::debug_stream(), "[vvfg] duplicate pair=%lld blockMax=%.5f %.2f ms\n",
-                       static_cast<long long>(work.pair_index), blockMax, result.wall_ms);
+                       static_cast<long long>(work.pair_index), measure.blockMax, result.wall_ms);
         return;
       }
     }
@@ -1005,7 +1102,7 @@ void execute(Gpu* gpu, const vdlssg::WorkItem& work, vdlssg::TicketResult& resul
   result.status = VDLSSG_OK;
   result.frames_written = count;
   result.scene_cut = 0;
-  result.cut_diff = static_cast<float>(hog);
+  result.cut_diff = static_cast<float>(measure.hog);
   result.wall_ms = static_cast<float>(nowMs() - t0);
   result.evaluate_ms = result.wall_ms;
   if (g.debug) {

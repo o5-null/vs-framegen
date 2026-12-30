@@ -1,7 +1,9 @@
 #include "vsgpu_detect.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include "common/fg_scene.h"
 #include "common/yuv.h"
 
 namespace vsgpu {
@@ -214,21 +216,41 @@ bool DetectAsync::waitInput(const VSFrame* in, int planes, std::string& error) {
 
 DetectOutcome DetectAsync::reduce(const VfgGpuMeasure& m, int cols, int rows) const {
   DetectOutcome out{};
+  // Same arithmetic as fg::measureScene and fg::gpu::measurePair: the kernel produced the pieces
+  // (orientation histograms plus the luma sums for the corr/mae fallback), the host decides with
+  // them so the GPU_SCENE node matches the CPU and resident-filter cut criteria.
+  fg::SceneMeasure measure;
+  measure.blockMax = m.blockMax;
+  const double nSamples = double(cols) * double(rows);
+  const double meanA = double(m.sumA) / nSamples;
+  const double meanB = double(m.sumB) / nSamples;
+  const double varA = (std::max)(0.0, double(m.sumA2) / nSamples - meanA * meanA);
+  const double varB = (std::max)(0.0, double(m.sumB2) / nSamples - meanB * meanB);
+  const double stdA = std::sqrt(varA);
+  const double stdB = std::sqrt(varB);
+  const double cov = double(m.sumAB) / nSamples - meanA * meanB;
+  measure.mae = double(m.sumAbsDiff) / nSamples;
+  measure.whiteFlash = fg::isWhiteFlash(meanA, stdA) || fg::isWhiteFlash(meanB, stdB);
+  if (stdA < 1e-6 || stdB < 1e-6)
+    measure.corr = std::fabs(meanA - meanB) < 1e-6 ? 1.0 : 0.0;
+  else
+    measure.corr = std::clamp(cov / (stdA * stdB), -1.0, 1.0);
   const int sampleCount = (cols - 1) * (rows - 1);
   double totalA = 0.0, totalB = 0.0;
   for (int i = 0; i < 9; ++i) {
     totalA += m.histA[i];
     totalB += m.histB[i];
   }
-  double hog = 0.0;
   if (sampleCount > 0 && m.coverA >= 0.05 * sampleCount && m.coverB >= 0.05 * sampleCount &&
       totalA > 1e-8 && totalB > 1e-8) {
     double distance = 0.0;
     for (int i = 0; i < 9; ++i)
       distance += std::fabs(m.histA[i] / totalA - m.histB[i] / totalB);
-    hog = 0.5 * distance;
+    measure.hog = 0.5 * distance;
   }
-  out.cut = sceneThreshold_ > 0.0f && hog >= sceneThreshold_;
+  out.cut = fg::sceneCutFromMeasure(measure, double(sceneThreshold_));
+  out.cutByFallback = out.cut && measure.hog < double(sceneThreshold_);
+  out.mae = float(measure.mae);
   out.blockMax = m.blockMax;
   return out;
 }

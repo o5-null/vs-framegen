@@ -1,9 +1,10 @@
 // Layout shared by the CUDA scene-measure kernel and its host side.
 //
 // The kernel samples the same luma grid the CPU detector walks in fg_scene.cpp (every 4 pixels,
-// clamped at the last row/column) and fills the two 9-bin unsigned orientation histograms plus the
-// coverage counts. The host then turns them into hog/blockMax with the identical arithmetic, so the
-// GPU path decides a cut or a duplicate pair exactly like the CPU path does.
+// clamped at the last row/column) and fills the two 9-bin unsigned orientation histograms, the
+// coverage counts and the luma sums used for corr/mae. The host then turns them into
+// hog/blockMax/corr/mae with the identical arithmetic, so the GPU path decides a cut or a duplicate
+// pair exactly like the CPU path does.
 #pragma once
 
 struct VfgGpuMeasure {
@@ -13,4 +14,8 @@ struct VfgGpuMeasure {
   unsigned int coverA;  // samples whose gradient cleared the magnitude gate
   unsigned int coverB;
   unsigned int samples; // (cols-1)*(rows-1), filled by the host
+  // Global luma statistics over all cols*rows samples, for the corr/mae cut fallback.
+  float sumA, sumB;
+  float sumA2, sumB2;
+  float sumAB, sumAbsDiff;
 };

@@ -96,6 +96,43 @@ void buildPlaneView(const VSAPI* vsapi, const VSFrame* field, PlaneView& view) {
   }
 }
 
+#if defined(FG_PLUGIN_VVFG) || defined(FG_PLUGIN_VDLSSG)
+// A cut from the corr/mae fallback must be an isolated peak: a fast pan or continuous motion also
+// raises mae with low corr, but the neighbouring pairs change about as much. Only checked when the
+// cadence request window already asked for the neighbour frames (cadenceThreshold > 0); otherwise
+// the single-pair answer stands.
+bool confirmFallbackCut(const VSAPI* vsapi, FilterData* data, int pairFirst, const VSFrame* a,
+                        const fg::SceneMeasure& cur, VSFrameContext* frameCtx) {
+  if (data->cadenceThreshold <= 0.0 || kFeedAhead || cur.mae <= 0.0) return true;
+  const int last = data->numFrames - 1;
+  const int w = vsapi->getFrameWidth(a, 0);
+  const int h = vsapi->getFrameHeight(a, 0);
+  const fg::ColorFormat cf = fg::applySourceColor(vsapi, a, data->format);
+  auto neighborMae = [&](int first, double& mae) -> bool {
+    if (first < 0 || first + 1 > last) return false;
+    const VSFrame* f0 = vsapi->getFrameFilter(first, data->node, frameCtx);
+    if (!f0) return false;
+    const VSFrame* f1 = vsapi->getFrameFilter(first + 1, data->node, frameCtx);
+    if (!f1) {
+      vsapi->freeFrame(f0);
+      return false;
+    }
+    const fg::SceneMeasure m =
+        fg::measureSceneCached(vsapi, data->sceneCache, first, f0, f1, w, h, cf);
+    vsapi->freeFrame(f1);
+    vsapi->freeFrame(f0);
+    mae = m.mae;
+    return true;
+  };
+  double left = 0.0, right = 0.0;
+  const bool haveLeft = neighborMae(pairFirst - 1, left);
+  const bool haveRight = neighborMae(pairFirst + 1, right);
+  if (haveLeft && left >= 0.5 * cur.mae) return false;
+  if (haveRight && right >= 0.5 * cur.mae) return false;
+  return true;
+}
+#endif
+
 }  // namespace
 
 // Upscales one finished frame through the SR session. sr_order 1 interpolates at the clip size and
@@ -241,8 +278,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 #if defined(FG_PLUGIN_VVFG) || defined(FG_PLUGIN_VDLSSG)
     // 非驻留节奏检测：组首与组后的下一张可能在 srcA 前后两帧内。
     if (data->cadenceThreshold > 0.0 && !upscaleOnly) {
-      // 一次给帧上下文（a / 组首），一次给测量与配对；与 GPU 路径同一个窗口。
-      fg::requestCadenceWindow(vsapi, data, frameCtx, srcA, 2, data->mvNode != nullptr);
+      // 一次给帧上下文（a / 组首），一次给测量与配对，一次给回退切镜的邻域确认。
+      fg::requestCadenceWindow(vsapi, data, frameCtx, srcA, 3, data->mvNode != nullptr);
     }
 #endif
     return nullptr;
@@ -330,25 +367,13 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     } bag{vsapi};
     auto repeatAt = [&](int i) -> int {
       if (i <= 0) return 0;
-      {
-        std::lock_guard<std::mutex> lk(data->cadenceLock);
-        auto it = data->cadenceRepeat.find(i);
-        if (it != data->cadenceRepeat.end()) return it->second ? 1 : 0;
-      }
       const VSFrame* f0 = bag.get(i - 1, data->node, frameCtx);
       const VSFrame* f1 = bag.get(i, data->node, frameCtx);
       if (!f0 || !f1) return -1;
-      const fg::SceneMeasure m = fg::measureScene(vsapi, f0, f1, mw, mh, cf);
-      const bool rep = m.blockMax < data->cadenceThreshold;
-      std::lock_guard<std::mutex> lk(data->cadenceLock);
-      data->cadenceRepeat[i] = rep;
-      for (auto it = data->cadenceRepeat.begin(); it != data->cadenceRepeat.end();) {
-        if (it->first < i - 16)
-          it = data->cadenceRepeat.erase(it);
-        else
-          ++it;
-      }
-      return rep ? 1 : 0;
+      // 测量按「首帧号 i-1」走共享缓存：窗口内相邻对和 cutEnd 的重测都命中同一条。
+      const fg::SceneMeasure m =
+          fg::measureSceneCached(vsapi, data->sceneCache, i - 1, f0, f1, mw, mh, cf);
+      return m.blockMax < data->cadenceThreshold ? 1 : 0;
     };
 
     int g = srcA;
@@ -386,8 +411,12 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
           fgFrameError(vsapi, frameCtx, FG_NS ": failed to get the group end frames");
           return nullptr;
         }
-        const fg::SceneMeasure cm = fg::measureScene(vsapi, e0, e1, mw, mh, cf);
-        cutEnd = data->sceneThreshold > 0.0 && cm.hog >= data->sceneThreshold;
+        const fg::SceneMeasure cm =
+            fg::measureSceneCached(vsapi, data->sceneCache, g + run - 1, e0, e1, mw, mh, cf);
+        cutEnd = fg::sceneCutFromMeasure(cm, data->sceneThreshold);
+        if (cutEnd && cm.hog < data->sceneThreshold) {
+          cutEnd = confirmFallbackCut(vsapi, data, g + run - 1, e0, cm, frameCtx);
+        }
       }
       if (cutEnd) {
         resetHistoryOnHold(data);
@@ -531,8 +560,14 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                                                             : vsapi->getFrameHeight(pair.a, 0);
   // The scene measurement reads the source frames, so it must walk them at their own size: the
   // output size above can be larger than the pair, which would read past the end of the plane.
-  const PairDecision decision = decidePair(vsapi, data, pair.a, pair.b, vsapi->getFrameWidth(pair.a, 0),
-                                           vsapi->getFrameHeight(pair.a, 0), core);
+  PairDecision decision = decidePair(vsapi, data, pair.a, pair.b,
+                                     vsapi->getFrameWidth(pair.a, 0),
+                                     vsapi->getFrameHeight(pair.a, 0), core, srcA);
+#if defined(FG_PLUGIN_VVFG) || defined(FG_PLUGIN_VDLSSG)
+  if (decision.sceneCut && decision.cutByFallback) {
+    decision.sceneCut = confirmFallbackCut(vsapi, data, srcA, pair.a, decision.measure, frameCtx);
+  }
+#endif
 
   if (decision.sceneCut) {
     // Between two unrelated shots the honest answer is the frame before the cut. The decision comes

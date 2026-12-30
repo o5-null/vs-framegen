@@ -75,10 +75,13 @@ VSFrame* makeSourceFrame(const VSAPI* vsapi, VSCore* core, const FilterData* dat
 VSFrame* makeHold(const VSAPI* vsapi, VSCore* frameCtxCore, const FilterData* data,
                   const VSFrame* src, int slot, VSFrameContext* frameCtx, const char* what) {
   const bool scale = data->srWidth != 0;
+  if (!scale) {
+    // 共享源帧平面、只换时间轴属性：与 GPU 路径同一实现，省掉整帧 CPU memcpy。
+    return holdSourceFrame(vsapi, frameCtxCore, data, src, slot, frameCtx);
+  }
   // With super resolution the repeat has to line up with the size the node reports, so it is scaled on
   // the CPU instead of upscaled again by the runtime.
-  VSFrame* held = scale ? fg::copyScaled(vsapi, src, data->srWidth, data->srHeight, frameCtxCore)
-                        : fg::copyFrameWithProps(vsapi, src, src, frameCtxCore);
+  VSFrame* held = fg::copyScaled(vsapi, src, data->srWidth, data->srHeight, frameCtxCore);
   if (held) {
     fg::Timeline timeline = data->timeline;
     timeline.slot = slot;
@@ -135,7 +138,8 @@ bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameCont
 
 PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const VSFrame* a,
                                    const VSFrame* b, int width, int height,
-                                   const SceneMeasure* measured, VSCore* core) {
+                                   const SceneMeasure* measured, VSCore* core, bool builtinAllowed,
+                                   int pairFirst) {
   PairDecision decision;
   decision.cutNext = -1;
   decision.cutPrev = -1;
@@ -154,8 +158,10 @@ PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const V
   if (haveCutNext || haveCutPrev) data->sceneMode.store(1);
   decision.external = data->sceneMode.load() == 1;
 
-  const bool runBuiltin = !decision.external && data->sceneThreshold > 0.0;
-  const bool checkDuplicate = data->duplicateThreshold > 0.0;
+  // A cadence stage owns the pair: the external flags still decide the cut, but the built-in
+  // cut and duplicate detectors stay off even when the pair carries no flags.
+  const bool runBuiltin = builtinAllowed && !decision.external && data->sceneThreshold > 0.0;
+  const bool checkDuplicate = builtinAllowed && data->duplicateThreshold > 0.0;
   // 1.0 is the top of the block-max scale, so it asks for "every pair is a duplicate". Answering
   // that without measuring keeps the promise even where blockMax itself can exceed 1.0 (superwhite
   // codes in limited range scale past the nominal top), which a strict `<` would not catch.
@@ -167,8 +173,11 @@ PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const V
     // The built-in detector is the one host-side cost that runs on every visible pair, so it gets
     // its own span: a cut decision that costs 2 ms is worth seeing next to the engine's own time.
     const vtrace::Span span("vfg", "scene");
-    decision.measure =
-        measured ? *measured : fg::measureScene(vsapi, a, b, width, height, data->format);
+    decision.measure = measured ? *measured
+                       : pairFirst >= 0
+                           ? measureSceneCached(vsapi, data->sceneCache, pairFirst, a, b, width,
+                                                height, data->format)
+                           : fg::measureScene(vsapi, a, b, width, height, data->format);
   }
 
   if (decision.external) {
@@ -182,7 +191,8 @@ PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const V
                                "falling back to the built-in scene detector (scene_threshold)",
                         core);
     }
-    decision.sceneCut = decision.measure.hog >= data->sceneThreshold;
+    decision.sceneCut = sceneCutFromMeasure(decision.measure, data->sceneThreshold);
+    decision.cutByFallback = decision.sceneCut && decision.measure.hog < data->sceneThreshold;
   }
   decision.duplicate = decision.duplicateAll ||
                        (checkDuplicate && decision.measure.blockMax < data->duplicateThreshold);
@@ -191,8 +201,8 @@ PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const V
 
 // The host caller's entry point: the pair is measured here when the thresholds ask for it.
 PairDecision decidePair(const VSAPI* vsapi, FilterData* data, const VSFrame* a, const VSFrame* b,
-                        int width, int height, VSCore* core) {
-  return decidePairFromMeasure(vsapi, data, a, b, width, height, nullptr, core);
+                        int width, int height, VSCore* core, int pairFirst) {
+  return decidePairFromMeasure(vsapi, data, a, b, width, height, nullptr, core, true, pairFirst);
 }
 
 }  // namespace fg

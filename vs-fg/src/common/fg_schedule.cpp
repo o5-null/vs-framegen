@@ -121,10 +121,12 @@ void finishOutputFrame(const VSAPI* vsapi, const FilterData* data, VSFrame* out,
 
 void traceCut(const char* cat, int n, int srcA, int slot, const PairDecision& decision) {
   if (!vtrace::enabled()) return;
-  char args[176];
+  char args[256];
   std::snprintf(args, sizeof(args),
-                "{\"n\":%d,\"src\":%d,\"slot\":%d,\"by\":\"%s\",\"hog\":%.4f,\"next\":%d,\"prev\":%d}",
+                "{\"n\":%d,\"src\":%d,\"slot\":%d,\"by\":\"%s\",\"hog\":%.4f,\"mae\":%.4f,"
+                "\"corr\":%.4f,\"white\":%d,\"next\":%d,\"prev\":%d}",
                 n, srcA, slot, decision.external ? "ext" : "builtin", decision.measure.hog,
+                decision.measure.mae, decision.measure.corr, decision.measure.whiteFlash ? 1 : 0,
                 int(decision.cutNext), int(decision.cutPrev));
   vtrace::instant(cat, "cut", args);
 }

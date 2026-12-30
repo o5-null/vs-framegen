@@ -23,6 +23,7 @@ struct PairDecision {
   bool sceneCut = false;
   bool duplicate = false;
   bool external = false;   // the caller's own flags decided the cut
+  bool cutByFallback = false;  // the cut came from the corr/mae fallback, not HOG
   bool duplicateAll = false;
   int64_t cutNext = 0;     // -1 when the frame carried no _SceneChangeNext
   int64_t cutPrev = 0;     // -1 when the frame carried no _SceneChangePrev
@@ -44,11 +45,15 @@ bool fetchPairAt(const VSAPI* vsapi, const FilterData* data, int prevIdx, int cu
                  VSFrameContext* frameCtx, PairFrames& pair);
 bool fetchPair(const VSAPI* vsapi, const FilterData* data, int srcA, VSFrameContext* frameCtx,
                PairFrames& pair);
+// `builtinAllowed` false means an outside stage (a cadence stage) owns this decision: only the
+// external _SceneChange flags are read and neither the built-in cut nor the duplicate detector runs.
+// `pairFirst` >= 0 enables the per-pair measurement cache in `data->sceneCache`.
 PairDecision decidePairFromMeasure(const VSAPI* vsapi, FilterData* data, const VSFrame* a,
                                    const VSFrame* b, int width, int height,
-                                   const SceneMeasure* measured, VSCore* core);
+                                   const SceneMeasure* measured, VSCore* core,
+                                   bool builtinAllowed = true, int pairFirst = -1);
 PairDecision decidePair(const VSAPI* vsapi, FilterData* data, const VSFrame* a, const VSFrame* b,
-                        int width, int height, VSCore* core);
+                        int width, int height, VSCore* core, int pairFirst = -1);
 void resetHistoryOnHold(FilterData* data);
 
 }  // namespace fg

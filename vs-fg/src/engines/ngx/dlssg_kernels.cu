@@ -150,6 +150,7 @@ extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
   __shared__ float shA[9];
   __shared__ float shB[9];
   __shared__ unsigned int shCoverA, shCoverB;
+  __shared__ float shSumA, shSumB, shSumA2, shSumB2, shSumAB, shSumAbs;
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
   if (tid < 9) {
     shA[tid] = 0.0f;
@@ -158,9 +159,11 @@ extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
   if (tid == 0) {
     shCoverA = 0;
     shCoverB = 0;
+    shSumA = shSumB = shSumA2 = shSumB2 = shSumAB = shSumAbs = 0.0f;
   }
   __syncthreads();
   // 越界的线程不清扫网格，但仍要走到最后的 __syncthreads()：块是一起同步的。
+  float vA = 0.0f, vB = 0.0f, vA2 = 0.0f, vB2 = 0.0f, vAB = 0.0f, vAbs = 0.0f;
   if (x < cols && y < rows) {
     // 原始样本值（未归一化），归一化放在减/乘里做，和 CPU 的 quant.luma 等价。
     const int sx = (x * step) < (width - 1) ? (x * step) : (width - 1);
@@ -175,6 +178,12 @@ extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
 
     // 块内最大差：非负浮点的位模式与整数同序，可以直接用整数 atomicMax。
     const float diff = fabsf(la - lb);
+    vA = la;
+    vB = lb;
+    vA2 = la * la;
+    vB2 = lb * lb;
+    vAB = la * lb;
+    vAbs = diff;
     atomicMax(reinterpret_cast<int*>(&out->blockMax), __float_as_int(diff));
 
     if (x + 1 < cols && y + 1 < rows) {
@@ -207,6 +216,24 @@ extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
       }
     }
   }
+  // 每个 warp 先做 shuffle 归约，再由 lane 0 对共享变量做一次原子加；16x16 块共 8 个 warp。
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    vA += __shfl_down_sync(0xffffffffu, vA, offset);
+    vB += __shfl_down_sync(0xffffffffu, vB, offset);
+    vA2 += __shfl_down_sync(0xffffffffu, vA2, offset);
+    vB2 += __shfl_down_sync(0xffffffffu, vB2, offset);
+    vAB += __shfl_down_sync(0xffffffffu, vAB, offset);
+    vAbs += __shfl_down_sync(0xffffffffu, vAbs, offset);
+  }
+  if ((tid & 31) == 0) {
+    atomicAdd(&shSumA, vA);
+    atomicAdd(&shSumB, vB);
+    atomicAdd(&shSumA2, vA2);
+    atomicAdd(&shSumB2, vB2);
+    atomicAdd(&shSumAB, vAB);
+    atomicAdd(&shSumAbs, vAbs);
+  }
   __syncthreads();
   if (tid < 9) {
     if (shA[tid] > 0.0f) atomicAdd(&out->histA[tid], shA[tid]);
@@ -215,5 +242,11 @@ extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
   if (tid == 0) {
     atomicAdd(&out->coverA, shCoverA);
     atomicAdd(&out->coverB, shCoverB);
+    atomicAdd(&out->sumA, shSumA);
+    atomicAdd(&out->sumB, shSumB);
+    atomicAdd(&out->sumA2, shSumA2);
+    atomicAdd(&out->sumB2, shSumB2);
+    atomicAdd(&out->sumAB, shSumAB);
+    atomicAdd(&out->sumAbsDiff, shSumAbs);
   }
 }

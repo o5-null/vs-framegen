@@ -179,8 +179,10 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
       fg::framePropInt(vsapi, pair.a, "_SceneChangeNext", probe) ||
       fg::framePropInt(vsapi, pair.b, "_SceneChangePrev", probe);
   fg::SceneMeasure measure;
+  const bool builtinAllowed = !haveCadence;
   const bool needsMeasure =
-      !haveCadence && !haveExternal && (data->sceneThreshold > 0.0 || data->duplicateThreshold > 0.0);
+      builtinAllowed &&
+      ((!haveExternal && data->sceneThreshold > 0.0) || data->duplicateThreshold > 0.0);
   if (needsMeasure && !measurePair(*s, prev, cur, format, measure, error)) {
     releaseImports();
     releasePair(vsapi, pair);
@@ -189,10 +191,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   }
 
   // The decision order and thresholds are fg_pair's, with the measurement coming from the device.
+  // A cadence stage disables the built-in detectors, but the external cut flags are still read so
+  // a run-1 cut on the group's pair is not lost.
   const PairDecision decision =
-      haveCadence ? PairDecision{}
-                  : decidePairFromMeasure(vsapi, data, pair.a, pair.b, s->width, s->height,
-                                          needsMeasure ? &measure : nullptr, core);
+      decidePairFromMeasure(vsapi, data, pair.a, pair.b, s->width, s->height,
+                            needsMeasure ? &measure : nullptr, core, builtinAllowed);
 
   auto hold = [&](int fallback, const char* what) -> VSFrame* {
     VSFrame* out = nullptr;
