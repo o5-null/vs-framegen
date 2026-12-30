@@ -208,7 +208,9 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 本机安装了 **Nsight Systems 2026.6.1**：
 `C:\Program Files\NVIDIA Corporation\Nsight Systems 2026.6.1\target-windows-x64\nsys.exe`
-（`ncu` 目前**没装**，装好同样用这套机制跑）。
+和 **Nsight Compute 2026.4.1**：
+`C:\Program Files\NVIDIA Corporation\Nsight Compute 2026.4.1\target\windows-desktop-win7-x64\ncu.exe`
+（两个都能用下面这套机制以管理员跑）。
 
 已配置好一个**最高权限计划任务**，调用它**不需要每次弹 UAC**（2026-12-30 建立并验证）：
 
@@ -226,8 +228,9 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 - 注意：这些脚本/参数文件在 `%TEMP%\opencode\`（**不是仓库内**，任务里登记的绝对路径），临时目录被清理后需重注册。
   `nsys` 本身在非提权下也能跑；管理员权限是为 `ncu` 准备的（读 GPU 性能计数器要管理员令牌，否则报 `ERR_NVGPUCTRPERM`）。
 
-**已验证的局限（别误判）**：以管理员身份跑 nsys 后，`vsaji` / libaji 的 RIFE 推理 kernel 依然抓不到
-（只有 `k_fill_plane`/`k_rife_consts`）——libaji 用 `cuGetProcAddress` 动态取函数指针绕开了 CUPTI 的 API 钩子，
+**已验证的局限（别误判）**：以管理员身份跑 nsys **或 ncu**，`vsaji` / libaji 的 RIFE 推理 kernel 依然抓不到
+（nsys、ncu 都只看到 `k_fill_plane`/`k_rife_consts`；`ncu --graph-profiling node|graph` 全量抓 20 个 kernel 也
+没有一个 RIFE 推理 kernel）——libaji 用 `cuGetProcAddress` 动态取函数指针绕开了 CUPTI 的 API 钩子，
 不是权限问题。详见 `docs\k7-aji-rife.md` §6.1.1。
 
 ### 构建入口速查

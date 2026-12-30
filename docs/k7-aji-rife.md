@@ -172,6 +172,66 @@ chain_1_rife_model=<code>
 - 授权：插件 MIT、引擎保留所有权利。仅本机自用时无顾虑；对外分发不要把 libaji 打进包里，
   让使用者自己按 vsaji 的脚本构建。
 
+### 6.1 RIFE 不能多 lane 并发（CPU 路径实测，2026-12-30）
+
+「RIFE 单对 ~8 ms 能不能用多 context/多 stream 的 lane 并发吃掉」的结论是**不能**，原因是
+libaji 的 RIFE native 内核整段捕获成 **per-context CUDA Graph**（`aji_cuda.dll` 里有
+`CUDA frame graph`、`captured updatable frame graph` 等字符串），一个 graph 实例无法被
+并行的 launch 交错，而且共享同一个 CUDA context 时 GPU 工作会排队。RTX 3080 / 1080p /
+rife_v414 native 实测（`C:\Users\benben\AppData\Local\Temp\opencode\aji_concurrency.py` 等，
+16 iters 均值）：
+
+| lanes | 每 pair 墙钟 | 每 lane 时间 | 有效吞吐 |
+|---|---|---|---|
+| 1 | 7.73 ms | 7.68 | 1.00× |
+| 2 | 14.62 ms | 14.56 | 1.01× |
+| 3 | 21.74 ms | 21.68 | 1.00× |
+| 4 | 28.89 ms | 28.81 | 1.00× |
+
+- 单 context 内 3 对排队（`aji_flush` 票据后 `aji_wait`）也是 8.11 ms/pair，无重叠。
+- 用 `cuEventRecord` 量两路 context 的 event 段：单独 8.2/8.4 ms，同时在飞时各 15.3 ms
+  ——两路互相排队，不是并行。
+- 两个**独立 CUDA context**（`cuCtxCreate`）更差：第二路几乎不工作。
+- 直接调 `aji_cuda.dll` 与走 `aji.dll` dispatcher 结果一致（1.01× / 1.06×）。
+- native=off（TensorRT 路径）跑不出来（`configure=0`、0 ms），不可作为对照。
+- **多进程（各自一个完整引擎 / 一个 CUDA context）同样不并行，反而更慢**：procs=1 10.75 ms/pair，
+  procs=2 20.35 ms/pair（per-proc 各 20.16/20.35），procs=4 38.96 ms/pair（`aji_multiproc.py`，
+  子进程依次初始化后用 ready/go 文件对齐起跑）。两条进程各有一个独立 CUDA context，仍互相排队
+  ——说明串行不是同进程共享 context 造成的，而是 libaji 的 RIFE native 运行本身在 GPU 上
+  没有可并发的空间（或整段一步跑完后才放行）。多开还会多出模型/引擎常驻显存，不划算。
+- 唯一实测有效的是 `aji_infer_rife_ids`：帧身份 ids 复用 b→下一对 a 的特征，7.7 → 7.2 ms/pair
+  （~6–8%，非流水线化）。`aji_rife_ids_supported() = 1`，但 vsaji 目前没接。
+- `aji_infer_rife_with_scene` 传 `scene=-1` 实测只花 0.67 ms 返回（异步），与 `aji.h` 里
+  「documented synchronous exception」的注释不符，靠 scene 读回不能省时间。
+- 附带结论：`aji_infer_rife_with_scene` 本身只花 ~0.1 ms（只是派发），8 ms 全在
+  `cuStreamSynchronize` 等 GPU 完成上。
+
+所以 RIFE 的 8 ms 是内核本征耗时，不是可被「多 lane」隐藏的等待。要做并发只能等上游把
+graph 拆成多个可并行的实例（或 native 内核内部去掉全局序列化），vsaji 侧能做的是：
+把 `aji_infer_rife_with_scene` 的调用换成 `aji_infer_rife_ids`（小收益）、以及保持单槽串行。
+
+#### 6.1.1 nvidia-smi / Nsight Systems / Nsight Compute 的附加证据
+
+- 连续跑 806 对、100ms 采样 nvidia-smi（`aji_util_probe.py`）：`utilization.gpu` 平均 **96%**、最高
+  100%；`utilization.memory` 52%；功耗平均 **265W**（最高 291W）；SM 频率 1880MHz。
+  即 RIFE 期间 GPU 确实一直有 kernel 在跑、而非「跑一下歇一下」。注意 `utilization.gpu`
+  只表示「至少一个 kernel 在跑」的时间占比，**不直接等于 SM 占用率**。
+- **Nsight Systems 抓不到 RIFE kernel（且与版本/权限无关）**：nsys 2025.6.3 内置 CUPTI 13.2，
+  驱动 13.4，诊断消息明确写了 `Installed CUDA driver version (13.4) is not supported … trace will be
+  collected using libraries for driver version 13.2`。升级到 **nsys 2026.6.1**、以及**以管理员身份**
+  （`NsightSystemsAdmin` 计划任务）重跑，结果完全一样。两种 `--cuda-graph-trace` 模式下
+  `CUPTI_ACTIVITY_KIND_KERNEL` 都只有 `k_fill_plane` / `k_rife_consts`，runtime API 里既没有
+  `cudaGraphLaunch` 也没有 `cuLaunchKernel`（20 对推理一个 launch 事件都不见），只有 23 次
+  `cuStreamSynchronize`（3 warmup + 20 对，时间跨度约 130ms ≈ 6.5ms/对，与墙钟吻合）。
+  → nsys 只能证明「host 在同步里等 GPU 完成」，给不了 kernel/SM 级结论。
+- **Nsight Compute 2026.4.1（已装）以管理员身份可跑，但仍抓不到 RIFE kernel**：
+  非提权时报 `ERR_NVGPUCTRPERM`；用 `NsightSystemsAdmin` 计划任务提权（该任务免 UAC）后
+  `--graph-profiling node` 和 `graph` 两种模式、`--kernel-name regex:.*` 全量抓 20 个 kernel，
+  都只有 `k_rife_consts` / `k_fill_plane`，没有 `gconv`/`warp`/`_rife_` 之类的推理 kernel。
+  → 和 nsys 同一个根因：libaji 通过 `cuGetProcAddress` 动态取函数指针绕过了 CUPTI 的 API 钩子
+  （nsys 抓到的 1281 次 `cuGetProcAddress_v2` 是旁证），**不是权限、也不是工具版本问题**。
+  SM 真实占用率因此仍拿不到（只能靠 nvidia-smi 的 `utilization.gpu` 间接看方向）。
+
 ## 7. mpv 侧：一个脚本、一条滤镜
 
 mpv 的 `vf_vapoursynth` 同时只能存在一个实例（`mpv-src/video/filter/vf_vapoursynth.c:582`
