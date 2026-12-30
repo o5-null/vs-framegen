@@ -119,17 +119,49 @@ copy /Y E:\code\dlssg-vfi\work\animejanai-inference\build-win\aji_cuda.dll ^
 - 端到端 vsaji（`bench_vsaji_real.py`，30 张真实帧 YUV420P8，k7sfunc.RIFE_AJI 4.14）：
   7.11 ms/输出帧（14.22 ms/pair）；合成慢变亮度输入此前为 6.53 ms/输出帧。
 
+## 第三轮：权重共享（WS）失败与按形状选变体（2026-12-31）
+
+### 权重共享（WS）实验：已回退
+
+把每个 tap 的权重块（KCH×COUTP halfs，8 KB）用 `cp.async` 双缓冲搬进 shared memory，各 warp
+从 smem 读 B 片段，避免 4 个 warp 各自从全局读同一份权重。
+
+- 正确性：输出哈希与基线一致（`F043FFD9585A29B59D9525610CFD0DF77DDE8C7756432AB7ABDFF43729F2554D`）。
+- 性能：1080p queue 20×10，随机 7.62 vs 7.20 ms/pair，真实 7.56 vs 7.09 ms/pair（变慢 5%）。
+- ncu（`k_gconv<64,64>`）：167.9 µs vs 139.6 µs；long scoreboard 51.7%→26.8%，但 smem
+  15.5 KB→31.9 KB 使 warps_active 46.8%→24.1%，且 `cp.async.cg` 绕过 L1（L1 hit 7.2%），
+  丢掉跨 CTA 的权重 L1 缓存收益，L2 流量没降（L2 66.6%）、tensor 50.7% vs 58.8%。
+- 结论：L1 已经缓存了共享权重，smem 暂存不划算；改动已全部回退，只保留前两轮优化。
+
+### 按层形状选变体（Ampere 列更新）
+
+新增 `sanity/native_gconv_bench.cu`（每形状 × 12 变体轮询多轮计时，取 min/med）。在 3080
+上发现若干 bucket 用 WR=2 变体（`k_gconv_rows`）明显更快，且所选变体 KCH 与 split-K 与默认
+完全一致（`ctas >= 2×SM` 均不 split），因此输出位精确。更新 `kGPick` Ampere 列：
+
+| bucket | 形状（1080p/4K） | 旧→新 | 实测 |
+| --- | --- | --- | --- |
+| `{32,48,1,0,0,b0,2,3}` | 96→96，240×136 | 1→4 | 0.072 vs 0.091 ms（-21%） |
+| `{16,48,2,0,0,b0/b2,2,3}` | 48→96 s2，480×272 / 960×544 | 1/-1→5 | 0.089 vs 0.104；0.368 vs 0.489 ms（-15%/-25%） |
+| `{32,64,2,0,0,b2/b0,3,3}` | 96→192 s2，240×136 / 960×544 | 新增 4 / 3 | 0.083 vs 0.109（-24%）；1.27 vs 1.74 ms（-27%） |
+
+- 验证：随机 1080p、真实 1080p/720p/4K 输出 SHA256 与旧版完全一致。
+- 1080p 真实数据引擎 A/B（queue 40，新旧交替 5 轮）：旧 min 7.68 / avg 8.24，新 min 6.84 /
+  avg 7.44 ms/pair（约 -10%）。
+- 端到端 vsaji（`bench_vsaji_real.py`）：7.15 ms/输出帧，正常。
+- `vsaji/patches/animejanai-rife-opt.patch` 已重新生成（只含 `src/native/`），`aji_cuda.dll`
+  已重编并部署到 `vsaji/dist/aji/`。
+
 ## 后续方向（未做）
 
 - 编码器：3→32 NCHW s2 专用 kernel（每帧 0.13–0.34 ms）与 32→16 phase2 融合
   （每帧 0.19 ms），合计约 0.3–0.5 ms/pair。
-- gconv：把权重按 tap 用 `cp.async` 搬进 shared memory 再由各 warp 读（4 个 warp 现在各自
-  从全局读同一份 B），或 warp specialization / K-major 权重布局（预期 tensor 利用率
-  59%→65–70%，但 smem 占用上升会降 occupancy，需实测）。
+- gconv：权重共享 smem 方案已实测失败（第三轮）；剩余方向是 warp specialization 或
+  K-major 权重布局（预期 tensor 59%→65–70%），以及为其它有收益的 bucket 继续更新变体表。
 - gather：s1/s2 仍 91.5% DRAM，可做行块 shared memory 缓存输入特征、减少重复读；
   RGB 的标量 `__ldg` 合并为 half2/half4；s1 提高每线程像素数。
 - 低层 block（s=8/4）网格欠填充（640p 时 waves 0.3–2）、ksplit 更激进；Ampere 上 WR=2 变体
-  实测无明确收益。
+  整网无明确收益，但按层形状分 bucket 后 3 个 bucket 明确更快（见第三轮，已启用）。
 - pre/post 与首/末卷积融合、`k_final` half2、残差卷积合并（小头）。
 - 4K 生产耗时（~30.7 ms）比 ncu kernel 合计（~24 ms）多 5–6 ms，疑似 copy engine D2D /
   主机开销，尚未定位。
