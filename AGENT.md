@@ -204,6 +204,32 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 或 `!analyze -v`。详情见 `docs\windbg-debug-tools-2026-12-15.md`。
 （此条取代此前文档里「本机无 cdb / windbg」的旧说法。）
 
+### 管理员运行 Nsight Systems / ncu（免 UAC）
+
+本机安装了 **Nsight Systems 2026.6.1**：
+`C:\Program Files\NVIDIA Corporation\Nsight Systems 2026.6.1\target-windows-x64\nsys.exe`
+（`ncu` 目前**没装**，装好同样用这套机制跑）。
+
+已配置好一个**最高权限计划任务**，调用它**不需要每次弹 UAC**（2026-12-30 建立并验证）：
+
+- 任务名：`NsightSystemsAdmin`（`RunLevel=Highest`，登录用户 `benben`，按需触发）。
+- 它运行 `C:\Users\benben\AppData\Local\Temp\opencode\nsys_wrapper.ps1`：读参数文件 `nsys_args.txt`
+  （首行是 exe 路径，其余行是参数），执行后输出到 `nsys_wrapper.out` / `.err`，退出码写 `nsys_wrapper.exit`。
+- 用法（推荐，封装在 `C:\Users\benben\AppData\Local\Temp\opencode\nsys-admin.ps1`）：
+
+  ```powershell
+  . C:\Users\benben\AppData\Local\Temp\opencode\nsys-admin.ps1
+  Invoke-NsysAdmin -Tool "<exe 全路径>" -Arguments @("profile","--trace=cuda","-o","C:\out","<被测程序>")
+  ```
+
+  或手写 `nsys_args.txt` 后 `schtasks /run /tn NsightSystemsAdmin`，再读输出文件。
+- 注意：这些脚本/参数文件在 `%TEMP%\opencode\`（**不是仓库内**，任务里登记的绝对路径），临时目录被清理后需重注册。
+  `nsys` 本身在非提权下也能跑；管理员权限是为 `ncu` 准备的（读 GPU 性能计数器要管理员令牌，否则报 `ERR_NVGPUCTRPERM`）。
+
+**已验证的局限（别误判）**：以管理员身份跑 nsys 后，`vsaji` / libaji 的 RIFE 推理 kernel 依然抓不到
+（只有 `k_fill_plane`/`k_rife_consts`）——libaji 用 `cuGetProcAddress` 动态取函数指针绕开了 CUPTI 的 API 钩子，
+不是权限问题。详见 `docs\k7-aji-rife.md` §6.1.1。
+
 ### 构建入口速查
 
 | 目标 | 命令 | 说明 |
