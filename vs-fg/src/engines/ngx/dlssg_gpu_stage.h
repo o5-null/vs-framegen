@@ -69,6 +69,17 @@ struct Stage : StageBase {
   int fieldWidth = 0;    // the clip's own motion field, which packMotion resamples from
   int fieldHeight = 0;
   bool hasMotion = false;
+
+  // Batch continuity of the NGX provider across frame requests (XeMfg and the DLSS-G runtimes).
+  // The provider pairs a new batch's current frame with the previous batch's current frame, so a
+  // request that continues the previous pair (next multiFrameIndex of the same pair, or index 1 of
+  // the pair whose prev is the last batch's cur) needs neither a seed pass nor a full re-batch. A
+  // hold, a cut or an out-of-order request clears this state and the next pair seeds again.
+  bool chainValid = false;
+  int64_t chainPairA = -1;  // source index of the pair's prev frame
+  int64_t chainPairB = -1;  // source index of the pair's cur frame
+  uint32_t chainPos = 0;    // multiFrameIndex the provider has produced up to
+  uint32_t chainCount = 0;  // multiFrameCount of that batch
 };
 
 // ---- device half (dlssg_gpu.cpp) ----

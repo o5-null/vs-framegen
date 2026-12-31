@@ -77,6 +77,15 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   }
   Stage* s = stage;
   std::lock_guard<std::mutex> guard(s->lock);
+  // Any path that does not hand the provider this pair's cur frame leaves its batch chain on an
+  // older frame; the next interpolated pair then has to seed again.
+  auto invalidateChain = [&] {
+    s->chainValid = false;
+    s->chainPairA = -1;
+    s->chainPairB = -1;
+    s->chainPos = 0;
+    s->chainCount = 0;
+  };
 
   const auto t0 = std::chrono::steady_clock::now();
   // Segment stamps for VDLSSG_TIMING: where the wall time of a resident frame goes (imports, the
@@ -120,6 +129,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // The tail: no frame after this one, so the source frame is held.
   if (fg::isTailFrame(data, srcA, group)) {
     resetHistoryOnHold(data);
+    invalidateChain();
     VSFrame* held = fg::holdSourceFrame(vsapi, core, data, plainA, slot, frameCtx);
     if (!held) {
       vsapi->freeFrame(plainA);
@@ -198,6 +208,7 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
                             needsMeasure ? &measure : nullptr, core, builtinAllowed);
 
   auto hold = [&](int fallback, const char* what) -> VSFrame* {
+    invalidateChain();
     VSFrame* out = nullptr;
     if (!fg::gpu::holdResidentFrame(*s, data, prev, pair.a, out, error)) {
       releaseImports();
@@ -239,39 +250,53 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return out;
   }
 
-  // Pass 1 seeds the history with prev, pass 2 interpolates cur against it. The two colour slots
-  // exist so the buffer the queue reads in pass 1 is not the one written for pass 2.
+  // The provider's batch model, mirrored from the CPU path's needSeed rule (ngx_generate.cpp):
+  // a seed pass (reset, count 1) stores prev as the batch's previous frame; a pair's first
+  // evaluation (index 1, reset off) copies cur and pairs the two; later indices of the same pair
+  // are single-output continuations of that batch. The old resident sequence seeded every output
+  // frame (index clamped to 1 with reset, so each pass restarted a whole batch) and let slots >= 2
+  // continue the seed's prev/prev batch instead of the pair's, which made XeMfg run a full batch
+  // per generated frame and produced duplicates of prev for those slots.
+  const uint32_t count = uint32_t(mult - 1);
+  const uint32_t index = uint32_t(haveCadence ? group.pos : slot);
+  const int64_t pairA = group.pairA;
+  const int64_t pairB = group.pairB;
+  const bool samePair = s->chainValid && s->chainCount == count && s->chainPairA == pairA &&
+                        s->chainPairB == pairB;
+  // Next intermediate index of the pair the provider already holds a batch for.
+  const bool continuation = samePair && index >= 2 && index <= count && index == s->chainPos + 1;
+  // First index of a new pair whose prev is the last batch's cur (already in the other slot).
+  const bool chainedPair = s->chainValid && s->chainCount == count && index == 1 &&
+                           s->chainPairB == pairA && s->chainPairB != s->chainPairA;
+  const bool needSeed = !(continuation || chainedPair);
   uint64_t cudaValue = 0;
   const bool sendMotion = s->hasMotion && haveFields;
-  if (!toColorBuffer(*s, prev, kColor0, format, error) ||
-      (sendMotion && !packMotion(*s, prevField, kMotion0, error)) || !signalFence(*s, error)) {
-    releaseImports();
-    releasePair(vsapi, pair);
-    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-    return nullptr;
-  }
-  cudaValue = s->fenceValue;
-
   fg::GenerateResult result;
   uint64_t signal1 = 0;
-  vdlssg::NgxSession::ResidentPass pass1;
-  pass1.reset = true;
-  pass1.colorSlot = kColor0;
-  pass1.motionSlot = kMotion0;
-  pass1.copyColor = true;
-  pass1.copyMotion = sendMotion;
-  pass1.multiFrameCount = uint32_t(mult - 1);
-  pass1.multiFrameIndex = 0;
-  // Slot 0 records pass 1, slot 1 pass 2. Pass 1 is submitted without waiting: the queue works
-  // through it while the host prepares the current frame's shared buffers and records pass 2, so
-  // only pass 2's wait remains on the host. Both slots are reused on the next pair, when
-  // beginSlot() waits for the previous submission on that slot (completed long ago by then).
-  pass1.cudaValue = cudaValue;
-  if (!s->session->residentRun(pass1, result, signal1, error, 0, true)) {
-    releaseImports();
-    releasePair(vsapi, pair);
-    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-    return nullptr;
+  // Ring slot 0 carries the asynchronous seed pass, slot 1 the awaited evaluation pass.
+  if (needSeed) {
+    if (!toColorBuffer(*s, prev, kColor0, format, error) ||
+        (sendMotion && !packMotion(*s, prevField, kMotion0, error)) || !signalFence(*s, error)) {
+      releaseImports();
+      releasePair(vsapi, pair);
+      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+      return nullptr;
+    }
+    vdlssg::NgxSession::ResidentPass seed;
+    seed.reset = true;
+    seed.colorSlot = kColor0;
+    seed.motionSlot = kMotion0;
+    seed.copyColor = true;
+    seed.copyMotion = sendMotion;
+    seed.multiFrameCount = 1;
+    seed.multiFrameIndex = 1;
+    seed.cudaValue = s->fenceValue;
+    if (!s->session->residentRun(seed, result, signal1, error, 0, true)) {
+      releaseImports();
+      releasePair(vsapi, pair);
+      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+      return nullptr;
+    }
   }
   stamp("toColor", segAt);
 
@@ -291,8 +316,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   pass2.motionSlot = kMotion1;
   pass2.copyColor = true;
   pass2.copyMotion = sendMotion;
-  pass2.multiFrameCount = uint32_t(mult - 1);
-  pass2.multiFrameIndex = uint32_t(haveCadence ? group.pos : slot);
+  pass2.multiFrameCount = count;
+  pass2.multiFrameIndex = index;
   pass2.cudaValue = cudaValue;
   if (!s->session->residentRun(pass2, result, signal2, error, 1, false)) {
     releaseImports();
@@ -301,6 +326,11 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
   stamp("pass2", segAt);
+  s->chainValid = true;
+  s->chainPairA = pairA;
+  s->chainPairB = pairB;
+  s->chainPos = index;
+  s->chainCount = count;
 
   if (result.suppressed) {
     resetHistoryOnHold(data);
