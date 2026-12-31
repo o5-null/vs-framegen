@@ -43,12 +43,41 @@ VFG 每帧日志（`user-data="log=true"`）显示每次 exact seek 后 VS 链�
 - 代价：落点只能到最近关键帧（±几帧~几秒），不再精确到目标时间；
   `exact` 之前的「精确跳 1 秒」语义也没了。
 
-## 后续（根治，未做）
+## 根治：interop mpv 补丁（已在 `vk-interop\mpv-src` 打完，2026-12-31）
 
-要既精确又快，需要在 mpv 里打 the-database/mpv 的 `skip-seek-pre-target` 类补丁：
-让 seek 目标前的帧在进 filter 链之前就丢弃。`dev\mpv` 用的是 shinchiro 官方构建修不了，
-只有自维护 mpv（`vk-interop\mpv-src` fork）能改；改完后 `Timeline.lua` / `input_uosc.conf`
-的 keyframe 改动可以回退到 `absolute+exact`。
+在自维护的 interop mpv（`vk-interop\mpv-src`，本包 `vk-interop\dev\mpv-playkit-resident`）
+里实现了「seek 目标前的帧在进 filter 链之前丢弃」，不再依赖关键帧 seek：
+
+- `filters/f_decoder_wrapper.c` / `.h`：新增 `mp_decoder_wrapper_set_skip_prefilter_pts()`。
+  `read_frame()` 输出到 `process_output_frame()` 之后、`mp_pin_in_write()` 之前，若
+  `mpframe.pts < skip_prefilter_pts - 0.005` 则丢弃（只保留最新一帧作为 EOF 回退，
+  防止解码到文件尾仍未到目标时 `video.c` 拿不到 saved_frame）。
+- `player/playloop.c`：`mp_seek()` 的 hr-seek 分支在原有
+  `mp_decoder_wrapper_set_start_pts()` 旁一并设置 skip 阈值（`hrseek_backstep` 时禁用），
+  非 hr-seek 分支清掉阈值；`reset_decoder()` 也会复位。
+- 效果：VFG 链再也不会处理关键帧→目标之间的中间帧；patch 前每次 exact seek 喂给
+  VS 链 ~3096 个输入帧，patch 后 soft reset → target reached 之间 0 输入帧。
+
+### 实测（`vk-interop\dev\mpv-playkit-resident`，`--hwdec=vulkan --vo=gpu-next`,
+### `MEMC_VFG_NV.vpy` Resident=2，`SEEK_FLAGS=absolute+exact`，seek_probe2.lua）
+
+| 目标 | 补丁前 seek→首帧推进 | 补丁后 seek→首帧推进 |
+|---|---|---|
+| 5s | 5706 ms | 1306 ms |
+| 8s | 4910 ms | 939 ms |
+| 3s | 3918 ms | 950 ms |
+| 10s | 3829 ms | 855 ms |
+
+补丁后剩余约 0.3–0.4s 是 hr-seek 起步 + 解码到目标（`skip_prefilter: target reached`
+距离 seek 约 30–170 ms），另有约 300ms 首帧进 VO / 显示同步开销。
+日志见 `.scratch\seek_lat\interop_unpatched.log` 与 `interop_patched.log`。
+
+### 配置回退
+
+因为 interop 包里的 mpv 已带补丁，`vk-interop\dev\mpv-playkit-resident\portable_config\`
+的 `Timeline.lua`（时间轴/章节点）与 `input_uosc.conf`（UP/DOWN ±1s）已回退为
+`absolute+exact` / 精确 ±1 秒。`mpv-playkit` 模板和 `dev\mpv`（shinchiro 官方构建，
+无补丁）仍保留关键帧 seek 缓解。
 
 ## 复现脚本
 
