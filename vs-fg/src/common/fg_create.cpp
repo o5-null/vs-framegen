@@ -1090,37 +1090,6 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   }
   data->camera = config.camera;
   if (data->log) FGLOG_I(FG_NS, "lanes=%d", config.lanes);
-  // resident: where the frames live. 0 = follow the clip (device if it is already on the GPU),
-  // 1 = CPU path only, 2 = require the device path. Whether this plugin's engine has a bridge at all
-  // is the profile's FG_RESIDENT; whether this build compiled it in is FG_RESIDENT_BUILD. An engine
-  // without one rejects the argument here instead of silently ignoring it.
-  int resident = 0;
-  {
-    int residentErr = 0;
-    const int64_t residentArg = vsapi->mapGetInt(in, "resident", 0, &residentErr);
-    if (residentErr == 0) {
-#ifndef FG_RESIDENT
-      fgError(vsapi, out, (FG_NS ": resident only applies to the engines with a GPU-resident bridge "
-                                   "(dlss and vfg); this plugin is " +
-                             std::string(engineName(engine)))
-                                .c_str());
-      if (data->mvNode) vsapi->freeNode(data->mvNode);
-      delete data;
-      vsapi->freeNode(node);
-      return;
-#else
-      if (residentArg < 0 || residentArg > 2) {
-        fgError(vsapi, out, (FG_NS ": resident must be 0 (follow the clip), 1 (CPU path only) or 2 "
-                                   "(require the GPU path), got " + std::to_string(residentArg)).c_str());
-        if (data->mvNode) vsapi->freeNode(data->mvNode);
-        delete data;
-        vsapi->freeNode(node);
-        return;
-      }
-      resident = int(residentArg);
-#endif
-    }
-  }
   // Detection notes are emitted after the create path is chosen (srOnly / onGpu): the GPU-resident
   // path runs scene/duplicate detection with its own device measurement, while cadence detection
   // only exists as k7-provided GPU_CADENCE frame properties there.
@@ -1194,6 +1163,20 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   std::string error;
   bool gpuResident = false;
   if (srOnly) {
+#ifdef FG_RESIDENT_BUILD
+    if (vsapi->getAPIVersion() >= VS_MAKE_VERSION(4, 3) &&
+        vsapi->getNodeResidency(node) == nrGPU) {
+      fgError(vsapi, out,
+              FG_NS ": super resolution (sr) needs the CPU path; put std.GPUDownload() before "
+                     "FrameGen or keep the clip off the GPU when sr is set");
+      if (data->mvNode) vsapi->freeNode(data->mvNode);
+      delete data;
+      vsapi->freeNode(node);
+      return;
+    }
+#endif
+    FGLOG_W(FG_NS,
+            "super resolution (sr) runs on the CPU path: plugin handles upload/download");
     // Nothing to interpolate: the SR session stands alone and builds itself on first use, the way
     // upscaleFrame acquires it. Building a frame generator here would open the engine, its proxy
     // and its device for a clip that never asks it for a picture.
@@ -1210,7 +1193,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     // fixes its colour model at create time.
 #ifdef FG_RESIDENT_BUILD
     bool gpuInput = false;
-    const bool onGpu = FG_RESIDENT_NS::canUse(vsapi, core, node, config, resident, error, gpuInput);
+    const bool onGpu = FG_RESIDENT_NS::canUse(vsapi, core, node, config, error, gpuInput);
     VDL_TRACE("create: canUse -> %d err=%s", int(onGpu), error.c_str());
     gpuResident = onGpu;
     if (!error.empty()) {
@@ -1219,6 +1202,13 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
       delete data;
       vsapi->freeNode(node);
       return;
+    }
+    if (onGpu) {
+      FGLOG_I(FG_NS, "GPU-resident path enabled: input frames stay on the device");
+    } else {
+      FGLOG_W(FG_NS,
+              "input frames are CPU resident; falling back to CPU path (plugin handles "
+              "upload/download)");
     }
     // The shared buffers hold packed 10-bit samples, so the engine's colour and output textures
     // have to be R10G10B10A2; the CPU path keeps RGBA16F.
@@ -1245,16 +1235,8 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     }
 #else
     const bool onGpu = false;
-    if (resident != 0) {
-      fgError(vsapi, out,
-              (FG_NS ": this build was compiled without the GPU-resident path (it needs the "
-                      "VapourSynth 4.3 headers and the CUDA toolkit); use resident=0 or a build that "
-                      "has it"));
-      if (data->mvNode) vsapi->freeNode(data->mvNode);
-      delete data;
-      vsapi->freeNode(node);
-      return;
-    }
+    FGLOG_W(FG_NS,
+            "this build has no GPU-resident path; using CPU path (plugin handles upload/download)");
 #endif
     data->session = Session::acquire(config, error);
     VDL_TRACE("create: acquire -> %p err=%s", (void*)data->session, error.c_str());
@@ -1271,7 +1253,7 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
     if (onGpu) {
       data->gpuStage = FG_RESIDENT_NS::createStage(data, core, error);
       if (!data->gpuStage) {
-        fgError(vsapi, out, (FG_NS ": resident: " + error).c_str());
+        fgError(vsapi, out, (FG_NS ": " + error).c_str());
         Session::release(data->session);
         if (data->mvNode) vsapi->freeNode(data->mvNode);
         delete data;
@@ -1283,28 +1265,12 @@ static void frameGenCreateImpl(const VSMap* in, VSMap* out, void* userData, VSCo
   }
 
   if (!srOnly) {
-    const bool gpuPath = gpuResident || resident == 2;
+    const bool gpuPath = gpuResident;
     if (gpuPath) {
-      // The GPU-resident filters measure scene cuts and duplicates on the device (gpu::measurePair)
-      // when GPU_SCENE frame properties are absent, so scene_threshold/duplicate_threshold are not
-      // ignored; only cadence_threshold has no built-in GPU detection.
-      if (sceneProvided && sceneArg > 0.0) {
+      if (data->log) {
         FGLOG_I(FG_NS,
-                "scene_threshold=%.3f on the GPU-resident path: scene/duplicate detection uses "
-                "the built-in GPU measurement unless k7 GPU_SCENE frame properties are present",
-                sceneArg);
-      }
-      if (resident != 2 && data->log) {
-        FGLOG_I(FG_NS,
-                "GPU-resident path selected: scene/duplicate detection uses the built-in GPU "
-                "measurement unless k7 GPU_SCENE properties are present; cadence detection needs "
-                "k7 GPU_CADENCE properties");
-      }
-      if (data->cadenceThreshold > 0.0) {
-        FGLOG_W(FG_NS,
-                "warning: cadence_threshold=%.3f is ignored on the GPU-resident path; cadence "
-                "detection comes from k7 (GPU_CADENCE) frame properties",
-                data->cadenceThreshold);
+                "GPU-resident detection: scene/duplicate use built-in GPU measurement unless k7 "
+                "GPU_SCENE properties are present; cadence uses k7 GPU_CADENCE properties");
       }
     } else if (data->log && (data->sceneThreshold > 0.0 || data->cadenceThreshold > 0.0)) {
       FGLOG_I(FG_NS, "built-in detection on the CPU path: scene=%.3f cadence=%.3f",

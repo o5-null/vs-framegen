@@ -1,5 +1,10 @@
 # vvfg 的 GPU 驻留路径（VapourSynth 4.3 / Vulkan ↔ CUDA 零拷贝）
 
+> **2027-01-01 迁移说明**：插件已去掉 `resident` 参数，改为按输入帧是否 `gpu_resident`
+> 自动选 CPU/GPU 路径；链头上传由脚本 `std.GPUUpload` / `k7f.VPY_GPU_CHAIN.head()` 负责。
+> 下文历史记录中的 `resident=0/1/2` 是迁移前语义，现行结构与验证见根工作区
+> `docs/gpu-frame-chain-detection-2027-01-01.md`。
+
 日期：2026-12-09
 
 ## 结论

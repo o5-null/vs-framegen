@@ -31,17 +31,11 @@ namespace gpu {
 
 struct Stage;
 
-// Applies the `resident` parameter to this clip.
-//
-//   resident = 0 (default): keep the frames on the device when the clip already lives there;
-//   resident = 1: always use the CPU path, and fail when the clip is GPU resident;
-//   resident = 2: require the GPU path, and fail when it is not available.
-//
-// Sets `error` when the request cannot be honoured. It sees the whole configuration, because the
-// bridge's own limits (HDR transfers, RGBS, super resolution, camera motion) are the reason a device
-// path can be impossible, and the message has to name the option that blocks it.
+// Decides the path from the input clip: a CPU clip uses the CPU path (gpuInput=false, returns
+// false with an empty error); a GPU resident clip must take the GPU-resident path and returns
+// true, or sets `error` naming the option that blocks the device path.
 bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
-            int resident, std::string& error, bool& gpuInput);
+            std::string& error, bool& gpuInput);
 
 // Builds the CUDA side: the session's shared buffers imported, timeline exported, kernels loaded.
 Stage* createStage(FilterData* data, VSCore* core, std::string& error);

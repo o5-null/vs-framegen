@@ -29,13 +29,11 @@ namespace gpu {
 
 struct Stage;
 
-// Applies the `resident` parameter to this clip.
-//
-//   resident = 0 (default): keep the frames on the device when the clip already lives there;
-//   resident = 1: always use the CPU path, and fail when the clip is GPU resident;
-//   resident = 2: require the GPU path, and fail when it is not available.
+// Decides the path from the input clip: a CPU clip uses the CPU path (gpuInput=false, returns
+// false with an empty error); a GPU resident clip must take the GPU-resident path and returns
+// true, or sets `error` naming the option that blocks the device path.
 bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
-            int resident, std::string& error, bool& gpuInput);
+            std::string& error, bool& gpuInput);
 
 // Builds the CUDA side: CUDA device matching the session's Vulkan device, timeline exported, the
 // session's upload/readback buffers imported, kernels loaded. Returns null and sets `error` when the

@@ -205,7 +205,7 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
       "scene_threshold:float:opt;duplicate_threshold:float:opt;cadence_threshold:float:opt;"
       "camera:int:opt;"
       "log:int:opt;force8bit:int:opt;preset:data:opt;"
-      "mode:int:opt;lanes:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;resident:int:opt;provider:data:opt;anr_flow:data:opt;"
+      "mode:int:opt;lanes:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;provider:data:opt;anr_flow:data:opt;"
       "lsfg_perf:int:opt;lsfg_fp16:int:opt;lsfg_flow:float:opt;"
       "lsfg_color_space:data:opt;lsfg_transfer:data:opt;lsfg_dll:data:opt;"
       "lsfg_model:data:opt;lsfg_lossless_dll:data:opt;lsfg_vkd3d:data:opt;lsfg_cache_dir:data:opt;lsfg_crop:data:opt;"
@@ -234,7 +234,7 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
         "scene_threshold:float:opt;duplicate_threshold:float:opt;cadence_threshold:float:opt;"
         "camera:int:opt;"
         "log:int:opt;force8bit:int:opt;preset:data:opt;"
-        "mode:int:opt;lanes:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;resident:int:opt;provider:data:opt;anr_flow:data:opt;"
+        "mode:int:opt;lanes:int:opt;sr:data:opt;sr_order:int:opt;sr_sharpness:float:opt;sr_preset:data:opt;provider:data:opt;anr_flow:data:opt;"
         "lsfg_perf:int:opt;lsfg_fp16:int:opt;lsfg_flow:float:opt;"
         "lsfg_color_space:data:opt;lsfg_transfer:data:opt;lsfg_dll:data:opt;"
         "lsfg_model:data:opt;lsfg_lossless_dll:data:opt;lsfg_vkd3d:data:opt;lsfg_cache_dir:data:opt;lsfg_crop:data:opt;"
@@ -248,9 +248,9 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI
                    "warning: the core reports API %d.%d, older than the 4.3 (VapourSynth R82) "
                    "this build's GPU-resident path needs: 'vnode:all' does not exist before it, and "
                    "a core that does not know that modifier refuses to register FrameGen at all. "
-                   "Registering the CPU path instead; no frame stays on the GPU and resident= is "
-                   "unavailable in this process. Use a VapourSynth built from R82 or newer to keep "
-                   "frames device resident.", coreApi >> 16, coreApi & 0xffff);
+                   "Registering the CPU path instead; no frame stays on the GPU in this process. Use a "
+                   "VapourSynth built from R82 or newer to keep frames device resident.",
+                   coreApi >> 16, coreApi & 0xffff);
       std::fflush(stderr);
     }
     vspapi->registerFunction("FrameGen", cpuArgs, cpuReturn, frameGenCreate, nullptr, plugin);

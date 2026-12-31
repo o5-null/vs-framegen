@@ -39,18 +39,11 @@ struct Probe {
   bool exportable = false;  // the Vulkan device can hand memory and semaphores to CUDA
 };
 
-// Applies the `resident` parameter to this clip.
-//
-//   resident = 0 (default): keep the frames on the device when the clip already lives there;
-//   resident = 1: always use the CPU path, and fail when the clip is GPU resident (its planes
-//                 cannot be read from the host, so there is no CPU path that could work);
-//   resident = 2: require the GPU path, and fail when it is not available.
-//
-// Sets `error` when the request cannot be honoured. It sees the whole configuration, because a
-// bridge may find that some option makes the device path impossible (a motion field size it cannot
-// pack, a format it does not convert) and has to say which.
+// Decides the path from the input clip: a CPU clip uses the CPU path (gpuInput=false, returns
+// false with an empty error); a GPU resident clip must take the GPU-resident path and returns
+// true, or sets `error` naming the option that blocks the device path.
 bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
-            int resident, std::string& error, bool& gpuInput);
+            std::string& error, bool& gpuInput);
 
 // Builds the CUDA side: session lane prepared, timeline exported, kernels loaded. Returns null and
 // sets `error` when the device cannot be matched or a resource could not be created.

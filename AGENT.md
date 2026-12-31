@@ -249,8 +249,8 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 | 目录 | 路径 | 形态 | 属于哪条路径 |
 | --- | --- | --- | --- |
-| `dev\mpv\` | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`，shinchiro 官方 mpv 构建，无 playkit 原生滤镜） | **playkit-pre 主线 / CPU 驻留**：`Resident=0`（默认），VS 交 CPU 帧；`dev\sync.cmd` 同步 k7sfunc 工作树，`mpv-playkit-build.bat d` 整体镜像覆盖 |
-| `vk-interop\dev\mpv-playkit-resident\` | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident` | 全驻留测试包（约 1.5 GB，`PACK_INFO.json name=mpv-playkit-resident`）：interop mpv（Vulkan/D3D11 互操作分支）+ 带 GPU 驻留补丁的 VapourSynth R82 + 自建 FFmpeg PR #24316 | **实验性 VK 互操作 / GPU 驻留**：只启用 DLSS-G 与 VFG 两个 vpy，默认 `Resident=2`（链头 `GPUUpload`、链尾不回读，GPU 帧直交给 interop mpv 的 Vulkan VO）；由 `vk-interop\build.ps1` 构建同步，**不打 zip**，`dist\` 保持空 |
+| `dev\mpv\` | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`，shinchiro 官方 mpv 构建，无 playkit 原生滤镜） | **playkit-pre 主线 / 官方 R82 宿主**：模板链头 `VPY_GPU_CHAIN.head()` 自动上传 GPU 帧并保持整链在显存，官方宿主边界自动回读；已无 `Resident` 参数；`dev\sync.cmd` 同步 k7sfunc 工作树，`mpv-playkit-build.bat d` 整体镜像覆盖 |
+| `vk-interop\dev\mpv-playkit-resident\` | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident` | 全驻留测试包（约 1.5 GB，`PACK_INFO.json name=mpv-playkit-resident`）：interop mpv（Vulkan/D3D11 互操作分支）+ 带 GPU 驻留补丁的 VapourSynth R82 + 自建 FFmpeg PR #24316 | **实验性 VK 互操作 / GPU 驻留**：只启用 DLSS-G 与 VFG 两个 vpy，GPU 帧直交给 interop mpv 的 Vulkan VO；模板同样用 `VPY_GPU_CHAIN.head()` 上传、链尾不回读；由 `vk-interop\build.ps1` 构建同步，**不打 zip**，`dist\` 保持空 |
 
 不要把 `dev\mpv` 当成互操作包，也不要把 `vk-interop\dev\mpv-playkit-resident` 当成主线包；两者的 mpv、VS、FFmpeg 都不同。
 
@@ -258,10 +258,10 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 | 概念 | 含义 | 插件/脚本路径 | 构建产物路径 | 测试包路径 | 关键入口 |
 | --- | --- | --- | --- | --- | --- |
-| **CPU 驻留**（playkit-pre 主线） | 插件走 CPU 帧：VS 交 CPU 帧，插件上传→生成→回读；`Resident=0` | `vs-fg\src\*`（含 `dlssg_gpu.cpp` 的 import/upload/readback 分支）；`k7sfunc\src\k7sfunc\mod_vpy.py`、`mod_framegen.py`；模板 `k7sfunc\mpv\portable_config\vs\MEMC_*.vpy` | `vs-fg\bin\`（`vdlssg.dll`/`vvfg.dll`/…）；`vsaji\dist\aji\` | `dev\mpv\`（`vsdlssg` 档位）；`mpv-playkit\dist\stage\` / `repos\dist\` 的 `vsdlssg` 档位包 | `FRAMEGEN_VPY(..., resident=0)`；测试脚本 `test\official-mpv-longplay.ps1 -Vpy _r82_cpu_dlssg.vpy` |
-| **GPU 驻留 / VK 互操作**（实验） | 帧在显存里：VS `vnode:all`/`vnode:gpu` + GPU 帧，宿主接 GPU 帧；`Resident=1/2` | `vs-fg\src\dlssg_gpu.cpp`、`vfg_gpu.cpp`、`vfg_bridge.cpp`、`vfg_bridge_gpu.cpp`、`vsgpu_cu.cpp`（Vulkan 导出/导入分支）；`vsaji\src\aji_gpu.cpp`、`aji_vs_gpu.cpp`、`aji_gpu_kernels.cu`；`vk-interop\vs-plugin\vsxexport.c` + `vsx_ring.h`；`vk-interop\mpv-src\video\filter\vf_vapoursynth*.c`、`vf_vsgpu*.c` | `vk-interop\dev\mpv-playkit-resident\vs-plugins\vsxexport.dll` 等；`vk-interop\mpv-src\build-interop\mpv.exe`；`vs-fg\bin\` 的 GPU 分支 DLL | `vk-interop\dev\mpv-playkit-resident\`（`Resident=2`，只留 `MEMC_DLSSG_NV.vpy`/`MEMC_VFG_NV.vpy`）；另见 `vk-interop\dev\mpv-playkit-resident\portable_config\vs\` | `FRAMEGEN_VPY(..., resident=1|2, stack=True)` + `vs.core.std.GPUUpload`/`GPUDownload`；测试脚本 `MEMC_DLSSG_NV.vpy`/`MEMC_VFG_NV.vpy`；`vk-interop\build.ps1` |
+| **CPU 路径**（playkit-pre 主线） | 输入为 CPU 帧：VS 交 CPU 帧，插件内部上传→生成→回读并打 fallback warning | `vs-fg\src\*`（含 `dlssg_gpu.cpp` 的 import/upload/readback 分支）；`k7sfunc\src\k7sfunc\mod_vpy.py`、`mod_framegen.py`；模板 `k7sfunc\mpv\portable_config\vs\MEMC_*.vpy` | `vs-fg\bin\`（`vdlssg.dll`/`vvfg.dll`/…）；`vsaji\dist\aji\` | `dev\mpv\`（`vsdlssg` 档位）；`mpv-playkit\dist\stage\` / `repos\dist\` 的 `vsdlssg` 档位包 | `FRAMEGEN_VPY(...)` / `AJI_VPY(...)`（无 `resident/stack`）；测试脚本 `test\official-mpv-longplay.ps1 -Vpy _r82_cpu_dlssg.vpy` |
+| **GPU 帧路径 / VK 互操作**（实验） | 帧在显存里：VS `vnode:all`/`vnode:gpu` + GPU 帧，宿主接 GPU 帧；模板链头 `VPY_GPU_CHAIN.head()` 自动上传 | `vs-fg\src\dlssg_gpu.cpp`、`vfg_gpu.cpp`、`vfg_bridge.cpp`、`vfg_bridge_gpu.cpp`、`vsgpu_cu.cpp`（Vulkan 导出/导入分支）；`vsaji\src\aji_gpu.cpp`、`aji_vs_gpu.cpp`、`aji_gpu_kernels.cu`；`vk-interop\vs-plugin\vsxexport.c` + `vsx_ring.h`；`vk-interop\mpv-src\video\filter\vf_vapoursynth*.c`、`vf_vsgpu*.c` | `vk-interop\dev\mpv-playkit-resident\vs-plugins\vsxexport.dll` 等；`vk-interop\mpv-src\build-interop\mpv.exe`；`vs-fg\bin\` 的 GPU 分支 DLL | `vk-interop\dev\mpv-playkit-resident\`（只留 `MEMC_DLSSG_NV.vpy`/`MEMC_VFG_NV.vpy`）；另见 `vk-interop\dev\mpv-playkit-resident\portable_config\vs\` | `VPY_GPU_CHAIN.head()` + `std.GPUUpload`（链尾不手动 `GPUDownload`，由宿主边界处理）；测试脚本 `MEMC_DLSSG_NV.vpy`/`MEMC_VFG_NV.vpy`；`vk-interop\build.ps1` |
 
-判定规则与失败形态见下文「两条路径：CPU 主线 vs VK 互操作（不要混为一谈）」——测试报告必须写明宿主、`Resident`、脚本名。
+判定规则与失败形态见下文「两条路径：CPU 主线 vs VK 互操作（不要混为一谈）」——测试报告必须写明宿主、输入帧路径（CPU / GPU 链）、脚本名。
 
 ## 两条路径：CPU 主线 vs VK 互操作（不要混为一谈）
 
@@ -269,17 +269,17 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 报问题之前先确定自己在哪条路径上；两条路径的失败原因、宿主要求、验收方法都不一样，
 把一条上的现象套到另一条上做结论是最常见的误判来源。
 
-| | CPU 主线 | VK 互操作（GPU 常驻） |
+| | CPU 路径 | GPU 帧路径 / VK 互操作（GPU 常驻） |
 | --- | --- | --- |
-| 对应脚本选项 | `Resident = 0`（默认） | `Resident = 1` / `Resident = 2` |
-| VapourSynth 要求 | API 4.2 即可（`FF_VAPOURSYNTH` 普通滤镜） | 必须 API 4.3 / VapourSynth R82（`vnode:all` 与 Vulkan GPU 帧，见 `frame_gen.cpp:220`、`dlssg_gpu.cpp:162`） |
-| k7sfunc 入口 | `FRAMEGEN_VPY(..., resident=0)`；`VPY_GPU_CHAIN.head/tail` 都不挂 | `VPY_GPU_CHAIN(1\|2)` → `chain.head()` 先 `std.VSUpload`、`chain.tail()` 按 1 回读 |
+| 路径选择 | 无 `Resident` 参数：插件按输入帧是否 `gpu_resident` 自动选路；CPU 帧进 CPU 路径并打 fallback warning | 输入 GPU 帧自动走 GPU 路径；模板开头 `VPY_GPU_ENV()` 检查核心能力，`VPY_GPU_CHAIN.head()` 链头 `std.GPUUpload` 上传一次，链尾不手动回读 |
+| VapourSynth 要求 | CPU 路径 API 4.2 即可（`FF_VAPOURSYNTH` 普通滤镜） | 必须 API 4.3 / VapourSynth R82（`vnode:all` 与 Vulkan GPU 帧，见 `frame_gen.cpp:220`、`dlssg_gpu.cpp:162`） |
+| k7sfunc 入口 | `FRAMEGEN_VPY(...)` / `AJI_VPY(...)`（无 `resident/stack`） | 同一入口；`k7f.VPY_GPU_CHAIN(env=VPY_GPU_ENV()).head(clip, ...)` 决定是否上传，`chain.tail()` 不再回读 |
 | 帧的形态 | VS 交 CPU 帧（YUV plane 指针），插件上传再生成再回读 | 帧已在显存里：`VapourSynth` 的 `VSVULKANAPI` / `VSVulkanExportedMemory` 导出的 Vulkan 资源 |
 | 插件侧实现 | `vs-fg/src/dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 import/上传/回读（`importFrame`/`importOutput`/`copyFrame`） | 同上文件的 Vulkan 导出导入分支（`getVulkanAPI`、`VSVulkanCoreInfo`、`addBorrow`、`VSVulkanExportedSemaphore`）；VFG 的镜像/IAT 补丁在 `vfg_bridge.cpp`、`vfg_bridge_gpu.cpp`，CU 侧辅助在 `vsgpu_cu.cpp` |
 | 属性来源 | 逐帧由插件自建 `_Duration`/`_AbsoluteTime`/色彩属性 | `k7sfunc.color_carrier()` 在链头把色度属性钉到每一帧；切镜/节奏检测由 k7 的 `GPU_SCENE` / `GPU_CADENCE` 在链上跑，插件只读帧属性 |
 | 宿主要求 | 任意 VS 宿主（mpv 的 `vf_vapoursynth`、python 直调） | 宿主必须能接 GPU 帧（interop mpv / `vsxexport`）；普通 `vf_vapoursynth` 会在边界隐式回读或报错 |
 | 典型日志 | `GPU YUV readback: N-bit packed`、`frame: n=... up_ms=/rb_ms=` | `import HIT memId=...`、`NGX initialised (nvngx=...)`、`different GPUs` 报错 |
-| 测试脚本 | `test/official-mpv-longplay.ps1 -Vpy _r82_cpu_dlssg.vpy`（及 `_r82_cpu_vfg.vpy`） | `-Vpy MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy`（`Resident` 由脚本内选项决定，默认 0） |
+| 测试脚本 | `test/official-mpv-longplay.ps1 -Vpy _r82_cpu_dlssg.vpy`（及 `_r82_cpu_vfg.vpy`） | `-Vpy MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy`（模板链头自动启用 GPU 帧链） |
 
 **判断规则**：
 
@@ -288,7 +288,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
   `VSVulkanExportedMemory` 句柄生命周期、`addBorrow` 借用计数一类问题；CPU 主线不涉及这些。
 - 退出时 `sm86_backend.dll` / NGX 相关的崩溃两台都有（见 `docs/vs-fg-refactor-r82-test-2026-12-12.md`
   第 4.4 节），不要据此判断是互操作泄漏。
-- 报告实验结果必须写明：宿主（自编译 mpv / 官方 mpv / python）、`Resident` 值、脚本名。
+- 报告实验结果必须写明：宿主（自编译 mpv / 官方 mpv / python）、输入帧路径（CPU / GPU 链）、脚本名。
   只说"DLSS-G 崩了"没有意义，四条组合（CPU/互操作 × 两个宿主）是完全不同的东西。
 
 ## 参数变更：重建会话，不拒绝（全局约定，2026-12-12）
@@ -302,7 +302,7 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 - `preset`（DLSS-G 模型层级，proxy 装机时钉进 `dlssg_sm86.ini`）
 - `sr`（开/关、目标尺寸、顺序）、源尺寸/目标尺寸/像素布局
-- 引擎切换、`resident` 模式、`gpu=`（选卡）、`force8bit`
+- 引擎切换、`gpu=`（选卡）、`force8bit`
 - `rgb10Backbuffer` / 色彩格式（特征创建时烘焙进纹理格式）
 
 **不触发重建的参数**（逐帧传参或帧属性）：
@@ -326,9 +326,9 @@ CI 上没有这个目录时退回仓库内 `.work\downloads` / `dist\out`。手�
 
 两份互不相同的测试播放器，**不要混用**；详见 `docs\dev-player.md`：
 
-- `dev\mpv\` —— playkit-pre 主线 / **CPU 驻留**（`Resident=0`、`PACK_INFO name=vsdlssg`）；更新：
+- `dev\mpv\` —— playkit-pre 主线 / 官方 R82 宿主（模板链头自动上传 GPU 帧、边界自动回读；`PACK_INFO name=vsdlssg`）；更新：
   `mpv-playkit-build.bat dev vsdlssg` + `dev\sync.cmd`（先 config 后 sync）。
-- `vk-interop\dev\mpv-playkit-resident\` —— 实验性 VK 互操作 / **GPU 驻留**（`Resident=2` 默认，仅
+- `vk-interop\dev\mpv-playkit-resident\` —— 实验性 VK 互操作 / GPU 驻留（interop mpv 直收 GPU 帧，仅
   `MEMC_DLSSG_NV`/`MEMC_VFG_NV`、不打 zip）；更新：`vk-interop\build.ps1`，见 `vk-interop\AGENTS.md`。
 - 对照表与两份包各自的内容/刷新方式见 `docs\dev-player.md`（或根目录表「两份本地播放器」「CPU 驻留 vs GPU 驻留」）。
 

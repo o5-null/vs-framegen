@@ -11,7 +11,7 @@ rem   target names : build only those targets (e.g. build.bat vvfg)
 rem
 rem The GPU-resident branch (vdlssg/vxessfg/vvfg) is picked automatically when VS_R82_INCLUDE
 rem has VSVulkan4.h and CUDA_PATH has cuda.h + nvcc.exe; without either the same sources build
-rem the CPU-only plugin and resident= is rejected at run time instead of being ignored.
+rem the CPU-only plugin registers the CPU clip signature.
 setlocal
 set ROOT=%~dp0
 

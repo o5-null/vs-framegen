@@ -76,32 +76,36 @@ bool waitFence(Stage& stage, uint64_t value, std::string& error) {
 // fitted camera needs the motion field on the host, which a resident clip never provides.
 static bool devicePathBlocker(const fg::Config& config, std::string& error) {
   if (config.srWidth != 0) {
-    error = "the GPU-resident path does not run with super resolution (sr); drop sr, or resident=1";
+    error = "the GPU-resident path does not run with super resolution (sr); keep sr clips on "
+            "the CPU path";
     return false;
   }
   if (config.camera >= 2) {
     error = "the GPU-resident path does not run with camera=2 or 3 (the field never reaches the "
-            "host, so the affine fit cannot run); use camera=0 or 1, or resident=1";
+            "host, so the affine fit cannot run); use camera=0 or 1";
     return false;
   }
   if (config.format.transfer == 16 || config.format.transfer == 18 || config.format.dolbyVision) {
     error = "the GPU-resident path does not run on HDR transfers (PQ/HLG): its kernels write "
-            "display-referred RGB; use resident=1";
+            "display-referred RGB; keep HDR clips on the CPU path";
     return false;
   }
   return true;
 }
 
 bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
-            int resident, std::string& error, bool& gpuInput) {
+            std::string& error, bool& gpuInput) {
   const fg::ColorFormat& format = config.format;
   gpuInput = false;
   const int api = vsapi->getAPIVersion();
   const bool apiOk = api >= VS_MAKE_VERSION(4, 3);
   if (apiOk) gpuInput = vsapi->getNodeResidency(node) == nrGPU;
 
+  // A CPU clip always uses the CPU path; the plugin uploads and reads back its frames itself.
+  if (!gpuInput) return false;
+
   bool exportable = false;
-  if (apiOk && gpuInput) {
+  if (gpuInput) {
     const VSVULKANAPI* vk = vsapi->getVulkanAPI();
     if (vk) {
       VSVulkanCoreInfo info{};
@@ -113,56 +117,19 @@ bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& co
   }
 
   const bool yuv = format.space == fg::ColorSpace::Yuv;
-  if (resident == 1) {
-    if (gpuInput) {
-      error =
-          "resident=1 asks for the CPU path, but this clip's frames are GPU resident (the clip was "
-          "built on a GPU output): their planes cannot be read from the host, so no CPU path "
-          "exists. Drop resident, or put std.GPUDownload() after this filter";
-      return false;
-    }
-    return false;
-  }
-  if (resident == 2) {
-    if (!apiOk) {
-      error = "resident=2 needs VapourSynth API 4.3 (Vulkan GPU frames), and this core reports " +
-              std::to_string(api >> 16) + "." + std::to_string(api & 0xffff);
-      return false;
-    }
-    if (!gpuInput) {
-      error =
-          "resident=2 needs a GPU resident clip: put std.SetFrameProp(clip, \"_Matrix\", "
-          "int=1) after a GPU-producing filter, or feed it a clip that already returns GPU frames";
-      return false;
-    }
-    if (!yuv) {
-      error = "resident=2 keeps frames on the device, which only the planar YUV path does; RGBS "
-              "input still needs the CPU path (drop resident)";
-      return false;
-    }
-    if (!exportable) {
-      error = "resident=2 needs a Vulkan device that can export memory and timeline semaphores to "
-              "CUDA, and this one cannot";
-      return false;
-    }
-    if (!devicePathBlocker(config, error)) return false;
-    return true;
-  }
-
-  // resident=0, auto: follow the clip. A GPU clip has to take the GPU path; it is not a preference.
-  if (gpuInput && !yuv) {
+  if (!yuv) {
     error = "this clip's frames are GPU resident but not planar YUV, and RGBS only has a CPU path; "
-            "put std.GPUDownload() after FrameGen, or convert before it";
+            "put std.GPUDownload() before FrameGen, or convert before it";
     return false;
   }
-  if (gpuInput && !exportable) {
+  if (!exportable) {
     error = "this clip's frames are GPU resident, and the Vulkan device cannot export memory or "
             "timeline semaphores to CUDA, so the interpolation cannot read them; add "
-            "std.GPUDownload() after FrameGen";
+            "std.GPUDownload() before FrameGen";
     return false;
   }
-  if (gpuInput && exportable && yuv && !devicePathBlocker(config, error)) return false;
-  return gpuInput && exportable && yuv;
+  if (!devicePathBlocker(config, error)) return false;
+  return true;
 }
 
 // ---- stage lifetime ---------------------------------------------------------------------------

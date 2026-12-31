@@ -1,6 +1,6 @@
 ---
 name: playkit-release-devmpv
-description: 在 E:\code\dlssg-vfi 工作区发布 mpv-playkit / k7sfunc / vs-framegen / vsaji 的 release，更新本地测试播放器 dev\mpv（playkit-pre 主线 CPU 驻留包），并分清与实验性 GPU 驻留包 vk-interop\dev\mpv-playkit-resident 的区别。触发词："发 release"、"发布"、"更新 dev/mpv"、"dev/mpv 更新"、"发布播放器包"、"playkit 发版"、"更新测试包"。
+description: 在 E:\code\dlssg-vfi 工作区发布 mpv-playkit / k7sfunc / vs-framegen / vsaji 的 release，更新本地测试播放器 dev\mpv（playkit-pre 主线官方 R82 宿主包），并分清与实验性 GPU 驻留包 vk-interop\dev\mpv-playkit-resident 的区别。触发词："发 release"、"发布"、"更新 dev/mpv"、"dev/mpv 更新"、"发布播放器包"、"playkit 发版"、"更新测试包"。
 ---
 
 # playkit 发布与 dev/mpv 更新
@@ -13,8 +13,8 @@ description: 在 E:\code\dlssg-vfi 工作区发布 mpv-playkit / k7sfunc / vs-fr
 
 | 包 | 路径 | 形态 | 更新方式 |
 |---|---|---|---|
-| playkit-pre 主线 / **CPU 驻留** | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`）；官方 shinchiro mpv 构建；`Resident=0` 默认 | `mpv-playkit-build.bat d vsdlssg`，随后 `dev\sync.cmd`（见 §2） |
-| 实验性 VK 互操作 / **GPU 驻留** | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident` | interop mpv（Vulkan/D3D11 互操作分支）+ 带 GPU 驻留补丁的 VS R82 + 自建 FFmpeg PR #24316；`PACK_INFO.json name=mpv-playkit-resident`；只 `MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy`，默认 `Resident=2` | `cd vk-interop; .\build.ps1`（默认 mpv）/ `-Target all`；**不打 zip**，`vk-interop\dist\` 保持空 |
+| playkit-pre 主线 / 官方 R82 宿主 | `E:\code\dlssg-vfi\dev\mpv` | `mpv-playkit-pre` 的 `vsdlssg` 档位包副本（`PACK_INFO.json name=vsdlssg`）；官方 shinchiro mpv 构建；模板链头自动上传、边界自动回读 | `mpv-playkit-build.bat d vsdlssg`，随后 `dev\sync.cmd`（见 §2） |
+| 实验性 VK 互操作 / GPU 驻留 | `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident` | interop mpv（Vulkan/D3D11 互操作分支）+ 带 GPU 驻留补丁的 VS R82 + 自建 FFmpeg PR #24316；`PACK_INFO.json name=mpv-playkit-resident`；只 `MEMC_DLSSG_NV.vpy` / `MEMC_VFG_NV.vpy`，模板链头自动上传、GPU 帧直交宿主 | `cd vk-interop; .\build.ps1`（默认 mpv）/ `-Target all`；**不打 zip**，`vk-interop\dist\` 保持空 |
 
 不要把 `dev\mpv` 当成互操作包；改 GPU 驻留代码/模板走 `vk-interop`，不要往 `dev\mpv` 覆盖。
 
@@ -53,7 +53,7 @@ description: 在 E:\code\dlssg-vfi 工作区发布 mpv-playkit / k7sfunc / vs-fr
 release + tag，`--notes` 走 `--generate-notes`；因此触发后必须按第 2–3 步用 `gh release edit --notes-file`
 把正文补成完整发布说明（含引擎包/上游更改）。只做本地 commit，不自动 push 到 GitHub（除非用户明确要求）。
 
-## 2. 更新 `dev\mpv`（playkit-pre 主线 / CPU 驻留）
+## 2. 更新 `dev\mpv`（playkit-pre 主线 / 官方 R82 宿主）
 
 `dev\mpv` 是 `vsdlssg` 档位包副本，**不进 git**（`.gitignore` 用 `/dev/*` 挡掉，只保留 `dev\sync.cmd`），
 随时可删可重建。构建期间先关掉 `dev\mpv\mpv.exe`（被占用会直接报错；镜像语义会删残留文件）。

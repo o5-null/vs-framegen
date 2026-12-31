@@ -1,11 +1,11 @@
 # 开发用播放器（dev\mpv 与 vk-interop\dev\mpv-playkit-resident）
 
 > 从根 `AGENT.md` 拆出的详细说明。根文件只留索引表；**两份播放器互不相同，不要混用**。
-> CPU 主线（playkit-pre）用 `dev\mpv\`；实验性 VK 互操作 / GPU 驻留用 `vk-interop\dev\mpv-playkit-resident\`。
+> 官方 R82 宿主（playkit-pre）用 `dev\mpv\`；实验性 VK 互操作 / GPU 驻留用 `vk-interop\dev\mpv-playkit-resident\`。
 
 本地有两份**互不相同**的测试播放器，不要混用（概要见根 `AGENT.md`「两份本地播放器」）：
 
-## 1. `dev\mpv\` —— playkit-pre 主线 / CPU 驻留
+## 1. `dev\mpv\` —— playkit-pre 主线 / 官方 R82 宿主
 
 `dev\mpv\` 是根下的一次性测试播放器：`mpv-playkit-pre` 的 `vsdlssg` 档位包完整副本
 （`mpv.exe`、VapourSynth R82、`Lib\site-packages\k7sfunc\`、`vs-plugins\` 下的帧生成插件与引擎包；
@@ -20,7 +20,9 @@ robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   
 
 `dev` 构建按 stage 内容整体覆盖 `dev\mpv`（镜像语义，上一版残留的文件会删掉），
 构建期间 `dev\mpv\mpv.exe` 被占用会直接报错，先关掉播放器再跑。
-这份是**CPU 主线（`Resident=0`）**用的包：VS 交 CPU 帧、插件上传后再回读。
+这份是**官方 R82 宿主（playkit-pre 主线）**用的包：模板开头 `VPY_GPU_CHAIN.head()` 在支持时用
+`std.GPUUpload` 上传一次并让整链留在 GPU 帧上，官方 R82 边界负责自动回读；插件已无 `resident`
+参数，收到 CPU 帧时走 CPU 路径并打 fallback warning。
 
 为什么不用 `测试环境\mpv-lazy`：那是上游 K7 包（Python 3.8、没有 k7sfunc 的补帧桥与 `k7f_*.lua`），
 `dev\mpv` 是本仓库自维护包的布局，能直接跑 `MEMC_*.vpy` + OSD 调参。
@@ -51,8 +53,8 @@ robocopy repos\dist\mpv-playkit-pre-<版本>-windows-x64-vsdlssg dev\mpv /MIR   
 `E:\code\dlssg-vfi\vk-interop\dev\mpv-playkit-resident\` 是全驻留测试包（约 1.5 GB，
 `PACK_INFO.json` 里 `name=mpv-playkit-resident`）：interop mpv（Vulkan/D3D11 互操作分支）
 + 带 GPU 驻留补丁的 VapourSynth R82 + 自建 FFmpeg（PR #24316）。只保留 DLSS-G 与 VFG 两个
-vpy 预设（`portable_config\vs\MEMC_DLSSG_NV.vpy`、`MEMC_VFG_NV.vpy`），默认 `Resident=2`：
-链头 `std.GPUUpload`，链尾不回读，GPU 帧直接交给 interop mpv 的 Vulkan VO。它由
+vpy 预设（`portable_config\vs\MEMC_DLSSG_NV.vpy`、`MEMC_VFG_NV.vpy`），模板用
+`VPY_GPU_CHAIN.head()` 链头 `std.GPUUpload`、链尾不回读，GPU 帧直接交给 interop mpv 的 Vulkan VO。它由
 `vk-interop\build.ps1` 构建/同步（`-Target mpv|engines|vsxexport|…`），**不打 zip**，`vk-interop\dist\` 保持空。
 用法与硬约束见 `vk-interop\AGENTS.md` 与 `vk-interop\agent.md`。
 
@@ -62,7 +64,7 @@ vpy 预设（`portable_config\vs\MEMC_DLSSG_NV.vpy`、`MEMC_VFG_NV.vpy`），默
 | --- | --- | --- |
 | 所属仓库 | `mpv-playkit`（playkit-pre 主线） | `vk-interop`（实验互操作） |
 | 更新命令 | `mpv-playkit-build.bat d vsdlssg` + `dev\sync.cmd` | `vk-interop\build.ps1`（默认 mpv；`-Target all` 全量） |
-| 帧路径 | CPU 驻留（`Resident=0`） | GPU 驻留（`Resident=1/2`，`Resident=2` 默认） |
+| 帧路径 | 模板链头自动上传、官方 R82 边界自动回读 | 模板链头自动上传、interop 宿主直收 GPU 帧（不回读） |
 | mpv 构建 | shinchiro 官方构建（无 playkit 原生滤镜） | interop 分支自构建 |
 | VS | 官方 R82 | R82 + GPU 驻留补丁（`vs-build82`） |
 | 预设/脚本 | `MEMC_ANR/DLSSG/FSR4/VFG/XESSFG/MVT_LQ` | 只 `MEMC_DLSSG_NV` / `MEMC_VFG_NV` |

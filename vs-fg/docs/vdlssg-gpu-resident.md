@@ -1,5 +1,10 @@
 # vdlssg 的 GPU 驻留路径（DLSS-G，无回读）
 
+> **2027-01-01 迁移说明**：插件已去掉 `resident` 参数，改为按输入帧是否 `gpu_resident`
+> 自动选 CPU/GPU 路径（CPU 帧打 fallback warning）；链头上传由脚本 `std.GPUUpload` /
+> `k7f.VPY_GPU_CHAIN.head()` 负责，链尾不再手动回读。下文历史记录中的 `resident=0/1/2`
+> 是迁移前语义，现行结构与验证见根工作区 `docs/gpu-frame-chain-detection-2027-01-01.md`。
+
 状态：**端到端跑通**（2026-12-09，16 帧验收 PASS）。下面是实现、实测数字、约束与已知问题。
 CPU 路径（`resident=0`）未改变，回归结果与 12-07 的基线逐帧一致。
 

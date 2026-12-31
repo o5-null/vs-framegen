@@ -1,5 +1,10 @@
 # k7 vpy 模板：开头显式环境检查 + 显式 GPU 链头尾（2027-01-01）
 
+> **后续更新**：同日后续重构已去掉全部 `Resident` 选项与模块 `resident/stack` 参数，
+> 模板开头用 `VPY_GPU_ENV()` 检查核心能力、`VPY_GPU_CHAIN(env=_Gpu_Env).head()` 自动上传
+> 链头，链尾不再手动 `GPUDownload`；插件按输入帧驻留自动选路。现行说明见
+> `docs/gpu-frame-chain-detection-2027-01-01.md`，本文保留上一轮设计记录。
+
 ## 背景
 
 VapourSynth R82（API 4.3）的 GPU 帧链标准写法是：链头 `std.GPUUpload` 一次、中间串任意 GPU 驻留处理、链尾 `std.GPUDownload` 一次（或 `Resident=2` 不回读直接交给 interop mpv）。

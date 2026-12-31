@@ -35,7 +35,7 @@ VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 con
 | `scene_threshold` | 0.12 | 只在源没有 `_SceneChange*` 属性时用：主判据仍是两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离；另在同一采样网格上算 Pearson 相关 `corr` 与平均亮度差 `mae`，当 `hog < threshold` 且非纯白闪光、`mae >= 0.10*(threshold/0.12)` 且 `corr <= 0.75*(0.12/threshold)` 时也判切镜（补回黑场/平涂特写/同方向结构切镜）。纯白均匀帧（std<1e-3 且 mean>0.9）不触发回退，避免闪光误判；`threshold<=0` 或 `>=1` 关闭检测（1.0 是测试里的关闭约定） |
 | `duplicate_threshold` | 0.005 | 重复帧判定：32px 块内亮度最大差低于它即复制前一帧、跳过引擎（`_DLSSGFallback=4`）。luma 归一化 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
 | `proxy_dir` | `<DLL 目录>\<引擎包目录>` | 引擎包目录 |
-| `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`，缺省 `sm86`），XeSS 专有（`xemfg`，缺省为 sm86 代理），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×；两条通道均支持 CPU 帧与 GPU 驻留 `Resident=2`），`xemfg` = MFGUnlocker.dll XeSS-FG provider（同类 Vulkan/D3D12 两通道、2–6×），见 `docs\vdlssg-mfg-provider.md` |
+| `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`，缺省 `sm86`），XeSS 专有（`xemfg`，缺省为 sm86 代理），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×；两条通道均支持 CPU 帧与 GPU 帧链——输入 GPU 帧自动走驻留路径），`xemfg` = MFGUnlocker.dll XeSS-FG provider（同类 Vulkan/D3D12 两通道、2–6×），见 `docs\vdlssg-mfg-provider.md` |
 | `gpu` | 0 | 适配器序号 |
 | `camera` | 0 | DLSS 专有（相机类型），其它引擎忽略 |
 | `preset` | 无（沿用引擎包） | DLSS 专有（`a`/`c`），其它引擎传了会报错；见 `docs\vdlssg-plugin.md` |
@@ -316,9 +316,11 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
 `newGPUVideoFrame`、`getExportableFrameFilter`、`createVideoFilterEx2` 的 `ffGPUOutput`），
 `vvfg` 现在能直接吃 GPU 帧、直接吐 GPU 帧，不改一行 CPU 路径。
 
-- **开关**：新增 `resident:int:opt`。0（默认）跟随剪辑：输入是 GPU 驻留帧就零拷贝，是 CPU 帧就
-  走原来的 CPU 路径且二进制行为不变；1 只要 CPU 路径，遇到 GPU 剪辑报错（GPU 平面没有主机映射，
-  不存在能读它的 CPU 路径）；2 要求 GPU 路径，CPU 剪辑报错并提示前面加 `std.GPUUpLoad()`。
+- **选路**：无 `resident` 参数，自动跟随输入帧驻留：输入是 GPU 驻留帧就零拷贝走设备路径，
+  是 CPU 帧就走原来的 CPU 路径并打一条 `input frames are CPU resident; falling back to CPU
+  path` warning（二进制行为不变）。GPU 剪辑在 CPU 路径无法读取（GPU 平面没有主机映射），
+  需要先在链头加 `std.GPUUpload` / `k7f.VPY_GPU_CHAIN.head()`；不支持的选项（如 `sr`）在
+  k7 的 `VPY_GPU_CHAIN` 检测层就保持在 CPU 路径。
 - **声明必须是 `clip:vnode:all;`**（入参与返回都是）。声明成 `vnode` 时核心会在调用前自动插入
   `std.GPUDownload`（`vscore.cpp` 对 `residency != All` 的入参就是这么做的），插件永远看不到 GPU
   帧；返回 `vnode` 却给 GPU 节点则直接 fatal。所以 GPU 构建注册 `vnode:all`、自己决定驻留，
@@ -422,7 +424,7 @@ VapourSynth R82 出了 API 4.3 的 GPU 帧互操作（`getVulkanAPI`、`getNodeR
 
 ## FlyHigh Engine
 
-`vflyhigh` 封装 [getflyhigh/flyhigh-engine](https://github.com/getflyhigh/flyhigh-engine)（Rust + wgpu，Vulkan/DX12 后端）：纯 CPU 路径，把 `RGBS` 或平面 YUV 打包成 RGBA8 经 C ABI 喂给 `flyhigh.dll`，`multi` 2–8 的任意相位由 `fh_session_mid(t)` 生成（同一对的多个 slot 共享一次 pair 阶段）。目前没有 GPU 驻留桥（不定义 `FG_RESIDENT`，`resident=` 会被核心拒绝）。
+`vflyhigh` 封装 [getflyhigh/flyhigh-engine](https://github.com/getflyhigh/flyhigh-engine)（Rust + wgpu，Vulkan/DX12 后端）：纯 CPU 路径，把 `RGBS` 或平面 YUV 打包成 RGBA8 经 C ABI 喂给 `flyhigh.dll`，`multi` 2–8 的任意相位由 `fh_session_mid(t)` 生成（同一对的多个 slot 共享一次 pair 阶段）。目前没有 GPU 驻留桥（不定义 `FG_RESIDENT`，不接受 GPU 帧链；k7 的 `VPY_GPU_CHAIN` 会把整条链保持在 CPU 路径）。
 
 - 引擎包：`flyhigh\flyhigh.dll`、`dxcompiler.dll`、`dxil.dll` 与 `flyhigh\models\flyhighfg2\`（`graph.json`、`flyhighfg.json`、`flyhighfg.bin`）；也认 `flyhigh\lib\flyhigh.dll`、`flyhigh\flyhighfg2\`、`flyhigh\models\` 等布局。插件默认找 `<DLL 目录>\flyhigh\`，`isProxyDir` 以 `flyhigh.dll` 为标记。
 - 加载：`LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` 动态加载，首次使用时校验 ABI（需 major=1、minor≥15）；不链接任何 GPU SDK。`tune_cache` 指向 `proxy_dir\tune_cache`，自动调优结果跨进程复用。

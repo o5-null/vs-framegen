@@ -27,7 +27,6 @@ Dup = 0.005      # 浮点，重复帧阈值（32px 块内亮度最大差），�
 Cadence = 0.0    # 浮点 0..1，一拍二/拍三节奏阈值；>0 时改由组调度处理重复帧（Dup 失效），0 关闭
 Force8 = False   # <True|False> 强制引擎按 8bit 处理
 Gpu = None       # 整数，显卡序号，0 为排序一号；None 跟随插件默认
-Resident = 0     # <0|1|2> 0 跟随 clip / 1 仅 CPU 路径 / 2 要求 GPU 驻留路径
 Pre_H = 0        # 整数，>0 时先把源预缩到这个高度再补帧
 Proxy = ""       # 字符串，引擎包目录（sm86 的 version.dll 等）；留空按 vs-plugins\dlss45 找
 Log = False      # <True|False> 每帧向 stderr 打一行 evaluate 耗时
@@ -58,6 +57,12 @@ if Sr and clip.format.id != vs.RGBS:
     # DLSS SR 只吃 RGBS；YUV 输入会被插件警告并跳过超分
     clip = core.resize.Bicubic(clip, format=vs.RGBS)
 
+# GPU 帧链头：R82 支持时上传一次，FrameGen 按输入帧驻留自动走 GPU 路径；链尾由宿主边界决定回读。
+if not Sr and clip.format.color_family == vs.YUV and hasattr(core.std, "GPUUpload"):
+    clip = core.std.GPUUpload(clip)
+    print("[VSFG_DLSSG] GPU frame chain enabled: engines=[vdlssg]", flush=True)
+
+
 kw = {}
 if Gpu is not None:
     kw["gpu"] = Gpu
@@ -80,7 +85,6 @@ out = core.vdlssg.FrameGen(
     preset=Preset,
     sr_preset=SrPreset,
     sr_sharpness=SrSharp,
-    resident=Resident,
     log=1 if Log else 0,
     **kw,
 )

@@ -853,7 +853,7 @@ struct LsfgSession::Impl : fg::HostSession {
         if (gpuMode) {
           // The MAKO Lossless.dll fallback has no exported buffers: the GPU-resident path needs the
           // official 4.0 shader set from lsfg-vk.dll.
-          error = "lsfg_model=4.0 GPU-resident path (Resident=1/2) needs the official 4.0 shaders in "
+          error = "lsfg_model=4.0 GPU-resident path needs the official 4.0 shaders in "
                   "lsfg-vk.dll: " + vkShaderError;
           return false;
         }

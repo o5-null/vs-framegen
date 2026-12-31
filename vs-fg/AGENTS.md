@@ -40,20 +40,23 @@ build.bat
 
 ## 两条帧路径（本仓库内）
 
-- **CPU 主线**（`Resident=1` 强制；`Resident=0` 自动且输入 clip 在 CPU 时走此路）：`dlssg_gpu.cpp` /
-  `vfg_gpu.cpp` 的 importFrame / copyFrame 上传回读分支，任意 VS 宿主（API 4.2 起）。
-- **GPU 驻留 / VK 互操作**（`Resident=2` 强制；`Resident=0` 自动且输入 clip 为 GPU 帧时走此路）：
-  `dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 Vulkan 导出导入分支
+插件已去掉 `resident` 参数：按输入 clip 的帧驻留位置自动选路，不接受脚本强制切路径。
+
+- **CPU 路径**（输入为 CPU 帧，或当前选项不支持 GPU 路径）：`dlssg_gpu.cpp` /
+  `vfg_gpu.cpp` 的 importFrame / copyFrame 上传回读分支，任意 VS 宿主（API 4.2 起）；
+  插件会打一条 `input frames are CPU resident; falling back to CPU path` warning。
+- **GPU 驻留 / VK 互操作**（输入为 GPU 帧，链头由脚本 `std.GPUUpload` / k7
+  `VPY_GPU_CHAIN.head()` 上传一次）：`dlssg_gpu.cpp`、`vfg_gpu.cpp` 的 Vulkan 导出导入分支
   （`getVulkanAPI`、`VSVulkanCoreInfo`、`addBorrow`、`VSVulkanExportedSemaphore`）、`vfg_bridge*.cpp`、
   `vsgpu_cu.cpp`；需要 API 4.3/R82 与能接 GPU 帧的宿主。
-- `Resident` 语义（见 `src\common\fg_create.cpp`）：`0`（默认）= 自动跟随 clip，GPU 帧强制走设备路径、
-  CPU 帧走 CPU 路径；`1` = 强制 CPU 路径；`2` = 强制 GPU 驻留路径。带 GPU 驻留桥的引擎
-  （`dlss`/`xess`/`vfg`/`lsfg`）接受该参数，其它引擎传入会报错；`dlss`（含 `provider=mfg`）与
-  `xess`（含 `provider=xemfg`）的 D3D12/Vulkan 两条 NGX 通道均支持 GPU 驻留；`lsfg` 的 3.1 与
-  4.0 官方 lsfg-vk 管线支持 GPU 驻留（4.0 MAKO 备用回退仅 CPU）。
+- 选路在 `src\common\fg_create.cpp`：带 GPU 驻留桥的引擎（`dlss`/`xess`/`vfg`/`lsfg`）看到 GPU
+  输入帧就走设备路径、CPU 帧走 CPU 路径；`dlss`（含 `provider=mfg`）与 `xess`（含
+  `provider=xemfg`）的 D3D12/Vulkan 两条 NGX 通道均支持；`lsfg` 的 3.1 与 4.0 官方 lsfg-vk
+  管线支持（4.0 MAKO 备用回退仅 CPU）。`dlss` 的 `sr` 与 `lsfg` 的 `lanes>1` 只支持 CPU 路径，
+  k7 的 `VPY_GPU_CHAIN` 会在链头前判定并让整链留在 CPU。
 
 判错方向时先读 `..\AGENT.md`「两条路径」与 `docs\vdlssg-gpu-resident.md` / `docs\vvfg-gpu-resident.md`。
-测试报告必须写清宿主、`Resident` 值、脚本名。
+测试报告必须写清宿主、输入帧路径（CPU / GPU 链）与脚本名。
 
 ## 运行与同步
 

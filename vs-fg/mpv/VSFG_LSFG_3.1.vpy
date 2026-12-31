@@ -31,7 +31,6 @@ Dup = 0.005              # 浮点，重复帧阈值（32px 块内亮度最大差
 Cadence = 0.0            # 浮点 0..1，一拍二/拍三节奏阈值；>0 时改由组调度处理重复帧（Dup 失效），0 关闭
 Force8 = False           # <True|False> 强制引擎按 8bit 处理
 Gpu = None               # 整数，显卡序号，0 为排序一号；None 跟随引擎包默认
-Resident = 0             # <0|1|2> 0 跟随 clip / 1 仅 CPU 路径 / 2 要求 GPU 驻留路径
 Pre_H = 0                # 整数，>0 时先把源预缩到这个高度再补帧
 Proxy = ""               # 字符串，Lossless Scaling 安装目录（或 lsfg 包目录）；留空按 vs-plugins\lsfg 找
 Log = False              # <True|False> 每帧向 stderr 打一行 evaluate 耗时
@@ -58,6 +57,12 @@ clip = video_in
 if Pre_H and clip.height > Pre_H:
     w = int(round(clip.width * Pre_H / clip.height / 2.0)) * 2
     clip = core.resize.Bilinear(clip, width=w, height=Pre_H)
+
+# GPU 帧链头：R82 支持时上传一次，FrameGen 按输入帧驻留自动走 GPU 路径；链尾由宿主边界决定回读。
+if clip.format.color_family == vs.YUV and hasattr(core.std, "GPUUpload"):
+    clip = core.std.GPUUpload(clip)
+    print("[VSFG_LSFG_3.1] GPU frame chain enabled: engines=[vlsfg]", flush=True)
+
 
 kw = {}
 if Gpu is not None:
@@ -92,7 +97,6 @@ out = core.vlsfg.FrameGen(
     duplicate_threshold=Dup,
     cadence_threshold=Cadence,
     force8bit=1 if Force8 else 0,
-    resident=Resident,
     log=1 if Log else 0,
     **kw,
 )

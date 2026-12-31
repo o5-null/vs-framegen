@@ -169,15 +169,18 @@ void destroyBufferImport(BufferImport* import) {
 }
 
 bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& config,
-            int resident, std::string& error, bool& gpuInput) {
+            std::string& error, bool& gpuInput) {
   const fg::ColorFormat& format = config.format;
   gpuInput = false;
   const int api = vsapi->getAPIVersion();
   const bool apiOk = api >= VS_MAKE_VERSION(4, 3);
   if (apiOk) gpuInput = vsapi->getNodeResidency(node) == nrGPU;
 
+  // A CPU clip always uses the CPU path; the plugin uploads and reads back its frames itself.
+  if (!gpuInput) return false;
+
   bool exportable = false;
-  if (apiOk && gpuInput) {
+  if (gpuInput) {
     const VSVULKANAPI* vk = vsapi->getVulkanAPI();
     if (vk) {
       VSVulkanCoreInfo info{};
@@ -189,60 +192,22 @@ bool canUse(const VSAPI* vsapi, VSCore* core, VSNode* node, const fg::Config& co
   }
 
   const bool yuv = format.space == fg::ColorSpace::Yuv;
-  if (resident == 1) {
-    if (gpuInput) {
-      error =
-          "resident=1 asks for the CPU path, but this clip's frames are GPU resident (the clip was "
-          "built on a GPU output): their planes cannot be read from the host, so no CPU path "
-          "exists. Drop resident, or put std.GPUDownload() after this filter";
-      return false;
-    }
-    return false;
-  }
-  if (resident == 2) {
-    if (!apiOk) {
-      error = "resident=2 needs VapourSynth API 4.3 (Vulkan GPU frames), and this core reports " +
-              std::to_string(api >> 16) + "." + std::to_string(api & 0xffff);
-      return false;
-    }
-    if (!gpuInput) {
-      error =
-          "resident=2 needs a GPU resident clip: put std.GPUUpload() before FrameGen (or feed it a "
-          "clip that already returns GPU frames)";
-      return false;
-    }
-    if (!yuv) {
-      error = "resident=2 keeps frames on the device, which only the planar YUV path does; RGBS "
-              "input still needs the CPU path (drop resident)";
-      return false;
-    }
-    if (!exportable) {
-      error = "resident=2 needs a Vulkan device that can export memory and timeline semaphores to "
-              "CUDA, and this one cannot";
-      return false;
-    }
-    return true;
-  }
-
-  // resident=0, auto: follow the clip. A GPU clip has to take the GPU path; it is not a preference.
-  if (gpuInput && !yuv) {
+  if (!yuv) {
     error = "this clip's frames are GPU resident but not planar YUV, and RGBS only has a CPU path; "
-            "put std.GPUDownload() after FrameGen, or convert before it";
+            "put std.GPUDownload() before FrameGen, or convert before it";
     return false;
   }
-  if (gpuInput && !exportable) {
+  if (!exportable) {
     error = "this clip's frames are GPU resident, and the Vulkan device cannot export memory or "
             "timeline semaphores to CUDA, so the interpolation cannot read them; add "
-            "std.GPUDownload() after FrameGen";
+            "std.GPUDownload() before FrameGen";
     return false;
   }
-  const bool gpuMode = gpuInput && exportable && yuv;
-  if (gpuMode && config.lanes > 1) {
-    error = "lanes>1 is not supported on the GPU-resident path (the session runs one lane); set "
-            "lanes=1 or use resident=1";
+  if (config.lanes > 1) {
+    error = "lanes>1 is not supported on the GPU-resident path (the session runs one lane); set lanes=1";
     return false;
   }
-  return gpuMode;
+  return true;
 }
 
 Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
