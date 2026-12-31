@@ -167,3 +167,51 @@ copy /Y E:\code\dlssg-vfi\work\animejanai-inference\build-win\aji_cuda.dll ^
   主机开销，尚未定位。
 - 若要真正到 5 ms，需要重构卷积分块/权重布局（例如 NCHW 权重转 K-major 以支持 LDG.128
   连续读取），单靠现有调参空间不够。
+
+## 第四轮：编码器并发/phase_stack、row-phase 扩到 F=8、late epilogue、s=1 快路径（2026-12-31）
+
+### 已实现并启用
+
+- **编码器双流并发**（`rife.cpp`）：帧 0 编码在主流、帧 1 编码在第二流（`s2`），用
+  `ev_in`/`ev_done` 事件同步，两帧 3→32/32→32 卷积并行；输入指针/时间步改用 pinned host
+  环形缓冲（`dt_host`，64 槽，`cudaHostAlloc`）异步 H2D，去掉每次同步。
+- **`phase_stack` 融合**（`gconv.h`/`gconv.cuh`/`gconv.cu`/`gconv_tile.inl`）：把编码器
+  两个 32→32 的权重拼成一次 `R=2`（`a.R = 2, a.phase_stack = 2`）单 kernel 计算，省一次
+  launch 与重复读输入；`k_gconv_rows` 的 epilogue 同步支持 `pstack`（修复过一处哈希不一致）。
+  `kGPick` 增加 `{32,32,1,0,1,0,1,1,{4,-1,-1}}` 行（32→32 R2 用变体 4）。
+- **row-phase 融合扩到 F=8**：`RowPhasePlan` 带 `kch`/`warps`，`k_row_phases<N,KCH,COUTP,WARPS>`
+  支持 `coutp==32`（KCH 32/64、WARPS=vrows(variant)）；1080p 下 4 组 row phases 合计 ~0.56 ms
+  （此前分离的 4 个 phase4 卷积合计 ~2.1 ms）。
+- **late epilogue**：`g_epi_vec()` 把残差加（r1/r2）与激活在从 smem 读回时统一做，卷积主循环
+  里跳过 epilogue；`k_gconv_rows` 同改。64→64 单层 1.55→1.07 ms。
+- **s=1 快路径**：`up_vec`/`up_flow` 在 `b.s == 1` 时直接单次 load，不做 4-tap 双线性；
+  `k_final` 与 gather NT=1 受益，位精确。
+
+### 实测（3080，1695 MHz 锁频 + 壁纸挂起，真实 1080p 帧 `rife1088_real01.f16`）
+
+- 输出 SHA256 与基线完全一致：
+  真实 `CE6AF0287CE3FABFD7904047CF67B69BA1019EE82E06461E9AE1F403B1264BBA`，
+  随机 `F043FFD9585A29B59D9525610CFD0DF77DDE8C7756432AB7ABDFF43729F2554D`。
+- `AJI_NATIVE_PROFILE=1` 合计 5.0–5.5 ms（本轮开始时 ~6.2–6.5 ms；第一轮基线 ~8.4 ms）。
+  典型分布：64→64 1.07、96→96 0.61、128→128 0.34、192→192 0.33、row phases 0.57、
+  gather s1 0.37 / s2 0.48 / s4 0.25 / s8 0.04、final 0.19、编码器 3→32 0.13×2 + 32→32/phase_stack
+  ~0.35×2。
+- 引擎 harness queue 20×10 中位约 6.5–7.0 ms/pair（当前桌面有 OpenChamber 等 GPU 占用，
+  波动较大）；端到端 vsaji（`bench_vsaji_real.py`，真实 1080p YUV420P8）7.37 ms/输出帧
+  （14.74 ms/pair，同环境）。
+- ncu（`ncu_gath_nt1.csv`/`ncu_final.csv`）：gather NT=1 368.6 µs，DRAM 读 107.8 MB +
+  写 133.4 MB（88.5% peak），L1 hit 67.4%，L2 71.3%，long scoreboard 58.0%，90.0M inst；
+  `k_final` 194.3 µs，DRAM 58.7%，warps_active 94.85%，long scoreboard 20.4%，75.7M inst
+  → 指令发射受限。
+
+### 尝试后回退/无效的实验
+
+- `prefetch.global.L1` 双缓冲流水：ptxas 已自动提前 LDG，SASS 无变化/中性；depth-2 更慢。
+- 打包 RGB（half4 交错 + pack kernel）：与原始持平（pack 约 0.1 ms 抵消 gather 收益，多 33 MB 显存）。
+- gather 跳过 RGB 的上下界实验（仅测量用，输出无效）：RGB 共占 ~0.71 ms（final 0.115、
+  s2 0.196、s4 0.072、s1 0.036、s8 0.008），但打包/对齐优化均无净收益。
+- split-K 目标改为 1×SM：输出哈希改变且变慢（6.82/6.32 vs 6.4–6.5），已回退 2×SM。
+- 成对 fp16 舍入（`__floats2half2_rn` 一次处理 2 通道）：哈希位精确，但 `k_final` 0.186 vs
+  0.198 ms（噪声内），无显著收益，已回退。
+- 编码器 3→32 NCHW s2 专用 kernel、gather NT=1 与 conv0 融合、64→64 occupancy 调优
+  （72 regs）等仍为未做的小项（每项预计 0.1–0.2 ms）。
