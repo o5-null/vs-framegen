@@ -51,7 +51,12 @@ DebugColors = None
 # 插帧开了画面却发灰/像没插。
 video_in = k7f.color_carrier(video_in)
 
-clip = core.std.GPUUpload(video_in) if Resident else video_in
+# 开头显式检查环境：R82 / API 4.3 才有 std.GPUUpload / std.GPUDownload（GPU 帧/互操作链的前提）；
+# 只检查本进程 VS 核心能力，不越界检查宿主（interop mpv / vsxexport 由宿主负责）
+_Gpu_Env = k7f.VPY_GPU_ENV()
+_Gpu_Chain = k7f.VPY_GPU_CHAIN(Resident, env=_Gpu_Env)
+Resident = _Gpu_Chain.resident
+clip = _Gpu_Chain.head(video_in, "vvfg")
 # 切镜检测：显式在这里跑，插件只读 _SceneChangeNext；失败会自动退回插件内建检测
 clip = k7f.GPU_SCENE(clip, scene_threshold=Scene, script_file=__file__) if Resident else clip
 # 节奏检测：一拍二 / 一拍三，插件据此跨组插值（帧数不变）
@@ -64,7 +69,7 @@ out = k7f.FRAMEGEN_VPY(
 	duplicate=0, cadence=Dup, pre_h=Pre_H, gpu=Gpu, log=Log,
 	stats=Stats, stack=bool(Resident),
 )
-out = core.std.GPUDownload(out) if Resident == 1 else out
+out = _Gpu_Chain.tail(out)
 # 调试叠加：右上角显示 SRC/GEN/HOLD/DUP + CUT/RUN；GPU 帧直接画，不打断驻留
 out = k7f.VPY_DEBUG_OVERLAY(out, colors=DebugColors, gpu=bool(Resident == 2)) if Debug else out
 
