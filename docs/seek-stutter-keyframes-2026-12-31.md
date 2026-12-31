@@ -79,7 +79,29 @@ VFG 每帧日志（`user-data="log=true"`）显示每次 exact seek 后 VS 链�
 `absolute+exact` / 精确 ±1 秒。`mpv-playkit` 模板和 `dev\mpv`（shinchiro 官方构建，
 无补丁）仍保留关键帧 seek 缓解。
 
+## CPU 版（`dev\mpv`，Resident=0）各引擎 seek 实测（2027-01-01）
+
+条件：`1920x816 30fps 阿哈角色PV`，`--hwdec=vulkan --vo=gpu-next --gpu-api=vulkan`，
+probe2 目标 5/8/3/10 秒各一次，去掉首次（冷启动套着 VapourSynth 懒初始化，FSR4 初始化约 16 s、
+LSFG 4.0 约 6.8 s、ANR 约 4.8 s、XESS 约 3.6 s、FLYHIGH 约 2 s）后的稳态 `SEEK_FRAME` 延迟：
+
+| 引擎（vpy 默认参数） | `absolute+keyframes`（当前 uosc 行为） | `absolute+exact`（uosc 原行为） |
+|---|---|---|
+| LSFG 3.1 | 127–151 ms | 181–477 ms |
+| LSFG 4.0 | 131–157 ms | 232–716 ms |
+| MVT_LQ | 155–205 ms | 332–865 ms |
+| RIFE AJI | 243–270 ms | 634–2212 ms |
+| VFG NV | 134–159 ms | 385–1463 ms |
+| ANR | 150–166 ms | 1108–4998 ms |
+| FLYHIGH | 165–274 ms | 2196–10058 ms |
+| FSR4 | 132–150 ms | 642–2677 ms |
+| XESSFG NV（sm86 代理） | 137–150 ms | 268–874 ms |
+| DLSSG NV（默认 mfg） | 当前包里无法初始化：`provider mfg: no candidate under dlss45 passed identity/version inspection` | 同左 |
+| DLSSG NV（`VDLSSG_PROVIDER=sm86`，Multi=3） | 139–157 ms | 327–1234 ms |
+
+原始日志：`.scratch\seek_lat\cpu_seek\*`；批跑脚本：`.scratch\seek_lat\run_cpu_engines.ps1`。
+
 ## 复现脚本
 
 `.scratch\seek_lat\`：`seek_probe2.lua`（绝对 seek，`SEEK_FLAGS` 环境变量选 flags）、
-`seek_probe3.lua`（相对 seek）、`run_probe.py`、`probe_vfg_log.py`。
+`seek_probe3.lua`（相对 seek）、`run_probe.py`、`probe_vfg_log.py`、`run_cpu_engines.ps1`。
