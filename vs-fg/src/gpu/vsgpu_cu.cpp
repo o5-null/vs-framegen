@@ -298,6 +298,11 @@ bool Kernels::load(Cu& cu, const std::wstring& cubinPath, std::string& error) {
   // 场景测量核是 vvfg 的 GPU 路径才用的；试点插件带的旧 cubin 里没有它，能缺省。
   if (cu.moduleGetFunction(&sceneMeasure, module, "scene_measure") != CUDA_SUCCESS)
     sceneMeasure = nullptr;
+  // lsfg 的黑边核同理：旧 cubin 缺省，vlsfg 在启用 lsfg_crop 时自行检查。
+  if (cu.moduleGetFunction(&rgbaPadBorder, module, "rgba_pad_border") != CUDA_SUCCESS)
+    rgbaPadBorder = nullptr;
+  if (cu.moduleGetFunction(&rgbaMaskBorder, module, "rgba_mask_border") != CUDA_SUCCESS)
+    rgbaMaskBorder = nullptr;
   return true;
 }
 
@@ -314,6 +319,8 @@ void Kernels::unload(Cu& cu) {
   yuvToRgba = nullptr;
   rgbaToYuv = nullptr;
   sceneMeasure = nullptr;
+  rgbaPadBorder = nullptr;
+  rgbaMaskBorder = nullptr;
 }
 
 std::wstring moduleDirectory(HMODULE self) {

@@ -307,6 +307,11 @@ struct Config {
   bool lsfgVkd3dGiven = false;
   std::wstring lsfgCacheDir;
   bool lsfgCacheDirGiven = false;
+  // Letterbox/pillarbox bars: pixels cropped from each side, "left,top,right,bottom". The bars are
+  // filled with the picture edge before the engine sees the frame (so the optical flow has no step
+  // to latch onto) and written back to black in the generated frames. Empty = no bars.
+  std::string lsfgCrop;
+  bool lsfgCropGiven = false;
   // GPU-resident path: the engine's colour and output textures are R10G10B10A2 instead of RGBA16F,
   // which is what the shared mid-buffers hold (4 bytes per pixel, 10 bits per channel). Set by
   // fg_create when the device path will run; the CPU path keeps the float default. A process runs

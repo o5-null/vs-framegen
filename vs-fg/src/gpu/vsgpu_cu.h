@@ -148,6 +148,8 @@ struct Kernels {
   CUfunction yuvToRgba = nullptr;
   CUfunction rgbaToYuv = nullptr;
   CUfunction sceneMeasure = nullptr;  // 可选：老 cubin 里没有，加载失败不算错
+  CUfunction rgbaPadBorder = nullptr;   // 可选：lsfg 黑边填充（老 cubin 里没有）
+  CUfunction rgbaMaskBorder = nullptr;  // 可选：lsfg 黑边置黑（老 cubin 里没有）
   bool load(Cu& cu, const std::wstring& cubinPath, std::string& error);
   void unload(Cu& cu);
 };

@@ -48,6 +48,7 @@ LSFG 专属参数（对应 lsfg-vk 全局/配置项；显式参数优先，其�
 | `lsfg_lossless_dll=<path>` | `VFG_LSFG_LOSSLESS_DLL` | `<lsfg_dll 所在目录>\Lossless.dll` | 仅 4.0 MAKO 备用路径使用：DXBC 着色器来源 DLL |
 | `lsfg_vkd3d=<path>` | `VFG_LSFG_VKD3D` | `<proxyDir>\libvkd3d-shader-1.dll`（存在则用），否则 `<vlsfg.dll 目录>\libvkd3d-shader-1.dll` | 仅 4.0 MAKO 备用路径缓存未命中时用来把 DXBC 翻译成 SPIR-V 的 `libvkd3d-shader-1.dll`（vkd3d 2.2）；缓存命中后不需要它 |
 | `lsfg_cache_dir=<path>` | `VFG_LSFG_CACHE_DIR` | `%LOCALAPPDATA%\vs-framegen\lsfg4-cache` | 仅 4.0 MAKO 备用路径的 SPIR-V 磁盘缓存根目录；每份 `Lossless.dll`（按大小/修改时间/路径哈希）一个子目录，内含 32 个 `.spv` 与 `manifest.txt`，32 个齐全即整目录命中 |
+| `lsfg_crop=<left,top,right,bottom>` | `VFG_LSFG_CROP` | 空（不处理） | 黑边裁切（像素）。输入前把画面边缘像素延展进黑边（pad），输出后把黑边写回纯黑（YUV 写视频黑/中性色度，RGBA 写 0），让 LSFG 运动场不再看到黑边阶跃、不产生朝黑边的矢量。四段非负整数逗号分隔；只作用于插值帧，源帧透传不变；会话缓存键包含该文本 |
 
 `lsfg_*` 只对 `vlsfg` 生效，传给其它引擎会得到明确报错。lsfg-vk 的呈现层参数
 （`pacing`、`override_present_mode`、`preserve_swapchain`）与 VS 插件无关，未暴露。

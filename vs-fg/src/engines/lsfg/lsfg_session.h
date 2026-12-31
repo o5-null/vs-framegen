@@ -6,6 +6,7 @@
 #pragma once
 
 #include "common/fg_types.h"
+#include "engines/lsfg/lsfg_border.h"
 
 #include <cstdint>
 #include <string>
@@ -38,6 +39,10 @@ class LsfgSession {
   uint64_t newStream();
   uint32_t width() const;
   uint32_t height() const;
+
+  // Black-bar crop (lsfg_crop): pixels cropped from each side. Both the CPU and GPU-resident paths
+  // pad the bars before the engine and mask them back to black on the generated frames.
+  BorderCrop borderCrop() const;
 
   // GPU-resident mode (config.vsVulkan): the session runs on the core's Vulkan device and exports
   // its upload/readback buffers to CUDA instead of mapping them on the host.

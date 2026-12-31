@@ -178,6 +178,29 @@ extern "C" __global__ void rgba_to_yuv(const unsigned int* in, int inPitchPixels
 
 // 一对源帧的场景测量：每 4 像素取一个亮度样本，算两帧的方向直方图、覆盖数与块内最大差。
 // 网格与 fg_scene.cpp 的 CPU 版本逐点一致（取整、钳位、9 个 bin、幅值门限 0.02）。
+// RGBA8 黑边处理（vlsfg 用）：光流输入前把黑边填成最近画面边缘像素（clamp/replicate），
+// 生成帧输出前把黑边写黑。每线程一像素；in-place 安全——有效矩形内的像素只读不写，黑边
+// 像素只写自己。
+extern "C" __global__ void rgba_pad_border(unsigned int* buf, int width, int height, int left,
+                                           int top, int right, int bottom) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height) return;
+  const int x1 = width - right - 1, y1 = height - bottom - 1;
+  if (x >= left && x <= x1 && y >= top && y <= y1) return;
+  const int sx = x < left ? left : (x > x1 ? x1 : x);
+  const int sy = y < top ? top : (y > y1 ? y1 : y);
+  buf[static_cast<size_t>(y) * width + x] = buf[static_cast<size_t>(sy) * width + sx];
+}
+
+extern "C" __global__ void rgba_mask_border(unsigned int* buf, int width, int height, int left,
+                                            int top, int right, int bottom) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height) return;
+  if (x >= left && x < width - right && y >= top && y < height - bottom) return;
+  buf[static_cast<size_t>(y) * width + x] = 0u;
+}
 extern "C" __global__ void scene_measure(const unsigned char* ya, int yaPitch,
                                          const unsigned char* yb, int ybPitch, int width,
                                          int height, int bytes, int step, float lumaOffset,

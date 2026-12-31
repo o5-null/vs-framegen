@@ -153,6 +153,7 @@ struct ResolvedOptions {
   std::wstring vkd3dPath;
   std::wstring cacheRoot;
   Options pipe;
+  std::string cropText;  // raw lsfg_crop / VFG_LSFG_CROP text, parsed and validated in Impl::init
   std::string key;
 };
 
@@ -200,6 +201,12 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
     const int tf = parseTransferFunction(lowerText(std::getenv("VFG_LSFG_TRANSFER")));
     r.pipe.transferFunction = uint32_t(tf >= 0 ? tf : 0);
   }
+  // Black bars (lsfg_crop): explicit parameter wins, then VFG_LSFG_CROP, then none.
+  if (config.lsfgCropGiven) {
+    r.cropText = config.lsfgCrop;
+  } else if (const char* envCrop = std::getenv("VFG_LSFG_CROP")) {
+    r.cropText = envCrop;
+  }
   // Build the option fingerprint as a std::string so a long install path can never truncate the
   // trailing option fields into a colliding cache key (the old fixed 512-byte buffer did).
   char flowBuf[32];
@@ -211,7 +218,7 @@ ResolvedOptions resolveOptions(const fg::Config& config) {
           ";fp16=" + std::to_string(int(r.pipe.halfPrecision)) +
           ";cs=" + std::to_string(r.pipe.colorSpace) +
           ";tf=" + std::to_string(r.pipe.transferFunction) +
-          ";gpu=" + std::to_string(int(config.vsVulkan)) + ";";
+          ";gpu=" + std::to_string(int(config.vsVulkan)) + ";crop=" + r.cropText + ";";
   return r;
 }
 
@@ -362,22 +369,9 @@ YuvConvertParams yuvConvertParams(const fg::ColorFormat& format) {
   return p;
 }
 
-// Packed layout shared with the conversion shaders (lsfg_yuv_shaders.h / lsfg_yuv_convert.cpp).
-struct YuvPackedLayout {
-  uint32_t yStride, cw, ch, cwStride;
-  size_t uOff, vOff;
-};
-
-YuvPackedLayout yuvPackedLayout(uint32_t w, uint32_t h) {
-  YuvPackedLayout l{};
-  l.yStride = (w + 3u) & ~3u;
-  l.cw = (w + 1u) / 2u;
-  l.ch = (h + 1u) / 2u;
-  l.cwStride = (l.cw + 3u) & ~3u;
-  l.uOff = size_t(l.yStride) * h;
-  l.vOff = l.uOff + size_t(l.cwStride) * l.ch;
-  return l;
-}
+// Packed layout shared with the conversion shaders (lsfg_yuv_shaders.h / lsfg_yuv_convert.cpp):
+// YuvPackedLayout / yuvPackedLayout now live in lsfg_border.h so the border pass uses the same
+// geometry.
 
 // Copies rows [r0, r1) of one plane. When both sides share a stride the band is one contiguous
 // copy: VapourSynth frames are usually row-aligned to the packed stride already (64-byte rows for
@@ -553,6 +547,7 @@ struct LsfgSession::Impl : fg::HostSession {
   uint32_t width = 0;
   uint32_t height = 0;
   ResolvedOptions options;
+  BorderCrop crop;  // parsed lsfg_crop: bars are padded before the engine, masked back on output
   Lsfg4ShaderLoadInfo shaderInfo;
   uint64_t streamCounter = 0;
   uint32_t iteration = 0;  // pre-pass counter: source layer index of the next pair
@@ -626,14 +621,20 @@ struct LsfgSession::Impl : fg::HostSession {
     readbackYuv = fastYuv && !yuvOutDisabled;
     if (fastYuv) {
       pipeline.setYuvConvert(true, readbackYuv, yuvConvertParams(*req.format));
-      if (!reusePrev) packFrameYuv(*req.prev, width, height, pipeline.uploadSlot(prevSlot));
+      if (!reusePrev) {
+        packFrameYuv(*req.prev, width, height, pipeline.uploadSlot(prevSlot));
+        padYuv420Border(pipeline.uploadSlot(prevSlot), width, height, crop);
+      }
       packFrameYuv(*req.cur, width, height, pipeline.uploadSlot(curSlot));
+      padYuv420Border(pipeline.uploadSlot(curSlot), width, height, crop);
     } else {
       pipeline.setYuvConvert(false, false, YuvConvertParams{});
       if (!reusePrev) {
         packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(prevSlot));
+        padRgbaBorder(pipeline.uploadSlot(prevSlot), width, height, crop);
       }
       packFrame(*req.cur, *req.format, width, height, pipeline.uploadSlot(curSlot));
+      padRgbaBorder(pipeline.uploadSlot(curSlot), width, height, crop);
     }
     // With the packed previous frame still in its slot, its source layer conversion from the
     // previous pair is still valid too: the GPU upload shader then converts the current frame only.
@@ -662,7 +663,9 @@ struct LsfgSession::Impl : fg::HostSession {
       // parity 1 with `cur` as current and `prev` as the previous copy. The prime uses both slots
       // for `prev`, so the pair's own cur/prev are packed again afterwards.
       packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(0));
+      padRgbaBorder(pipeline.uploadSlot(0), width, height, crop);
       packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(1));
+      padRgbaBorder(pipeline.uploadSlot(1), width, height, crop);
       pipeline.setUploadCurSlot(0);
       std::string primeError;
       if (!pipeline.runPrePass(0, primeError)) {
@@ -671,7 +674,9 @@ struct LsfgSession::Impl : fg::HostSession {
       }
       iteration = 1;
       packFrame(*req.cur, *req.format, width, height, pipeline.uploadSlot(curSlot));
+      padRgbaBorder(pipeline.uploadSlot(curSlot), width, height, crop);
       packFrame(*req.prev, *req.format, width, height, pipeline.uploadSlot(prevSlot));
+      padRgbaBorder(pipeline.uploadSlot(prevSlot), width, height, crop);
       pipeline.setUploadCurSlot(curSlot);
     }
     if (iteration == 0 && pipeline.kind == HostPipeline::kVk4) {
@@ -741,9 +746,16 @@ struct LsfgSession::Impl : fg::HostSession {
     }
     const double p0 = nowMs();
     const bool yuvSlot = slot >= 0 && slot < fg::kHostSlots && slotReadbackYuv[slot];
+    // The engine produced the whole frame (the bars were padded with picture edge before the
+    // pre-pass), so the bars are written back to black before the frame leaves the plugin.
+    uint8_t* rbw = const_cast<uint8_t*>(rb);
     if (yuvSlot) {
+      const YuvConvertParams p = yuvConvertParams(*req.format);
+      maskYuv420Border(rbw, width, height, crop, uint8_t(p.lumaOutOffset + 0.5f),
+                       uint8_t(p.chromaOutOffset + 0.5f));
       unpackFrameYuv(rb, width, height, *req.sink);
     } else {
+      maskRgbaBorder(rbw, width, height, crop);
       unpackFrame(rb, *req.format, width, height, *req.sink);
     }
     FGLOG_D("vlsfg", "host unpack: slot=%d unpack=%.2f", slot, nowMs() - p0);
@@ -810,6 +822,16 @@ struct LsfgSession::Impl : fg::HostSession {
     // The DLL is both the package marker and the shader container; lsfg_dll=, then VFG_LSFG_DLL,
     // then <proxyDir>\lsfg-vk.dll.
     options = resolveOptions(config);
+    if (!parseBorderCrop(options.cropText, crop)) {
+      error = "lsfg_crop must be \"left,top,right,bottom\" in pixels, got \"" + options.cropText +
+              "\"";
+      return false;
+    }
+    if (crop.active() && !crop.validFor(width, height)) {
+      error = "lsfg_crop " + options.cropText + " leaves no picture in " + std::to_string(width) +
+              "x" + std::to_string(height);
+      return false;
+    }
     const bool model4 = options.model == 1;
     // LSFG 4.0 has two providers:
     //  - official: lsfg-vk.dll's 4.0 SPIR-V resources (resources 101..163). Preferred.
@@ -960,6 +982,7 @@ uint32_t LsfgSession::width() const { return impl_->width; }
 uint32_t LsfgSession::height() const { return impl_->height; }
 bool LsfgSession::gpuResident() const { return impl_->gpuMode; }
 const uint8_t* LsfgSession::deviceUuid() const { return impl_->uuid; }
+BorderCrop LsfgSession::borderCrop() const { return impl_->crop; }
 gpu::BufferImport* LsfgSession::bufferImport() const { return impl_->bufferImport; }
 void LsfgSession::setBufferImport(gpu::BufferImport* import) { impl_->bufferImport = import; }
 

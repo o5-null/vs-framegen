@@ -706,7 +706,7 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
                    hasData("lsfg_color_space") || hasData("lsfg_transfer") ||
                    hasData("lsfg_dll") || hasData("lsfg_model") || hasFloat("lsfg_model") ||
                    hasData("lsfg_lossless_dll") || hasData("lsfg_vkd3d") ||
-                   hasData("lsfg_cache_dir");
+                   hasData("lsfg_cache_dir") || hasData("lsfg_crop");
   if (!any) return true;
   if (engine != Engine::Lsfg) {
     error = std::string("lsfg_* options only apply to vlsfg (LSFG); this plugin is ") +
@@ -837,6 +837,14 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
   if (err == 0 && cacheDir && *cacheDir) {
     config.lsfgCacheDir = wideFromUtf8(cacheDir);
     config.lsfgCacheDirGiven = !config.lsfgCacheDir.empty();
+  }
+  // Black bars: "left,top,right,bottom" in pixels. The session validates the fields and the
+  // frame bounds; an empty string disables the border pass.
+  err = 0;
+  const char* crop = vsapi->mapGetData(in, "lsfg_crop", 0, &err);
+  if (err == 0 && crop) {
+    config.lsfgCrop = crop;
+    config.lsfgCropGiven = true;
   }
   return true;
 }

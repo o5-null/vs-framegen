@@ -314,6 +314,10 @@ Stage* createStage(FilterData* data, VSCore* core, std::string& error) {
     return fail(error);
   if (!stage->kernels.yuvToRgba || !stage->kernels.rgbaToYuv)
     return fail("vsgpu_kernels.cubin has no yuv_to_rgba/rgba_to_yuv kernels");
+  if (stage->session->borderCrop().active() &&
+      (!stage->kernels.rgbaPadBorder || !stage->kernels.rgbaMaskBorder))
+    return fail("vsgpu_kernels.cubin has no rgba_pad_border/rgba_mask_border kernels (rebuild the "
+                "plugin package)");
   if (!fg::gpu::createMeasureBuffer(*stage, error)) return fail(error);
   if (!fg::gpu::reserveStageMemory(*stage, error)) return fail(error);
   return stage.release();
@@ -333,6 +337,26 @@ void destroyStage(Stage* stage, VSCore* core) {
   delete stage;
 }
 
+// Launches one of the RGBA8 border kernels on `buf` (width x height RGBA8, pitch = width).
+// `name` only labels the error message.
+bool launchBorderKernel(Stage& stage, CUfunction kernel, CUdeviceptr buf, const BorderCrop& c,
+                        const char* name, std::string& error) {
+  if (!bindContext(stage, error)) return false;
+  unsigned int* pixels = reinterpret_cast<unsigned int*>(buf);
+  int width = int(stage.width), height = int(stage.height);
+  int left = int(c.left), top = int(c.top), right = int(c.right), bottom = int(c.bottom);
+  void* args[] = {&pixels, &width, &height, &left, &top, &right, &bottom};
+  const unsigned bx = 32, by = 8;
+  const CUresult rc = stage.cu.launchKernel(kernel, unsigned((width + bx - 1) / bx),
+                                            unsigned((height + by - 1) / by), 1, bx, by, 1, 0,
+                                            stage.stream, args, nullptr);
+  if (rc != CUDA_SUCCESS) {
+    error = std::string("cuLaunchKernel(") + name + "): " + cudaError(stage.cu, rc);
+    return false;
+  }
+  return true;
+}
+
 bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::ColorFormat& format,
                   std::string& error) {
   // slot 0 is the pair's earlier frame (prev, offset frameBytes), slot 1 the later one (cur,
@@ -342,14 +366,40 @@ bool toSourceSlot(Stage& stage, const ImportedFrame& frame, int slot, const fg::
     error = "the LSFG session's upload buffer is null";
     return false;
   }
-  return fg::gpu::convertYuvToRgba(stage, stage.kernels.yuvToRgba, frame, format, target, true,
-                                   error);
+  if (!fg::gpu::convertYuvToRgba(stage, stage.kernels.yuvToRgba, frame, format, target, true,
+                                 error))
+    return false;
+  // Black bars (lsfg_crop): fill the bar area with the nearest picture edge before the optical
+  // flow sees the frame, so the flow has no picture/bar step to latch onto.
+  const BorderCrop crop = stage.session ? stage.session->borderCrop() : BorderCrop{};
+  if (crop.active()) {
+    if (!stage.kernels.rgbaPadBorder) {
+      error = "vsgpu_kernels.cubin has no rgba_pad_border kernel (rebuild the plugin package)";
+      return false;
+    }
+    if (!launchBorderKernel(stage, stage.kernels.rgbaPadBorder, target, crop, "rgba_pad_border",
+                            error))
+      return false;
+  }
+  return true;
 }
 
 bool fromDstSlot(Stage& stage, VSFrame* out, const fg::ColorFormat& format, std::string& error) {
   if (!stage.readbackPtr) {
     error = "the LSFG session's readback buffer is null";
     return false;
+  }
+  // The engine generated the whole frame (bars were padded before the pre-pass); write the bars
+  // back to black before the RGBA -> YUV conversion, so the output keeps clean bars.
+  const BorderCrop crop = stage.session ? stage.session->borderCrop() : BorderCrop{};
+  if (crop.active()) {
+    if (!stage.kernels.rgbaMaskBorder) {
+      error = "vsgpu_kernels.cubin has no rgba_mask_border kernel (rebuild the plugin package)";
+      return false;
+    }
+    if (!launchBorderKernel(stage, stage.kernels.rgbaMaskBorder, stage.readbackPtr, crop,
+                            "rgba_mask_border", error))
+      return false;
   }
   ImportedFrame planes;
   if (!importOutput(stage, out, planes, error)) return false;
