@@ -215,3 +215,34 @@ copy /Y E:\code\dlssg-vfi\work\animejanai-inference\build-win\aji_cuda.dll ^
   0.198 ms（噪声内），无显著收益，已回退。
 - 编码器 3→32 NCHW s2 专用 kernel、gather NT=1 与 conv0 融合、64→64 occupancy 调优
   （72 regs）等仍为未做的小项（每项预计 0.1–0.2 ms）。
+
+## 第五轮：NCHW 输入合并加载与收尾实验（2026-12-31）
+
+### 已启用
+
+- **编码器 3→32 NCHW s2 卷积的输入加载**（`gconv_tile.inl` IN==1 分支）：原来的逐像素
+  3 次标量 half 加载（stride-2 访问，扇区利用率 50%）改为按列对加载对齐的 4 字节 half2
+  字——一个字的低半字是左侧奇数列、高半字是偶数列，连续线程读连续字，扇区利用率接近 100%；
+  越界/边界列走标量回退。`static_assert(S == 2)` 与 gfind 的 NCHW 约束一致。
+  - 3→32 单帧耗时 0.13 → 0.11 ms（约 -15%），两帧合计省约 0.04 ms/pair；输出位精确
+    （真实/随机 1080p SHA256 均与基线一致）。
+
+### 尝试后回退/无收益
+
+- **64→64 occupancy 调优**：给 `k_gconv` 加 `__launch_bounds__(WARPS*32, MINB)`，对
+  WARPS=4 的 64→64 强制 8 CTA/SM（64 regs，原 72）。实测 64→64 变慢（1.07 → 1.27+ ms，
+  寄存器压力/溢出），已回退。
+- **64→64 变体 v0 vs v1 整网 A/B**（bench 单层 v0 略快约 10%，但整网 queue 20×10 交替
+  3 轮：v0 6.40/6.40/6.41 vs v1 6.38/6.40/6.37 ms/pair，持平），保持上游 v1。
+- 单层 bench 当前值（1080p，3080，锁频 1695）：64→64 v1 0.140、96→96 v4 0.078
+  （v10 0.075）、128→128 v1 0.040（v5 0.039）、192→192 v1 0.036（v0 0.032），
+  差异都在整网噪声内，不改表。
+
+### 本轮验证（3080，锁频 1695 MHz，壁纸挂起）
+
+- 真实 1080p queue 20×10：median 6.33 ms（min 6.08）；随机 6.49 ms（min 6.02）。
+- 端到端 vsaji 此前 7.37 ms/out（同环境）；本轮 DLL 已重编部署到 `vsaji/dist/aji/`，
+  `vsaji/patches/animejanai-rife-opt.patch` 已更新。
+- 剩余未做项：gather NT=1 与 conv0 融合（改动大，估省 ~0.1 ms）、gather s2/s4 的
+  shared memory 分块（flow 随机时无界，需回退路径，改动大）、3→32 的 9-tap K=32 打包
+  MMA（需重排权重，估再省 ~0.03-0.05 ms）。
