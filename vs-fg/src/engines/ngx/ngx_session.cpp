@@ -77,7 +77,10 @@ NgxSession* NgxSession::acquire(const Config& config, std::string& error) {
     const uint32_t mvW = config.motionWidth ? config.motionWidth : config.width;
     const uint32_t mvH = config.motionHeight ? config.motionHeight : config.height;
     // The proxy pinned one preset when this process loaded it; another value would need a restart.
-    if (config.preset != 0 && g_session->impl_->preset != config.preset) {
+    // The mfg provider owns its own runtime and never reads the sm86 preset INI, so it has no
+    // pinned preset (its `preset` stays 0) and a script's `preset=` must not be compared against it.
+    if (config.preset != 0 && g_session->impl_->providerKind != NgxProviderKind::MfgUnlocker &&
+        g_session->impl_->preset != config.preset) {
       error = std::string("vdlssg: the DLSS-G preset is fixed for the process (pinned ") +
               presetName(g_session->impl_->preset) + "), but this filter asked for " +
               presetName(config.preset) + "; restart with a single preset";
