@@ -3,7 +3,7 @@
 ### 用法：vf set vapoursynth="~~/vs/VSFG_XESSFG.vpy"
 ### 特点：直接在相邻两帧之间插 Multi-1 张，输出帧率 = 源帧率 × Multi
 ### 注意：k7sfunc 的对应模板叫 MEMC_XESSFG_NV.vpy；本脚本不做 k7 的参数面板/OSD 通道
-### 参数：已接入插件支持的全部 vxessfg 选项（xemfg_* 需 Provider = "xemfg"）
+### 参数：已接入插件支持的全部 vxessfg 选项（xemfg_* 需 Provider = "xemfg"（默认））
 
 import os
 
@@ -15,8 +15,8 @@ core = vs.core
 # 用户选项 #
 ############
 
-Multi = 2                    # 整数，帧率倍数；原厂包上限 4，Provider = "xemfg" 时上限 6
-Provider = ""                # <""|xemfg> XeSS-FG 提供者："" = 默认 sm86 代理；xemfg = MFGUnlocker 代理（Vulkan 默认 / VDLSSG_CHANNEL=d3d12 切回 D3D12，2-6×，需 Proxy 下 RTXMFG-XeSS）
+Multi = 2                    # 整数，帧率倍数；默认 xemfg 上限 6，Provider = "sm86"（原厂包）时上限 4
+Provider = "xemfg"           # <""|xemfg|sm86> XeSS-FG 提供者："" = 默认 xemfg；xemfg = MFGUnlocker 代理（默认，Vulkan 默认 / VDLSSG_CHANNEL=d3d12 切回 D3D12，2-6×，需 Proxy 下 RTXMFG-XeSS）；sm86 = 原厂 sm86 代理（2-4×）
 XemfgModel = None            # None 不传 | "default"（XeFG 2× 模型）| "port"（MFG 多帧模型）；xemfg 专用
 XemfgTensorCores = None      # None 不传 | 0 关 | 1 开（默认开）；xemfg 专用
 XemfgTensorCoresMask = None  # None 不传 | 十六进制字符串，0..0x1ffff（默认 "1ffff"）；xemfg 专用

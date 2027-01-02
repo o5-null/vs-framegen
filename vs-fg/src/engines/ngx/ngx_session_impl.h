@@ -71,10 +71,10 @@ struct NgxSession::Impl : fg::HostSession {
   HMODULE proxyModule = nullptr;
   Engine engine = Engine::Dlss;
   NVSDK_NGX_Parameter* capabilities = nullptr;
-  // DLSS-G NGX provider selection: empty/"sm86" (the historical dlssg_for_sm86 version.dll proxy),
-  // "mfg" (MFG-Unlocker style provider) for vdlssg, or "xemfg" (MFGUnlocker.dll XeSS-FG provider)
-  // for vxessfg. Resolved in createNgxProvider() from config.provider or the VDLSSG_PROVIDER
-  // environment variable.
+  // NGX provider selection: "sm86" (default for vdlssg, historical dlssg_for_sm86 version.dll
+  // proxy) / "mfg" (MFG-Unlocker style provider) for vdlssg; "xemfg" (default for vxessfg,
+  // MFGUnlocker.dll XeSS-FG provider) / "sm86" (stock XeSS-FG pack) for vxessfg. Resolved in
+  // init() from config.provider or the VDLSSG_PROVIDER / VXESSFG_PROVIDER environment variable.
   std::unique_ptr<NgxProvider> provider;
   NgxProviderKind providerKind = NgxProviderKind::Sm86;
   // True when capabilities points at a provider-owned parameter object (MfgUnlocker/XeMfg): the

@@ -5,7 +5,7 @@
 | 插件 | 引擎 | 产物 | 引擎包目录 | `multi` | 输入纹理 |
 |---|---|---|---|---|---|
 | `vdlssg.FrameGen` | NVIDIA DLSS-G（sm86 解锁） | `bin\vdlssg.dll` | `dlss45\` | 2–6 | RGBA16F |
-| `vxessfg.FrameGen` | Intel XeSS-FG model 15/18 | `bin\vxessfg.dll` | `xessfg\` | 2–4（`provider=xemfg` 时 2–6） | R10G10B10A2 |
+| `vxessfg.FrameGen` | Intel XeSS-FG model 15/18 | `bin\vxessfg.dll` | `xessfg\` | 2–6（`provider=sm86` 时 2–4） | R10G10B10A2 |
 | `vvfg.FrameGen` | NVIDIA Video Frame Generation | `bin\vvfg.dll` | `vfg\` | 2–8（单 context） | R10G10B10A2 |
 | `vfsr4.FrameGen` | AMD FSR 4 帧生成（SmoothMyVideo 桥 + FSR runtime） | `bin\vfsr4.dll` | `fsr4\` | 2（固定） | RGBA16F（可退 RGBA8） |
 | `vanr.FrameGen` | Apex Neural Rendering（D3D12） | `bin\vanr.dll` | `anr\` | 2–6 | RGBA16F |
@@ -35,7 +35,7 @@ VFG 比 DLSS-G 慢约 3.5 倍（模型本身重；2026-12-02 起已改为单 con
 | `scene_threshold` | 0.12 | 只在源没有 `_SceneChange*` 属性时用：主判据仍是两帧亮度梯度方向直方图（9 bin 无符号，4 像素采样）的 L1/2 距离；另在同一采样网格上算 Pearson 相关 `corr` 与平均亮度差 `mae`，当 `hog < threshold` 且非纯白闪光、`mae >= 0.10*(threshold/0.12)` 且 `corr <= 0.75*(0.12/threshold)` 时也判切镜（补回黑场/平涂特写/同方向结构切镜）。纯白均匀帧（std<1e-3 且 mean>0.9）不触发回退，避免闪光误判；`threshold<=0` 或 `>=1` 关闭检测（1.0 是测试里的关闭约定） |
 | `duplicate_threshold` | 0.005 | 重复帧判定：32px 块内亮度最大差低于它即复制前一帧、跳过引擎（`_DLSSGFallback=4`）。luma 归一化 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
 | `proxy_dir` | `<DLL 目录>\<引擎包目录>` | 引擎包目录 |
-| `provider` | 无（`sm86`） | DLSS 专有（`sm86`/`mfg`，缺省 `sm86`），XeSS 专有（`xemfg`，缺省为 sm86 代理），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×；两条通道均支持 CPU 帧与 GPU 帧链——输入 GPU 帧自动走驻留路径），`xemfg` = MFGUnlocker.dll XeSS-FG provider（同类 Vulkan/D3D12 两通道、2–6×），见 `docs\vdlssg-mfg-provider.md` |
+| `provider` | 无（DLSS `sm86`；XeSS `xemfg`） | DLSS 专有（`sm86`/`mfg`，缺省 `sm86`），XeSS 专有（`xemfg` 缺省 / `sm86` 原厂代理），其它引擎传了会报错；`mfg` = MFG-Unlocker 直接 provider（默认 Vulkan NGX 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2–6×；两条通道均支持 CPU 帧与 GPU 帧链——输入 GPU 帧自动走驻留路径），`xemfg` = MFGUnlocker.dll XeSS-FG provider（缺省，2–6×，需 `xessfg\RTXMFG-XeSS\`），`sm86`（XeSS）= 原厂 XeSS-FG 包代理（2–4×），见 `docs\vdlssg-mfg-provider.md` |
 | `gpu` | 0 | 适配器序号 |
 | `camera` | 0 | DLSS 专有（相机类型），其它引擎忽略 |
 | `preset` | 无（沿用引擎包） | DLSS 专有（`a`/`c`），其它引擎传了会报错；见 `docs\vdlssg-plugin.md` |

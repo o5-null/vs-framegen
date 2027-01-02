@@ -6,8 +6,8 @@
 // CPU path uses two ring slots (own UBO, descriptor set, readback buffer, command buffer, fence)
 // so the host can unpack one frame while the GPU evaluates the next.
 //
-// The public surface mirrors lsfg::Pipeline / lsfg::Lsfg4Pipeline so LsfgSession can host any
-// engine behind the same host scheduler.
+// The public surface mirrors lsfg::Pipeline so LsfgSession can host either engine behind the
+// same host scheduler.
 #pragma once
 
 #include "engines/lsfg/lsfg4_vk_shaders.h"

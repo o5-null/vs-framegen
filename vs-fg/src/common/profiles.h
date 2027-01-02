@@ -126,9 +126,8 @@
 
 #elif defined(FG_PLUGIN_VLSFG)
 
-// Lossless Scaling's LSFG engine (lsfg_model=3.1 default, or 4.0): 3.1 reads SPIR-V shaders out
-// of the official lsfg-vk.dll; 4.0 translates Lossless.dll's DXBC shaders through libvkd3d-shader
-// into a persistent SPIR-V cache. Both run on a Vulkan compute device the plugin creates itself.
+// Lossless Scaling's LSFG engine (lsfg_model=3.1 default, or 4.0): both read their SPIR-V shaders
+// out of the official lsfg-vk.dll and run on a Vulkan compute device the plugin creates itself.
 // The CPU path transfers frames through host-mapped buffers; with the GPU-resident build the 3.1
 // session runs on the core's Vulkan device and shares its buffers with CUDA.
 #define FG_NS "vlsfg"

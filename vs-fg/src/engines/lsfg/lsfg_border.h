@@ -8,8 +8,8 @@
 //     edge pixel (clamp/replicate) so the flow sees one continuous picture instead of a step;
 //   - after a frame is generated, the bar area is written back to black so the output keeps clean
 //     bars (the engine never sees the bars, so it cannot distort them).
-// Both operations are pure data transforms, so they cover every lsfg variant (3.1, 4.0 lsfg-vk,
-// 4.0 MAKO) and both transfer paths (CPU upload slots, GPU-resident CUDA buffers).
+// Both operations are pure data transforms, so they cover every lsfg variant (3.1, 4.0) and both
+// transfer paths (CPU upload slots, GPU-resident CUDA buffers).
 #pragma once
 
 #include <cstdint>

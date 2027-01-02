@@ -53,7 +53,7 @@ inline int engineMaxMulti(Engine engine) {
     case Engine::Dlss:
       return 6;  // MaxGeneratedFrames=5
     case Engine::Xess:
-      return 4;  // stock XeSS-FG pack: MaxGeneratedFrames=3; xemfg lifts this to 6 (fg_create.cpp)
+      return 4;  // stock XeSS-FG pack: MaxGeneratedFrames=3; the default xemfg provider lifts this to 6 (fg_create.cpp)
     case Engine::Vfg:
       // Single context/effect: bind a pair once, then FrameMultiplier = count+1 with
       // FrameIndex 1..count. The session keeps dst/done slots for count <= 7 (8x total).
@@ -194,9 +194,10 @@ struct Config {
   bool adapterAuto = true;
   Engine engine = Engine::Dlss;
   std::wstring proxyDir;  // folder holding the engine's runtime files
-  // DLSS-G NGX provider selection ("sm86" default, or "mfg" = MFG-Unlocker style). Set from the
-  // `provider=` script argument or VDLSSG_PROVIDER; empty means the default Sm86 provider, which is
-  // the historical dlssg_for_sm86 version.dll proxy path. Only Engine::Dlss consults this.
+  // NGX provider selection. DLSS-G: "sm86" (default) or "mfg" (MFG-Unlocker style); XeSS-FG:
+  // "xemfg" (default, MFGUnlocker.dll) or "sm86" (stock XeSS-FG pack). Set from the `provider=`
+  // script argument or VDLSSG_PROVIDER / VXESSFG_PROVIDER; empty means the engine's default
+  // provider. Only Engine::Dlss and Engine::Xess consult this.
   std::string provider;
   // ANR optical flow source, from the `anr_flow` script argument (or VDLSSG_ANR_FLOW when the
   // script does not name it):
@@ -293,20 +294,10 @@ struct Config {
   bool lsfgTransferGiven = false;
   std::wstring lsfgDll;
   bool lsfgDllGiven = false;
-  // LSFG 4.0 selection and shader source (see engines/lsfg/lsfg4_shaders.*):
-  //   lsfgModel       -> 0 = LSFG 3.1 (lsfg-vk.dll SPIR-V, default), 1 = LSFG 4.0 (Lossless.dll
-  //                      DXBC resources 401..432 translated to SPIR-V)
-  //   lsfgLosslessDll -> Lossless.dll path (default: <lsfg_dll directory>\Lossless.dll)
-  //   lsfgVkd3d       -> libvkd3d-shader-1.dll (only needed while the SPIR-V cache is empty)
-  //   lsfgCacheDir    -> persistent SPIR-V cache root (default %LOCALAPPDATA%\vs-framegen\lsfg4-cache)
+  // LSFG model selection: 0 = LSFG 3.1 (default), 1 = LSFG 4.0; both read their SPIR-V shaders
+  // from lsfg-vk.dll.
   uint32_t lsfgModel = 0;
   bool lsfgModelGiven = false;
-  std::wstring lsfgLosslessDll;
-  bool lsfgLosslessDllGiven = false;
-  std::wstring lsfgVkd3d;
-  bool lsfgVkd3dGiven = false;
-  std::wstring lsfgCacheDir;
-  bool lsfgCacheDirGiven = false;
   // Letterbox/pillarbox bars: pixels cropped from each side, "left,top,right,bottom". The bars are
   // filled with the picture edge before the engine sees the frame (so the optical flow has no step
   // to latch onto) and written back to black in the generated frames. Empty = no bars.

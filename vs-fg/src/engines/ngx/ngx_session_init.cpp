@@ -111,19 +111,21 @@ bool loadSm86Proxy(const std::wstring& proxyDir, HMODULE& module, std::string& e
 bool NgxSession::Impl::init(const Config& config, std::string& error) {
   // Resolve the provider kind first: the MfgUnlocker providers bring their own NGX runtime and
   // must not load the sm86 proxy or write the preset INI (that path is Sm86 only). DLSS-G takes
-  // sm86/mfg; XeSS-FG takes xemfg only.
-  providerKind = NgxProviderKind::Sm86;
+  // sm86/mfg (default sm86); XeSS-FG takes xemfg/sm86 (default xemfg).
   // The Impl's `engine` member is assigned further down; the provider rules must look at the
   // requested engine from the config, otherwise every engine looks like DLSS here.
   const Engine requestedEngine = config.engine;
+  providerKind =
+      requestedEngine == Engine::Xess ? NgxProviderKind::XeMfg : NgxProviderKind::Sm86;
   if (!config.provider.empty()) {
     if (!parseProviderKind(config.provider, providerKind)) {
       error = std::string("vdlssg: unknown provider \"") + config.provider + "\"";
       return false;
     }
-    if (requestedEngine == Engine::Xess && providerKind != NgxProviderKind::XeMfg) {
+    if (requestedEngine == Engine::Xess && providerKind != NgxProviderKind::XeMfg &&
+        providerKind != NgxProviderKind::Sm86) {
       error = std::string("vxessfg: provider \"") + config.provider +
-              "\" is not supported for XeSS-FG (use \"xemfg\")";
+              "\" is not supported for XeSS-FG (use \"xemfg\" or \"sm86\")";
       return false;
     }
     if (requestedEngine == Engine::Dlss && providerKind == NgxProviderKind::XeMfg) {

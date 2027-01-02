@@ -21,11 +21,8 @@ LsfgFp16 = None          # None 不传 | 0 fp32（默认）| 1 半精度着色�
 LsfgFlow = None          # None 不传 | 浮点 0.25..1.0，光流缩放（flow_scale，默认 1.0）
 LsfgColorSpace = None    # None 不传 | "srgb"（默认）| "hdr10" | "scrgb" | "dcip3"
 LsfgTransfer = None      # None 不传 | "srgb"（默认）| "linear" | "pq" | "hlg" | "scrgbnl" | "dcip3"
-LsfgModel = None         # None 不传 | "3.1"（默认）| "4.0"（读 Lossless.dll 的 DXBC 着色器）
+LsfgModel = None         # None 不传 | "3.1"（默认）| "4.0"（lsfg-vk.dll 的 4.0 SPIR-V）
 LsfgDll = None           # None 不传 | lsfg-vk.dll 路径（默认 <Proxy>\lsfg-vk.dll 或环境变量 VFG_LSFG_DLL）
-LsfgLosslessDll = None   # None 不传 | Lossless.dll 路径
-LsfgVkd3d = None         # None 不传 | vkd3d 相关路径
-LsfgCacheDir = None      # None 不传 | 着色器缓存目录
 Scene = 0.12             # 浮点，切镜阈值（两帧梯度方向直方图距离，与亮度无关），0 关闭
 Dup = 0.005              # 浮点，重复帧阈值（32px 块内亮度最大差），低于它就复制前一帧；0 关闭
 Cadence = 0.0            # 浮点 0..1，一拍二/拍三节奏阈值；>0 时改由组调度处理重复帧（Dup 失效），0 关闭
@@ -83,12 +80,6 @@ if LsfgModel is not None:
     kw["lsfg_model"] = str(LsfgModel)
 if LsfgDll is not None:
     kw["lsfg_dll"] = str(LsfgDll)
-if LsfgLosslessDll is not None:
-    kw["lsfg_lossless_dll"] = str(LsfgLosslessDll)
-if LsfgVkd3d is not None:
-    kw["lsfg_vkd3d"] = str(LsfgVkd3d)
-if LsfgCacheDir is not None:
-    kw["lsfg_cache_dir"] = str(LsfgCacheDir)
 
 out = core.vlsfg.FrameGen(
     clip,

@@ -499,11 +499,12 @@ std::string lowerText(const char* text) {
 
 // provider: which NGX provider the engine drives. vdlssg: "sm86" (default, the historical
 // dlssg_for_sm86 version.dll proxy) or "mfg" (MFG-Unlocker style direct provider: D3D12 only,
-// 2-6x on RTX 20/30, needs a signed nvngx_dlssg.dll under proxy_dir). vxessfg: "xemfg"
-// (MFGUnlocker.dll XeSS-FG provider: D3D12, 2-6x, needs MFGUnlocker.dll + libxess_fg.dll +
-// libxell.dll under proxy_dir\RTXMFG-XeSS). An absent argument falls back to VDLSSG_PROVIDER
-// (vdlssg) or VXESSFG_PROVIDER (vxessfg), then to the default. Naming it on another engine, or
-// naming a provider that belongs to the other engine, is an error rather than a silent no-op.
+// 2-6x on RTX 20/30, needs a signed nvngx_dlssg.dll under proxy_dir). vxessfg: "xemfg" (default,
+// MFGUnlocker.dll XeSS-FG provider: D3D12, 2-6x, needs MFGUnlocker.dll + libxess_fg.dll +
+// libxell.dll under proxy_dir\RTXMFG-XeSS) or "sm86" (stock XeSS-FG pack, 2-4x). An absent
+// argument falls back to VDLSSG_PROVIDER (vdlssg) or VXESSFG_PROVIDER (vxessfg), then to the
+// default. Naming it on another engine, or naming a provider that belongs to the other engine, is
+// an error rather than a silent no-op.
 bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, std::string& provider,
                   std::string& error) {
   int err = 0;
@@ -519,9 +520,9 @@ bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, std::strin
       return false;
     }
   } else if (engine == Engine::Xess) {
-    if (value != "xemfg") {
-      error = "provider for vxessfg must be \"xemfg\" (MFGUnlocker.dll XeSS-FG provider), got \"" +
-              value + "\"";
+    if (value != "xemfg" && value != "sm86") {
+      error = "provider for vxessfg must be \"xemfg\" (MFGUnlocker.dll XeSS-FG provider, default) "
+              "or \"sm86\" (stock XeSS-FG pack), got \"" + value + "\"";
       return false;
     }
   } else {
@@ -532,6 +533,13 @@ bool readProvider(const VSAPI* vsapi, const VSMap* in, Engine engine, std::strin
   }
   provider = value;
   return true;
+}
+
+// Effective provider after the per-engine default: vdlssg keeps its historical sm86 default,
+// vxessfg defaults to the MFGUnlocker xemfg provider (explicit "sm86" opts back to the stock pack).
+std::string resolveProvider(Engine engine, const std::string& provider) {
+  if (!provider.empty()) return provider;
+  return engine == Engine::Xess ? "xemfg" : "sm86";
 }
 
 // XeSS-FG xemfg provider options (MFGUnlocker.dll): overrides of the OptiScaler.ini [XeFG]
@@ -561,10 +569,10 @@ bool readXemfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine,
                    hasData("xemfg_tensor_cores_mask") || hasData("xemfg_scene_change_threshold") ||
                    hasData("xemfg_hdr10_flag") || hasInt("xemfg_output_ring");
   if (!any) return true;
-  if (engine != Engine::Xess || provider != "xemfg") {
+  if (engine != Engine::Xess || resolveProvider(engine, provider) != "xemfg") {
     error = "xemfg_* options only apply to vxessfg with provider=\"xemfg\"; this plugin is " +
             std::string(engineName(engine)) +
-            (engine == Engine::Xess ? " (the default provider)" : "");
+            (engine == Engine::Xess ? " (provider=\"sm86\")" : "");
     return false;
   }
   auto add = [&](const char* key, std::string value) {
@@ -705,8 +713,7 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
   const bool any = hasInt("lsfg_perf") || hasInt("lsfg_fp16") || hasFloat("lsfg_flow") ||
                    hasData("lsfg_color_space") || hasData("lsfg_transfer") ||
                    hasData("lsfg_dll") || hasData("lsfg_model") || hasFloat("lsfg_model") ||
-                   hasData("lsfg_lossless_dll") || hasData("lsfg_vkd3d") ||
-                   hasData("lsfg_cache_dir") || hasData("lsfg_crop");
+                   hasData("lsfg_crop");
   if (!any) return true;
   if (engine != Engine::Lsfg) {
     error = std::string("lsfg_* options only apply to vlsfg (LSFG); this plugin is ") +
@@ -789,7 +796,7 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
     config.lsfgDllGiven = !config.lsfgDll.empty();
   }
   // LSFG 4.0: lsfg_model accepts "3.1"/"4.0" (strings) or the numbers 3.1/4.0 (scripts often
-  // pass floats). 3.1 is the default engine; 4.0 reads Lossless.dll's DXBC shaders.
+  // pass floats). 3.1 is the default engine; 4.0 reads lsfg-vk.dll's 4.0 SPIR-V shaders.
   err = 0;
   const char* modelText = vsapi->mapGetData(in, "lsfg_model", 0, &err);
   if (err == 0 && modelText && *modelText) {
@@ -820,24 +827,6 @@ bool readLsfgOptions(const VSAPI* vsapi, const VSMap* in, Engine engine, Config&
       }
     }
   }
-  err = 0;
-  const char* lossless = vsapi->mapGetData(in, "lsfg_lossless_dll", 0, &err);
-  if (err == 0 && lossless && *lossless) {
-    config.lsfgLosslessDll = wideFromUtf8(lossless);
-    config.lsfgLosslessDllGiven = !config.lsfgLosslessDll.empty();
-  }
-  err = 0;
-  const char* vkd3d = vsapi->mapGetData(in, "lsfg_vkd3d", 0, &err);
-  if (err == 0 && vkd3d && *vkd3d) {
-    config.lsfgVkd3d = wideFromUtf8(vkd3d);
-    config.lsfgVkd3dGiven = !config.lsfgVkd3d.empty();
-  }
-  err = 0;
-  const char* cacheDir = vsapi->mapGetData(in, "lsfg_cache_dir", 0, &err);
-  if (err == 0 && cacheDir && *cacheDir) {
-    config.lsfgCacheDir = wideFromUtf8(cacheDir);
-    config.lsfgCacheDirGiven = !config.lsfgCacheDir.empty();
-  }
   // Black bars: "left,top,right,bottom" in pixels. The session validates the fields and the
   // frame bounds; an empty string disables the border pass.
   err = 0;
@@ -865,10 +854,12 @@ bool srRequested(const VSAPI* vsapi, const VSMap* in) {
 // whether a bare multi=1 has anything to do.
 bool validateMulti(const VSAPI* vsapi, const VSMap* in, Engine engine, const std::string& provider,
                    int& multi, std::string& error) {
-  // The stock XeSS-FG pack caps at 3 generated frames (4x); the xemfg provider reports up to 5
-  // (MaxGeneratedFrames=5), so the XeSS engine reaches 6x only when that provider is selected.
+  // The stock XeSS-FG pack caps at 3 generated frames (4x); the default xemfg provider reports up
+  // to 5 (MaxGeneratedFrames=5), so the XeSS engine reaches 6x unless sm86 is selected explicitly.
   const int maxMulti =
-      engine == Engine::Xess && provider == "xemfg" ? 6 : engineMaxMulti(engine);
+      engine == Engine::Xess && resolveProvider(engine, provider) == "xemfg"
+          ? 6
+          : engineMaxMulti(engine);
   int err = 0;
   const int64_t value = vsapi->mapGetInt(in, "multi", 0, &err);
   const bool given = err == 0;

@@ -99,8 +99,7 @@ K7 的 `MEMC_*.vpy` 为了兼容会先试 `vs-plugins\bin\<引擎>` 再试同级
 `anr_flow="cuda"` 原生光流加载。
 
 `flyhigh\` 含 `flyhigh.dll` / `dxcompiler.dll` / `dxil.dll` / `models\`（模型权重 CC BY-NC 4.0，
-仅非商用）；`lsfg\` 含 Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`（4.0 的 MAKO 回退
-还需 `libvkd3d-shader-1.dll`，按需自备或用 `lsfg_vkd3d` 指定）。
+仅非商用）；`lsfg\` 含 Steam Lossless Scaling 的 `lsfg-vk.dll`。
 
 `vvfg` / `vfsr4` 的引擎包是 NVIDIA Video Effects 与 AMD FidelityFX 的原厂二进制（体积大，`vfg` 约
 200 MB），release 包里随附，各自目录下带 `licenses\`；单独分发时按各自许可处理。`anr` 包来自游戏
@@ -115,20 +114,20 @@ LICENSE/NOTICE，分发与再分发请自行确认授权。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg`/`vflyhigh`/`vlsfg` 2-8（VFG 单 context），`vxessfg` 2-4，`vfsr4` 2 |
+| `multi` | 2 | 生成倍率；`vdlssg`/`vanr`/`vanrvk` 2-6，`vvfg`/`vflyhigh`/`vlsfg` 2-8（VFG 单 context），`vxessfg` 默认 2-6（`provider=sm86` 时 2-4），`vfsr4` 2 |
 | `mv` | 无 | 外部运动矢量 clip（两平面，浮点），不给则由插件自己估 |
 | `scene_threshold` | 0.12 | 切镜检测阈值：两帧梯度方向直方图（HOG）距离，超过就不生成中间帧、整对 hold。与亮度无关，闪光/曝光跳变不会误判 |
 | `duplicate_threshold` | 0.005 | 重复帧检测：两帧块内亮度最大差低于它就复制前一帧、跳过引擎。luma 归一化到 [0,1]，0.005 ≈ 4.4 个 10bit 码值；0 关闭 |
 | `proxy_dir` | 见下 | 引擎包目录名，相对 DLL 所在目录（`vdlssg`→`dlss45`、`vxessfg`→`xessfg`、`vvfg`→`vfg`、`vfsr4`→`fsr4`、`vanr`/`vanrvk`→`anr`、`vflyhigh`→`flyhigh`、`vlsfg`→`lsfg`） |
 | `mode` | 1 | 仅 `vvfg`：模型档 `0` low / `1` medium / `2` high；`VFG_MODE` 环境变量可覆盖 |
 | `lanes` | 1 | 仅 `vvfg`：多 lane CPU 路径的 lane 数，钳到 `min(lanes, 7, multi-1)`；每条 lane 独立 CUDA context、显存每 lane 约 +0.6 GB；只在 CPU 路径生效，默认保持 1 |
-| `provider` | 无（`sm86`） | 仅 `vdlssg` / `vxessfg`：`sm86` = 历史 dlssg_for_sm86 代理（默认）；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2-6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；`xemfg` = MFGUnlocker.dll XeSS-FG provider（默认 Vulkan，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2-6×，需 `proxy_dir\RTXMFG-XeSS`）；环境变量 `VDLSSG_PROVIDER` / `VXESSFG_PROVIDER` |
-| `xemfg_model` / `xemfg_tensor_cores` / `xemfg_tensor_cores_mask` / `xemfg_scene_change_threshold` / `xemfg_hdr10_flag` / `xemfg_output_ring` | `port` / `1` / `1ffff` / `off` / `off` / `2` | 仅 `vxessfg` 且 `provider=xemfg`：模型（`default` / `port`）、Tensor Core 开关与掩码（16 进制 `0..0x1ffff`）、场景切换阈值（`off` / `intel` / `0..1`）、HDR10 标志（`off` / `stock`）、输出环（`1` / `2`）；无 `provider=xemfg` 时传入报错 |
-| `lsfg_model` | 3.1 | 仅 `vlsfg`：`3.1`（`lsfg-vk.dll` 的 SPIR-V，可走 GPU 驻留）/ `4.0`（`Lossless.dll` 经 `libvkd3d-shader` 转 SPIR-V 并缓存；首版仅 CPU 路径、仅 SDR sRGB，无 perf/fp16 变体） |
+| `provider` | 无（DLSS `sm86`；XeSS `xemfg`） | 仅 `vdlssg` / `vxessfg`：`sm86` = 历史 dlssg_for_sm86 代理（DLSS 默认；XeSS 显式传入时走原厂代理 2-4×）；`mfg` = MFG-Unlocker 风格直接驱动 provider（默认走 Vulkan 通道，`VDLSSG_CHANNEL=d3d12` 退回 D3D12；RTX 20/30，2-6×，要求 `proxy_dir` 下有已签名的 `nvngx_dlssg.dll`，不走 `version.dll` 代理）；`xemfg` = MFGUnlocker.dll XeSS-FG provider（XeSS 默认，默认 Vulkan，`VDLSSG_CHANNEL=d3d12` 退回 D3D12，2-6×，需 `proxy_dir\RTXMFG-XeSS`）；环境变量 `VDLSSG_PROVIDER` / `VXESSFG_PROVIDER` |
+| `xemfg_model` / `xemfg_tensor_cores` / `xemfg_tensor_cores_mask` / `xemfg_scene_change_threshold` / `xemfg_hdr10_flag` / `xemfg_output_ring` | `port` / `1` / `1ffff` / `off` / `off` / `2` | 仅 `vxessfg` 且非 `provider=sm86`（默认 `xemfg`）：模型（`default` / `port`）、Tensor Core 开关与掩码（16 进制 `0..0x1ffff`）、场景切换阈值（`off` / `intel` / `0..1`）、HDR10 标志（`off` / `stock`）、输出环（`1` / `2`）；`provider=sm86` 时传入报错 |
+| `lsfg_model` | 3.1 | 仅 `vlsfg`：`3.1`（`lsfg-vk.dll` 的 SPIR-V，可走 GPU 驻留）/ `4.0`（`lsfg-vk.dll` 的 4.0 SPIR-V，可走 GPU 驻留；缺少 4.0 资源直接报错） |
 | `lsfg_perf` / `lsfg_fp16` | 0 | 仅 `vlsfg`：性能模式 / fp16 加速（需 Vulkan 1.2 + `shaderFloat16`）；4.0 不支持 |
 | `lsfg_flow` | 1.0 | 仅 `vlsfg`：光流强度，钳到 `0.25..1.0` |
 | `lsfg_color_space` / `lsfg_transfer` | srgb | 仅 `vlsfg`：输入色彩空间（`srgb`/`hdr10`/`scrgb`/`dcip3`）与传输函数（`srgb`/`linear`/`pq`/`hlg`/`scrgbnl`/`dcip3`） |
-| `lsfg_dll` / `lsfg_lossless_dll` / `lsfg_vkd3d` / `lsfg_cache_dir` | 空 | 仅 `vlsfg`：`lsfg-vk.dll`（3.1）/ `Lossless.dll`（4.0）/ `libvkd3d-shader-1.dll`（4.0 缓存未命中时）/ 4.0 的 SPIR-V 缓存目录（默认 `%LOCALAPPDATA%\vs-framegen\lsfg4-cache`） |
+| `lsfg_dll` | 空 | 仅 `vlsfg`：`lsfg-vk.dll` 路径（3.1 与 4.0） |
 | `gpu` | 无 | 指定适配器；多卡机器建议不填，插件跟随代理 install 记录里的卡 |
 | `camera` | 0 | 0 自动 / 1–3 强制某种相机模型；一般不动 |
 | `log` | 0 | 1 时每帧在 stderr 打计时与槽位 |
@@ -172,13 +171,13 @@ out = core.vdlssg.FrameGen(src, multi=6, preset="c")
 | 插件 | 引擎 | 倍率 | 依赖 |
 |---|---|---|---|
 | `core.vdlssg.FrameGen` | DLSS-G | 2-6× | RTX 20/30 系（sm86 解锁）；6× 需要本仓库 `dlss45` 包 |
-| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2-4× | 无硬件锁定，走同一套代理；上限 4×（`MaxGeneratedFrames=3`）；sm86 上旧的 3×/4× `0xe0d55001` 已由新桥修复；`provider=xemfg` 走 MFGUnlocker XeSS-FG provider（2-6×，需 `xessfg\RTXMFG-XeSS\`） |
+| `core.vxessfg.FrameGen` | XeSS-FG（model 15） | 2-6× | 默认 `xemfg` 走 MFGUnlocker XeSS-FG provider（2-6×，需 `xessfg\RTXMFG-XeSS\`）；`provider=sm86` 走原厂代理（无硬件锁定，上限 4×（`MaxGeneratedFrames=3`）；sm86 上旧的 3×/4× `0xe0d55001` 已由新桥修复） |
 | `core.vvfg.FrameGen` | VFG（NVIDIA Video Frame Generation） | 2-8× | NVIDIA Video Effects 运行库（不随本仓库源码分发） |
 | `core.vfsr4.FrameGen` | FSR4（AMD FidelityFX Frame Generation） | 2× | Vulkan，需 vkd3d-proton 运行库（不随本仓库源码分发） |
 | `core.vanr.FrameGen` | ANR（Apex Neural Rendering，D3D12） | 2-6× | 引擎包 `anr\` 随 release 附件提供；上游无 LICENSE/NOTICE，再分发自行确认授权 |
 | `core.vanrvk.FrameGen` | ANR（Apex Neural Rendering，Vulkan） | 2-6× | 同上，两个后端共用一个 `anr\` 包 |
 | `core.vflyhigh.FrameGen` | FlyHigh（FlyHigh Engine，wgpu） | 2-8× | 引擎包 `flyhigh\` 随 release 附件提供（模型权重 CC BY-NC 4.0 仅非商用）；纯 CPU 路径，无 GPU 驻留 |
-| `core.vlsfg.FrameGen` | LSFG（Lossless Scaling） | 2-8× | 引擎包 `lsfg\` 随 release 附件提供（Steam Lossless Scaling 的 `lsfg-vk.dll` / `Lossless.dll`） |
+| `core.vlsfg.FrameGen` | LSFG（Lossless Scaling） | 2-8× | 引擎包 `lsfg\` 随 release 附件提供（Steam Lossless Scaling 的 `lsfg-vk.dll`） |
 
 `dlss45` 引擎包与 stock `dlssg_sm86` 的唯一差别是 `MaxGeneratedFrames=5`：stock 最高 4×，6× 只能用它。
 0.6.0 起源码七个引擎、八个发布 DLL（ANR 的 D3D12/Vulkan 两个后端；FlyHigh / LSFG 随附件分发），`build.bat` 一次编九个（`sront.dll` 是 SR 对照构建，不随 release 分发）。

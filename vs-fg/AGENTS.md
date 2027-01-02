@@ -52,7 +52,7 @@ build.bat
 - 选路在 `src\common\fg_create.cpp`：带 GPU 驻留桥的引擎（`dlss`/`xess`/`vfg`/`lsfg`）看到 GPU
   输入帧就走设备路径、CPU 帧走 CPU 路径；`dlss`（含 `provider=mfg`）与 `xess`（含
   `provider=xemfg`）的 D3D12/Vulkan 两条 NGX 通道均支持；`lsfg` 的 3.1 与 4.0 官方 lsfg-vk
-  管线支持（4.0 MAKO 备用回退仅 CPU）。`dlss` 的 `sr` 与 `lsfg` 的 `lanes>1` 只支持 CPU 路径，
+  管线支持。`dlss` 的 `sr` 与 `lsfg` 的 `lanes>1` 只支持 CPU 路径，
   k7 的 `VPY_GPU_CHAIN` 会在链头前判定并让整链留在 CPU。
 
 判错方向时先读 `..\AGENT.md`「两条路径」与 `docs\vdlssg-gpu-resident.md` / `docs\vvfg-gpu-resident.md`。
