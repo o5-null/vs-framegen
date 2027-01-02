@@ -96,8 +96,10 @@ bool Gpu::enableResident(std::string& error) {
   }
 
   // The fence the kernels signal and this queue waits on. Exported once; the plugin imports it as
-  // a CUDA_D3D12_FENCE semaphore.
-  if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&residentFence_)))) {
+  // a CUDA_D3D12_FENCE semaphore. A D3D12 fence can only be shared (CreateSharedHandle) when it
+  // was created with D3D12_FENCE_FLAG_SHARED; without the flag the export fails and the whole
+  // hand-off silently falls back to host synchronisation.
+  if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&residentFence_)))) {
     error = "CreateFence(resident) failed";
     return false;
   }
@@ -186,7 +188,9 @@ void Gpu::recordResidentCopyOut(uint64_t cudaValue) {
     src.SubresourceIndex = 0;
     list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   }
-  if (residentFence_ && cudaValue) queue_->Signal(residentFence_.Get(), cudaValue);
+  // The copy is only recorded here; the signal is emitted by submit() right after the list is
+  // executed, otherwise it would be queued ahead of the copy-out itself.
+  if (residentFence_ && cudaValue) pendingResidentSignal_ = cudaValue;
 }
 
 Gpu::~Gpu() {

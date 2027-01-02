@@ -154,36 +154,36 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   // The colour encoding is a frame property and may change mid-stream.
   const fg::ColorFormat format = fg::applySourceColor(vsapi, pair.a, data->format);
 
+  // The provider's batch model, mirrored from the CPU path's needSeed rule (ngx_generate.cpp):
+  // a seed pass (reset, count 1) stores prev as the batch's previous frame; a pair's first
+  // evaluation (index 1, reset off) copies cur and pairs the two; later indices of the same pair
+  // are single-output continuations of that batch. The old resident sequence seeded every output
+  // frame (index clamped to 1 with reset, so each pass restarted a whole batch) and let slots >= 2
+  // continue the seed's prev/prev batch instead of the pair's, which made XeMfg run a full batch
+  // per generated frame and produced duplicates of prev for those slots.
+  // Decided before the imports so a continuation skips the motion fields and the cur repackaging.
+  const uint32_t count = uint32_t(mult - 1);
+  const uint32_t index = uint32_t(haveCadence ? group.pos : slot);
+  const int64_t pairA = group.pairA;
+  const int64_t pairB = group.pairB;
+  const bool samePair = s->chainValid && s->chainCount == count && s->chainPairA == pairA &&
+                        s->chainPairB == pairB;
+  // Next intermediate index of the pair the provider already holds a batch for.
+  const bool continuation = samePair && index >= 2 && index <= count && index == s->chainPos + 1;
+  // First index of a new pair whose prev is the last batch's cur (already in the other slot).
+  const bool chainedPair = s->chainValid && s->chainCount == count && index == 1 &&
+                           s->chainPairB == pairA && s->chainPairB != s->chainPairA;
+  const bool needSeed = !(continuation || chainedPair);
+
   ImportedFrame prev;
   ImportedFrame cur;
   ImportedFrame prevField;
   ImportedFrame curField;
   const bool haveFields = data->mvNode && pair.mvA && pair.mvB;
-  // 导入是借用：每个出口都要归还（见 dlssg_gpu.cpp 的 finishImports）。
-  auto releaseImports = [&] {
-    finishImports(*s, prev);
-    finishImports(*s, cur);
-    finishImports(*s, prevField);
-    finishImports(*s, curField);
-  };
-  if (!importFrame(*s, pair.a, prev, error) || !importFrame(*s, pair.b, cur, error)) {
-    releaseImports();
-    releasePair(vsapi, pair);
-    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-    return nullptr;
-  }
-  if (haveFields && (!importField(*s, pair.mvA, prevField, error) ||
-                     !importField(*s, pair.mvB, curField, error))) {
-    releaseImports();
-    releasePair(vsapi, pair);
-    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-    return nullptr;
-  }
-
+  const bool sendMotion = s->hasMotion && haveFields;
   // Cut flags from an outside detector (k7's GPU_SCENE stage) own the cut decision; the device
   // measurement only runs when neither side supplied them. A cadence stage makes the pair a group
   // span, so the built-in duplicate measurement is skipped entirely.
-  stamp("import", segAt);
   int64_t probe = 0;
   const bool haveExternal =
       fg::framePropInt(vsapi, pair.a, "_SceneChangeNext", probe) ||
@@ -193,11 +193,55 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   const bool needsMeasure =
       builtinAllowed &&
       ((!haveExternal && data->sceneThreshold > 0.0) || data->duplicateThreshold > 0.0);
-  if (needsMeasure && !measurePair(*s, prev, cur, format, measure, error)) {
+  // Every slot of a pair measures the same two source frames: reuse the pair's earlier result
+  // instead of measuring (and importing both frames for it) again on the later slots.
+  const bool measureCached = needsMeasure && s->measureValid && s->measurePairA == pairA &&
+                             s->measurePairB == pairB && s->measureFormat.matches(format);
+  // Imports are expensive (a Vulkan export plus a CUDA external-memory map per plane), so import a
+  // colour frame only when this frame's path reads it: a continuation reads neither colour frame
+  // unless the device measurement needs them, and hold imports prev on demand.
+  const bool wantPrev = needSeed || (needsMeasure && !measureCached);
+  const bool wantCur = !continuation || (needsMeasure && !measureCached);
+  // The seed pass packs prev only when it runs, and the evaluation pass packs cur only when it
+  // copies it in; a continuation reads neither field (importField also sets
+  // stage.fieldWidth/fieldHeight, which a continuation inherits from the earlier frame of its
+  // chain).
+  const bool wantPrevField = sendMotion && needSeed;
+  const bool wantCurField = sendMotion && !continuation;
+  bool prevImported = false;
+  // 导入是借用：每个出口都要归还（见 dlssg_gpu.cpp 的 finishImports）。
+  auto releaseImports = [&] {
+    finishImports(*s, prev);
+    finishImports(*s, cur);
+    finishImports(*s, prevField);
+    finishImports(*s, curField);
+    prevImported = false;
+  };
+  if ((wantPrev && !importFrame(*s, pair.a, prev, error)) ||
+      (wantCur && !importFrame(*s, pair.b, cur, error)) ||
+      (wantPrevField && !importField(*s, pair.mvA, prevField, error)) ||
+      (wantCurField && !importField(*s, pair.mvB, curField, error))) {
     releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
     return nullptr;
+  }
+  prevImported = wantPrev;
+  stamp("import", segAt);
+  if (measureCached) {
+    measure = s->measure;
+  } else if (needsMeasure) {
+    if (!measurePair(*s, prev, cur, format, measure, error)) {
+      releaseImports();
+      releasePair(vsapi, pair);
+      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+      return nullptr;
+    }
+    s->measureValid = true;
+    s->measurePairA = pairA;
+    s->measurePairB = pairB;
+    s->measureFormat = format;
+    s->measure = measure;
   }
 
   // The decision order and thresholds are fg_pair's, with the measurement coming from the device.
@@ -209,6 +253,14 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
 
   auto hold = [&](int fallback, const char* what) -> VSFrame* {
     invalidateChain();
+    if (!prevImported) {
+      if (!importFrame(*s, pair.a, prev, error)) {
+        releaseImports();
+        fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+        return nullptr;
+      }
+      prevImported = true;
+    }
     VSFrame* out = nullptr;
     if (!fg::gpu::holdResidentFrame(*s, data, prev, pair.a, out, error)) {
       releaseImports();
@@ -250,33 +302,23 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return out;
   }
 
-  // The provider's batch model, mirrored from the CPU path's needSeed rule (ngx_generate.cpp):
-  // a seed pass (reset, count 1) stores prev as the batch's previous frame; a pair's first
-  // evaluation (index 1, reset off) copies cur and pairs the two; later indices of the same pair
-  // are single-output continuations of that batch. The old resident sequence seeded every output
-  // frame (index clamped to 1 with reset, so each pass restarted a whole batch) and let slots >= 2
-  // continue the seed's prev/prev batch instead of the pair's, which made XeMfg run a full batch
-  // per generated frame and produced duplicates of prev for those slots.
-  const uint32_t count = uint32_t(mult - 1);
-  const uint32_t index = uint32_t(haveCadence ? group.pos : slot);
-  const int64_t pairA = group.pairA;
-  const int64_t pairB = group.pairB;
-  const bool samePair = s->chainValid && s->chainCount == count && s->chainPairA == pairA &&
-                        s->chainPairB == pairB;
-  // Next intermediate index of the pair the provider already holds a batch for.
-  const bool continuation = samePair && index >= 2 && index <= count && index == s->chainPos + 1;
-  // First index of a new pair whose prev is the last batch's cur (already in the other slot).
-  const bool chainedPair = s->chainValid && s->chainCount == count && index == 1 &&
-                           s->chainPairB == pairA && s->chainPairB != s->chainPairA;
-  const bool needSeed = !(continuation || chainedPair);
-  uint64_t cudaValue = 0;
-  const bool sendMotion = s->hasMotion && haveFields;
   fg::GenerateResult result;
   uint64_t signal1 = 0;
-  // Ring slot 0 carries the asynchronous seed pass, slot 1 the awaited evaluation pass.
+  // Fence values are allocated here for both APIs: CUDA signals the colour/motion writes and the
+  // queue signals the copy-out, so every value on the shared fence comes from one strictly
+  // increasing counter. Without a shareable fence the host synchronises instead and all stay 0.
+  const bool sharedFence = s->fenceSem != nullptr;
+  // XeMfg never reports the suppression hint, so its evaluation pass can be submitted without a
+  // host wait: the frame is published from the CUDA stream and the next frame's recording overlaps
+  // this frame's GPU work on alternating ring slots. Other providers keep the awaited pass below.
+  const bool asyncPass = s->session && sharedFence && !s->session->providerReportsSuppression();
+  // Ring slot 0 carries the asynchronous seed pass, slot 1 the evaluation pass; with asyncPass the
+  // evaluation alternates slots so neither pass waits on the previous frame's allocator.
   if (needSeed) {
+    const uint64_t cuda1 = sharedFence ? nextFenceValue(*s) : 0;
     if (!toColorBuffer(*s, prev, kColor0, format, error) ||
-        (sendMotion && !packMotion(*s, prevField, kMotion0, error)) || !signalFence(*s, error)) {
+        (sendMotion && !packMotion(*s, prevField, kMotion0, error)) ||
+        !signalFence(*s, cuda1, error)) {
       releaseImports();
       releasePair(vsapi, pair);
       fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -290,7 +332,8 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     seed.copyMotion = sendMotion;
     seed.multiFrameCount = 1;
     seed.multiFrameIndex = 1;
-    seed.cudaValue = s->fenceValue;
+    seed.cudaValue = cuda1;
+    seed.outSignal = 0;
     if (!s->session->residentRun(seed, result, signal1, error, 0, true)) {
       releaseImports();
       releasePair(vsapi, pair);
@@ -300,26 +343,47 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
   }
   stamp("toColor", segAt);
 
-  if (!toColorBuffer(*s, cur, kColor1, format, error) ||
-      (sendMotion && !packMotion(*s, curField, kMotion1, error)) || !signalFence(*s, error)) {
-    releaseImports();
-    releasePair(vsapi, pair);
-    fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
-    return nullptr;
-  }
-  cudaValue = s->fenceValue;
-
   uint64_t signal2 = 0;
   vdlssg::NgxSession::ResidentPass pass2;
   pass2.reset = false;
   pass2.colorSlot = kColor1;
   pass2.motionSlot = kMotion1;
-  pass2.copyColor = true;
-  pass2.copyMotion = sendMotion;
   pass2.multiFrameCount = count;
   pass2.multiFrameIndex = index;
-  pass2.cudaValue = cudaValue;
-  if (!s->session->residentRun(pass2, result, signal2, error, 1, false)) {
+  if (!continuation) {
+    const uint64_t cuda2 = sharedFence ? nextFenceValue(*s) : 0;
+    if (!toColorBuffer(*s, cur, kColor1, format, error) ||
+        (sendMotion && !packMotion(*s, curField, kMotion1, error)) ||
+        !signalFence(*s, cuda2, error)) {
+      releaseImports();
+      releasePair(vsapi, pair);
+      fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
+      return nullptr;
+    }
+    pass2.copyColor = true;
+    pass2.copyMotion = sendMotion;
+    pass2.cudaValue = cuda2;
+  } else {
+    // The provider's colour and motion textures already hold this pair's cur: the continuation
+    // only evaluates a new time position, so nothing is repacked, copied in or signalled by CUDA.
+    // The shared output buffer may still be read by the previous frame's readback kernel, so the
+    // queue waits for its fence value (CUDA signals it right after launching that kernel).
+    pass2.copyColor = false;
+    pass2.copyMotion = false;
+    pass2.cudaValue = asyncPass ? s->readDoneFence : 0;
+  }
+  pass2.outSignal = sharedFence ? nextFenceValue(*s) : 0;
+  int pass2Slot = 1;
+  if (asyncPass) {
+    if (needSeed) {
+      // The seed pass owns slot 0; the pair's first evaluation runs on slot 1.
+      s->pass2Toggle = 0;
+    } else {
+      pass2Slot = int(s->pass2Toggle);
+      s->pass2Toggle ^= 1u;
+    }
+  }
+  if (!s->session->residentRun(pass2, result, signal2, error, pass2Slot, asyncPass)) {
     releaseImports();
     releasePair(vsapi, pair);
     fgFrameError(vsapi, frameCtx, (FG_NS ": " + error).c_str());
@@ -348,9 +412,19 @@ const VSFrame* VS_CC getFrame(int n, int activationReason, void* instanceData, v
     return nullptr;
   }
   // The queue copied the result into the shared buffer before signalling it; CUDA has to wait for
-  // that value before the readback kernel walks the buffer.
-  if (!waitFence(*s, signal2, error) || !fromOutputBuffer(*s, out, format, error) ||
-      !publishOutput(*s, out, error)) {
+  // that value before the readback kernel walks the buffer. With asyncPass this is all GPU-side
+  // ordering: the CUDA stream signals readDoneFence once the kernel is recorded, and the next
+  // evaluation's queue waits for it before overwriting the shared output buffer.
+  bool published = waitFence(*s, signal2, error) && fromOutputBuffer(*s, out, format, error);
+  if (published && asyncPass) {
+    const uint64_t readDone = nextFenceValue(*s);
+    if (signalFence(*s, readDone, error))
+      s->readDoneFence = readDone;
+    else
+      published = false;
+  }
+  if (published && !publishOutput(*s, out, error)) published = false;
+  if (!published) {
     vsapi->freeFrame(out);
     releaseImports();
     releasePair(vsapi, pair);

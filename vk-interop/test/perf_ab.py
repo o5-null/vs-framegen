@@ -149,7 +149,8 @@ def parse(argv):
             "w": 1920, "h": 816, "clip": DEFAULT_CLIP, "start": 0.0, "multi": 2,
             "lanes": None,
             "scene": None, "cadence": None, "duplicate": None,
-            "log": 0, "tag": "", "json": "", "dump": "", "hash": "", "no_download": False}
+            "log": 0, "tag": "", "json": "", "dump": "", "hash": "", "no_download": False,
+            "script_opts": {}}
     keys = {"--w": ("w", int), "--h": ("h", int), "--clip": ("clip", str),
             "--start": ("start", float), "--multi": ("multi", int),
             "--lanes": ("lanes", int),
@@ -163,6 +164,21 @@ def parse(argv):
         if rest[i] == "--no-download":
             opts["no_download"] = True
             i += 1
+            continue
+        if rest[i] == "--opt":
+            name, _, value = rest[i + 1].partition("=")
+            if not name or "=" not in rest[i + 1]:
+                raise SystemExit("--opt expects name=value")
+            # 插件属性统一按数值/字符串下发，便于压测脚本选项。
+            conv = value
+            for cast in (int, float):
+                try:
+                    conv = cast(value)
+                    break
+                except ValueError:
+                    pass
+            opts["script_opts"][name] = conv
+            i += 2
             continue
         key = keys.get(rest[i])
         if key is None:
@@ -196,8 +212,8 @@ def main(argv):
         kwargs["duplicate_threshold"] = o["duplicate"]
     if engine == "vvfg" and o["lanes"] is not None:
         kwargs["lanes"] = o["lanes"]
-    if mode == "gpu":
-        kwargs["resident"] = 2
+    kwargs.update(o["script_opts"])
+    # mode=gpu 已由 GPUUpload 输入帧自动选路（插件移除了 resident 参数），不再下发。
     node = getattr(core, engine).FrameGen(src, **kwargs)
     no_download = bool(o["no_download"])
     if no_download and mode != "gpu":

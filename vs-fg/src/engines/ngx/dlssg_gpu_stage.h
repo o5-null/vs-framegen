@@ -48,7 +48,7 @@ struct Stage : StageBase {
   // The session's D3D12 fence, imported: we signal the colour/motion buffers are written, and wait
   // before reading the result buffer the queue copied out. Null when the fence could not be shared.
   CUexternalSemaphore fenceSem = nullptr;
-  uint64_t fenceValue = 0;  // last value we signalled on it
+  uint64_t fenceValue = 0;  // last value nextFenceValue allocated on it (CUDA or queue signals it)
   CUdevice cuDevice = -1;   // only to release the retained primary context
   CUmodule module = nullptr;
   CUfunction yuvToRgb10 = nullptr;
@@ -80,6 +80,22 @@ struct Stage : StageBase {
   int64_t chainPairB = -1;  // source index of the pair's cur frame
   uint32_t chainPos = 0;    // multiFrameIndex the provider has produced up to
   uint32_t chainCount = 0;  // multiFrameCount of that batch
+
+  // Per-pair device measurement cache. Every slot of a pair measures the same two source frames,
+  // so the measurement is taken once per pair and reused across its slots (the CPU path's
+  // SceneMeasureCache does the same). Keyed by the pair and the colour format it was taken under.
+  bool measureValid = false;
+  int64_t measurePairA = -1;
+  int64_t measurePairB = -1;
+  fg::ColorFormat measureFormat;
+  fg::SceneMeasure measure;
+
+  // Async pass2 (XeMfg without suppression reporting): the D3D12 evaluation is submitted without a
+  // host wait and the ring slots alternate so one pass records while the previous one runs on the
+  // GPU. readDoneFence is the CUDA fence value signalled after the readback kernel of the previous
+  // frame; the next continuation's queue waits for it before reusing the shared output buffer.
+  uint64_t readDoneFence = 0;
+  uint32_t pass2Toggle = 0;
 };
 
 // ---- device half (dlssg_gpu.cpp) ----
@@ -103,11 +119,17 @@ bool packMotion(Stage& stage, const ImportedFrame& field, int slot, std::string&
 bool fromOutputBuffer(Stage& stage, VSFrame* out, const fg::ColorFormat& format,
                       std::string& error);
 
+// Allocates the next strictly increasing value on the session's fence. Both APIs signal on this
+// one fence, so every value the filter hands out (CUDA signals and the queue's copy-out signals)
+// must come from here instead of being derived from a pass's own counter.
+uint64_t nextFenceValue(Stage& stage);
+
 // Waits on the session's D3D12 fence for a value the queue signalled after copying a result out.
 bool waitFence(Stage& stage, uint64_t value, std::string& error);
 
-// Signals the session's fence with the value the queue should wait for before reading buffers.
-bool signalFence(Stage& stage, std::string& error);
+// Signals the session's fence with `value` (from nextFenceValue); the queue waits for it before
+// reading the buffers. No-op without a shared fence.
+bool signalFence(Stage& stage, uint64_t value, std::string& error);
 
 }  // namespace gpu
 }  // namespace dlssg

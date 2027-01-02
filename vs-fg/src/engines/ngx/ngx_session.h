@@ -177,17 +177,26 @@ class NgxSession {
     // Value the caller's CUDA stream already signalled on the shared fence; the queue waits for it
     // before reading the buffers. 0 means "no fence" (the caller host-synchronised instead).
     uint64_t cudaValue = 0;
+    // Value the queue signals on the shared fence after copying the result into the output buffer;
+    // 0 means "no fence" (the queue signals nothing). The caller allocates it so every value on the
+    // shared fence is strictly increasing across both APIs and across passes.
+    uint64_t outSignal = 0;
   };
   // Runs one resident pass. `signalValue` comes back as the value the queue signalled after copying
-  // the result into the output buffer (0 when it signalled nothing); the caller waits for it before
-  // reading that buffer. The call itself already waits for the queue to finish, unless `async` is
-  // true: then `slot` (0 or 1, alternating so two passes never share an allocator) is submitted and
-  // the caller waits for it with waitResident(slot) before reading anything that pass produced.
+  // the result into the output buffer (pass.outSignal; 0 when it signalled nothing); the caller
+  // waits for it before reading that buffer. The call itself already waits for the queue to finish,
+  // unless `async` is true: then `slot` (0 or 1, alternating so two passes never share an
+  // allocator) is submitted and the caller waits for it with waitResident(slot) before reading
+  // anything that pass produced.
   // A pass that is not waited yet reports no timings and no suppression; waitResident returns them.
   bool residentRun(const ResidentPass& pass, GenerateResult& result, uint64_t& signalValue,
                    std::string& error, int slot = -1, bool async = false);
   // Waits for an async resident pass and reports its suppression flag and timings into `result`.
   bool waitResident(GenerateResult& result, std::string& error, int slot);
+
+  // True unless the provider emits the OutputDisableInterpolation hint (every provider except XeMfg).
+  // Lets callers skip the suppression readback and hand the pass off without a host wait.
+  bool providerReportsSuppression() const;
 
   // ABI 4：bridge 要在自己的输入拷贝之前 queue->Wait(滤镜的 ID3D11Fence)，需要会话的
   // D3D12 设备与命令队列；两者都只在会话存活期间返回。

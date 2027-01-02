@@ -668,6 +668,10 @@ class Gpu {
   ComPtr<ID3D12Fence> residentFence_;
   void* residentFenceHandle_ = nullptr;
   bool residentFenceExported_ = false;
+  // Value the current pass wants signalled on the resident fence once its command list finishes
+  // copying the result out. Held at recording time and emitted by submit() after the list executes:
+  // a D3D12 queue Signal from the recording path would land BEFORE the list's commands.
+  uint64_t pendingResidentSignal_ = 0;
   // Fence value used only for the release drain; stays above anything the encoding signalled.
   uint64_t residentFenceValue_ = 1ull << 62;
   GpuTimings timings_{};

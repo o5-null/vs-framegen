@@ -82,7 +82,10 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   // The kernels that filled the shared buffers signalled this value on the exported fence; the
   // queue must not read the buffers before it. 0 = the caller synchronised its stream by itself.
   s.gpu->recordResidentWait(pass.cudaValue);
-  s.gpu->recordDisableReset();
+  // XeMfg ignores the OutputDisableInterpolation parameter entirely, so both the reset-copy and the
+  // readback of that word are dead work for it (and the word stays at its fail-closed value).
+  const bool reports = s.providerReportsSuppression();
+  if (reports) s.gpu->recordDisableReset();
   if (pass.copyColor) s.gpu->recordResidentColorCopyIn(pass.colorSlot);
   if (pass.copyMotion) s.gpu->recordResidentMotionCopyIn(pass.motionSlot);
   // The textures now hold the frame, so the pass neither uploads a colour plane nor re-copies the
@@ -113,10 +116,10 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   // The capturing pass hands the picture back through the shared output buffer and signals the
   // fence after the copy, so the caller's stream knows when it may read it.
   if (!pass.reset) {
-    signalValue = pass.cudaValue ? pass.cudaValue + 1 : 0;
+    signalValue = pass.outSignal;
     s.gpu->recordResidentCopyOut(signalValue);
   }
-  s.gpu->recordDisableReadback();
+  if (reports) s.gpu->recordDisableReadback();
   if (async) {
     // Submit and return: the queue works through this pass while the caller records the next one.
     if (!s.gpu->submit(error)) return false;
@@ -134,9 +137,12 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
     error = describe("EvaluateDlssg", r);
     return false;
   }
-  const bool suppressed = s.gpu->readDisable(error, int(ringSlot));
-  if (!error.empty()) return false;
-  result.suppressed = suppressed && mfCount <= 1 && s.providerReportsSuppression();
+  bool suppressed = false;
+  if (reports) {
+    suppressed = s.gpu->readDisable(error, int(ringSlot));
+    if (!error.empty()) return false;
+  }
+  result.suppressed = suppressed && mfCount <= 1 && reports;
   result.evaluateMs = s.gpu->timings().evaluateMs;
   result.gpuMs = s.gpu->timings().totalMs;
   result.copyMs = s.gpu->timings().copyMs;
@@ -146,17 +152,26 @@ bool NgxSession::residentRun(const ResidentPass& pass, GenerateResult& result,
   return true;
 }
 
+bool NgxSession::providerReportsSuppression() const {
+  std::lock_guard<std::mutex> guard(g_lock);
+  return impl_->providerReportsSuppression();
+}
+
 bool NgxSession::waitResident(GenerateResult& result, std::string& error, int slot) {
   std::lock_guard<std::mutex> guard(g_lock);
   Impl& s = *impl_;
   if (!s.gpu || slot < 0) return true;
   if (!s.gpu->waitSlot(uint32_t(slot), error)) return false;
   s.gpu->readColorProbe();
-  const bool suppressed = s.gpu->readDisable(error, slot);
-  if (!error.empty()) return false;
+  const bool reports = s.providerReportsSuppression();
+  bool suppressed = false;
+  if (reports) {
+    suppressed = s.gpu->readDisable(error, slot);
+    if (!error.empty()) return false;
+  }
   // The multi-frame bound the pass ran with is the one residentRun was given; only the 2x path
   // obeys the suppression hint (see ngx_generate.cpp: a later slot of a pair sets it too).
-  result.suppressed = suppressed && s.residentMultiBound <= 1 && s.providerReportsSuppression();
+  result.suppressed = suppressed && s.residentMultiBound <= 1 && reports;
   result.evaluateMs = s.gpu->slotTimings(uint32_t(slot)).evaluateMs;
   result.gpuMs = s.gpu->slotTimings(uint32_t(slot)).totalMs;
   result.copyMs = s.gpu->slotTimings(uint32_t(slot)).copyMs;

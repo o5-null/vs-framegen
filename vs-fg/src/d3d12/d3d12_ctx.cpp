@@ -774,6 +774,12 @@ bool Gpu::submit(std::string& error) {
   }
   ID3D12CommandList* lists[] = {list_.Get()};
   queue_->ExecuteCommandLists(1, lists);
+  // The shared hand-off fence is signalled after the list so any copy-out it recorded is visible
+  // before the other API sees the value.
+  if (pendingResidentSignal_ != 0) {
+    if (residentFence_) queue_->Signal(residentFence_.Get(), pendingResidentSignal_);
+    pendingResidentSignal_ = 0;
+  }
   const uint64_t value = ++fenceValue_;
   if (FAILED(queue_->Signal(fence_.Get(), value))) {
     error = "Signal failed";

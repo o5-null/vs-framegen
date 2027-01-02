@@ -40,11 +40,12 @@ std::string cudaError(const vsgpu::Cu& cu, CUresult rc) { return cu.err(rc); }
 
 }  // namespace
 
-bool signalFence(Stage& stage, std::string& error) {
-  if (!stage.fenceSem) return true;
-  ++stage.fenceValue;
+uint64_t nextFenceValue(Stage& stage) { return ++stage.fenceValue; }
+
+bool signalFence(Stage& stage, uint64_t value, std::string& error) {
+  if (!stage.fenceSem || value == 0) return true;
   CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sp{};
-  sp.params.fence.value = stage.fenceValue;
+  sp.params.fence.value = value;
   sp.flags = 0;
   CUexternalSemaphore list[1] = {stage.fenceSem};
   const CUresult rc = stage.cu.signalExternalSemaphoresAsync(list, &sp, 1, stage.stream);
